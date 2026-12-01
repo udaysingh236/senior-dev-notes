@@ -363,3 +363,14 @@ before its definition (glossed in place); "TCP" in the big-answers summary (glos
 in the negative-caching picture (now "email address"); outage scenario had a resolver fetching
 after the outage began (fetch times moved to 10:00-10:03, outage at 10:03:30); banned word "just"
 removed twice. Remaining list: empty.
+
+## Review fixes (2026-12-01, newbie reviewer)
+
+Name-server change rewritten with a picture (moving house), RFC 2181's reason, and a three-resolver
+scenario table that names the three copies of the NS records to change (parent, new provider, old
+provider). Added "the whole chain, on one change" table (resolver minimum + Java cache + pool:
+60 s published, 35 minutes in practice). Anycast moved into the TTL-layers section. Failure-caching
+clause about signed data cut. `API` named. Unbound's 376 ms now used in the selection table.
+"Seven ideas" corrected to six. Paragraphs after the four sims no longer repeat the captions'
+numbers; the 1,440× figure is worked out once (Part 1); Recap no longer repeats "If you stop here".
+Fresher re-read of the changed sections: list empty.

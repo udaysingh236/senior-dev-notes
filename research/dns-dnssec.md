@@ -47,3 +47,18 @@ programs (standing feedback 16).
 Stumbles fixed: "base64" in the RRSIG table (glossed); "just" removed. Checked that SERVFAIL,
 resolver, zone and TTL come from the prerequisite DNS page, which the page says it builds on.
 Remaining list: empty.
+
+## Review fixes (2026-12-01, newbie reviewer)
+
+- Cache poisoning made believable: attacker-triggered races with made-up names, 65,536 × 60,000 =
+  3,932,160,000, 10,000 guesses per race → about 1 in 393,216 per race, about 2.5 wins per million
+  races; extra records about the zone are what make a win useful. Source: RFC 5452 (2009, in
+  force), which describes forced queries and the odds; the 10,000-per-race figure is illustrative.
+- KSK/ZSK and DNSKEY flags 257/256 (RFC 4034 section 2.1) introduced in "The records DNSSEC adds",
+  before the code; key tag explained (RFC 4034 appendix B).
+- Rollover: fixed setup and step table, waits per RFC 6781 section 4.1.1.1 (one DNSKEY TTL before
+  signing with the new key; one maximum zone TTL before removing the old key).
+- Chain-break scenario table; multi-signer explained (RFC 8901: each provider's ZSK in every copy
+  of the DNSKEY set); "zone transfers" removed from the interview; prerequisites now [dns] only;
+  TCP-53 and "automate, ECDSA, DS as migration" advice each said once; KeyTrap trimmed.
+Fresher re-read of the changed sections: list empty.

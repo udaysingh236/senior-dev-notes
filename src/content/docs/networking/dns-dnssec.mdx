@@ -4,7 +4,7 @@ description: How a resolver can tell a real DNS answer from a forged one with DN
 tagline: How a resolver can tell a real DNS answer from a forged one, and why the proof makes some answers too big for one packet.
 difficulty: intermediate
 track: networking
-prerequisites: [dns, tcp-vs-udp]
+prerequisites: [dns]
 next: [tls, tcp-vs-udp, cdn-and-edge-caching]
 lastReviewed: 2026-12-01
 sidebar:
@@ -135,9 +135,26 @@ where it came from.
 **Why it matters.** One forged answer, once cached, is handed to every user of that resolver for
 the whole TTL. The attacker fools thousands of people with one success.
 
-**Example.** To forge a reply, an attacker must guess the query ID and the port. That is 65,536
-IDs × about 60,000 ports, roughly 3.9 billion combinations. That sounds like a lot, but each guess
-is one small packet, cheap to send, and only one has to land before the real reply arrives.
+**Example.** To forge a reply, an attacker must guess the query ID and the port. That is
+65,536 IDs × 60,000 ports = 3,932,160,000 combinations, about 3.9 billion. One guess in 3.9 billion
+sounds hopeless. Three facts make it work:
+
+1. **The attacker can start the race whenever they like.** They ask the resolver itself for names
+   nobody has asked before, such as `x7f2.example.in`, then `q81a.example.in`. None is cached, so
+   each one makes the resolver send a fresh question to `example.in`'s name server.
+2. **Each race has a window.** Between the resolver's question and the real reply there are tens of
+   milliseconds. In that window the attacker fires a burst of forged replies, say 10,000, each with
+   a different guess.
+3. **Losing a race costs nothing.** The attacker starts the next one with the next made-up name.
+
+Work it through with those numbers. One race with 10,000 guesses wins with a chance of
+10,000 ÷ 3,932,160,000, about 1 in 393,000. Run 1,000,000 races, one made-up name each, and the
+attacker expects about 1,000,000 ÷ 393,000 ≈ 2.5 wins. A made-up name is worthless on its own, so
+the forged reply also carries extra records about the zone, for example "the name servers for
+`example.in` are at 203.0.113.66". A resolver that accepts the reply may keep that too, and then
+sends later questions for the whole zone to the attacker
+([RFC 5452](https://www.rfc-editor.org/rfc/rfc5452) describes the attack and these odds; resolvers
+now check such extra records more strictly, but the race itself remains).
 
 **The technical version.** Random IDs and random ports are the only protection plain DNS has, and
 both are guessable given enough packets. A signature is different: it cannot be guessed, because
@@ -309,6 +326,13 @@ DNSSEC adds three record types to a zone. Each answers one question a validating
 | **RRSIG** | a signature over one record set | "was this record set signed by that key, unchanged?" |
 | **DS** (in the parent zone) | the hash of the child zone's key | "is that key really the owner's?" |
 
+Most zones keep two keys in their DNSKEY set, with different jobs. The **key-signing key** (KSK)
+signs only the zone's DNSKEY set, and it is the key the parent's DS points to. The
+**zone-signing key** (ZSK) signs every other record set in the zone. The split exists so that the
+ZSK, which is used all the time, can be replaced without involving the parent. Every DNSKEY record
+carries a flags number that says which kind it is: 257 marks a key-signing key, 256 a zone-signing
+key ([RFC 4034](https://www.rfc-editor.org/rfc/rfc4034), section 2.1).
+
 A signed answer arrives as the record set plus its RRSIG. Here is one, printed by `dig`
 (illustrative, with the signature shortened):
 
@@ -431,7 +455,24 @@ one bit off  : 0CABE29BE1A8E8BE1FB57E88A82A7246C3CF5E012C502B1D5746B4D774D2DDC8 
 The computed hash equals the one IANA publishes, so the key is the root's. Change one bit of the
 key, as a forger would have to, and the hash shares nothing with the published one. The full file
 also computes the **key tag**, 38696, the short number that RRSIG and DS records use to name this
-key. (The root's key uses algorithm 8, RSA, which is why it is 260 bytes.)
+key. It is a simple checksum of the key data, not a security check: add up the bytes, counting
+every other byte as worth 256 times more, fold the part above 16 bits back in, and keep the last
+16 bits ([RFC 4034](https://www.rfc-editor.org/rfc/rfc4034), appendix B). Two keys can share a
+tag; the tag only tells the resolver which key to try first. (The root's key uses algorithm 8,
+RSA, which is why it is 260 bytes.)
+
+**When a link breaks.** Keep the chain root → `.in` → `example.in` fixed and break one thing at a
+time. The last column is what users of a validating resolver get for `shop.example.in`:
+
+| Situation | Which check fails | Result |
+|---|---|---|
+| Every link matches | none | the address, marked as checked |
+| `example.in` is not signed, and `.in` serves a signed proof that it has no DS | none: the proof checks out, so the resolver knows the zone is unsigned | the address, unchecked, as with plain DNS |
+| You replaced `example.in`'s KSK but left the old DS at `.in` | the hash of the new key does not match the DS | SERVFAIL for every name in `example.in` |
+| `.in`'s own signatures are broken | every check below `.in`, including the "no DS" proofs | SERVFAIL for every `.in` name, signed or not |
+
+What to notice: a break hurts everything below it. The last row is the `.de` outage described
+under "What it costs".
 
 The root's key itself was replaced recently: the key above, KSK-2024, has signed the root's key
 set since 11 October 2026 ([ICANN](https://www.icann.org/resources/pages/ksk-rollover-en)).
@@ -443,24 +484,31 @@ resolver checks every link from the root down, answering SERVFAIL if one fails.
 
 ### Replacing keys: the rollover
 
-Keys are replaced from time to time, a **key rollover**. The danger is caches: a resolver may hold
-the old DNSKEY set for one DNSKEY TTL, so a signature made with a brand-new key it has never seen
-would fail. So the rollover runs in a fixed order:
+Keys are replaced from time to time, a **key rollover**. The danger is caches. Two things sit in
+resolver caches for a while: the zone's DNSKEY set, for one DNSKEY TTL, and records with their
+signatures, each for its own TTL. At no moment may a cache hold a signature whose key it cannot
+find.
 
-1. Publish the new DNSKEY next to the old one.
-2. Wait at least one DNSKEY TTL, so every cache holds both keys.
-3. Sign with the new key.
-4. Remove the old key later, once no cache can hold signatures made with it.
+**One setup, step by step.** `example.in` replaces its ZSK, old key A with new key B. Its DNSKEY
+set has a TTL of 3,600 s (one hour), and the longest TTL of any record in the zone is 86,400 s (one
+day, on its MX records). The steps follow [RFC 6781](https://www.rfc-editor.org/rfc/rfc6781)
+(section 4.1.1.1):
 
-Step 1 is why rollovers make answers bigger: for a while the key set holds two keys, which is the
-1,755-byte bar in the size figure.
+| When | Step | DNSKEY set | Records signed with | Why it waits this long |
+|---|---|---|---|---|
+| Monday 09:00 | publish B next to A | A and B | A | nothing is signed with B yet, so it is safe at once |
+| Monday 10:00 | start signing with B | A and B | B | one DNSKEY TTL, 3,600 s, after 09:00: every cached key set now includes B |
+| Tuesday 10:00 | remove A | B | B | one longest record TTL, 86,400 s = 24 hours, after 10:00: no cache still holds a record signed with A |
 
-Most zones run two kinds of key. The **key-signing key** (KSK) signs only the zone's DNSKEY set and
-is the one the parent's DS points to, so replacing it means changing the DS at the parent. The
-**zone-signing key** (ZSK) signs everything else and can be replaced without the parent. The DS
-change goes through the **registrar** (the company you bought the domain from, which passes it on
-to the registry), and the parent's DS has its own TTL, often a day: that is how long a DS mistake
-lives in caches.
+Skip the first wait and a resolver holding the old key set (A only) gets a record signed with B: it
+cannot find B and answers SERVFAIL. Skip the second and a resolver holding an MX record signed with
+A fetches a fresh key set with no A in it: SERVFAIL again. The two keys published together between
+Monday 09:00 and Tuesday 10:00 are why rollovers make answers bigger, the 1,755-byte bar in the
+size figure.
+
+Replacing the KSK adds the parent. Its DS must change too, through your **registrar** (the company
+you bought the domain from, which passes it on to the registry), and the parent's DS has its own
+TTL, often a day: that is how long a DS mistake lives in caches.
 
 ### Proving that a name does not exist
 
@@ -513,12 +561,9 @@ For those it does protect, it costs four things.
   Cloudflare switched validation off for `.de`
   ([DENIC](https://blog.denic.de/en/analysis-of-the-dns-outage-on-5-may-2026/),
   [Cloudflare](https://blog.cloudflare.com/de-tld-outage-dnssec/)).
-- **Validation itself can be attacked.** KeyTrap (CVE-2023-50387; a CVE number is the public ID of
-  a security flaw) was a flaw in the specification, patched in February 2024. A zone with many keys
-  and signatures made the validator try every combination of key and signature, and one crafted
-  packet could stall BIND for up to 16 hours
-  ([ISC advisory](https://kb.isc.org/docs/cve-2023-50387),
-  [research paper](https://arxiv.org/pdf/2406.03133)).
+- **Validation itself can be attacked.** In the KeyTrap flaw, patched in February 2024, one
+  crafted zone with many keys and signatures made validating resolvers try every combination and
+  stall ([ISC advisory](https://kb.isc.org/docs/cve-2023-50387)).
 
 ## Choosing: should you sign, and how
 
@@ -527,7 +572,7 @@ For those it does protect, it costs four things.
 | Sign at all? | yes for names attackers would target (banking, login, mail), if your provider automates it | protects validating users from poisoning |
 | Algorithm | ECDSA P-256 (algorithm 13) | 64-byte signatures keep answers under 1,232 bytes |
 | Who signs | a DNS provider that automates signing and rollovers | most outages are missed re-signing or rollover steps |
-| Two providers | only with a multi-signer setup ([RFC 8901](https://www.rfc-editor.org/rfc/rfc8901)) | both must sign with keys the parent's DS vouches for |
+| Two providers | only with a multi-signer setup: each provider signs with its own ZSK, and each publishes both providers' keys in its DNSKEY set ([RFC 8901](https://www.rfc-editor.org/rfc/rfc8901)) | a resolver may get the key set from one provider and a signature from the other, so both keys must be in every copy |
 | DS changes | treat as a migration: one DS TTL of lead time | the parent's DS TTL is how long a mistake lives |
 
 **DNSSEC and its neighbours.** Three things are often lumped together. Now that DNSSEC is clear,
@@ -592,8 +637,8 @@ and run instructions:
 
 ## Gotchas and war stories
 
-**Blocked TCP port 53.** Small answers work and big ones fail, so only some names break, often only
-signed ones. Allow TCP 53 wherever UDP 53 is allowed.
+**Blocked TCP port 53.** The partial outage from the size section: only big answers fail. When only
+signed names break on one network, check its firewall first.
 
 **Expired signatures.** RRSIG records carry an expiration date. A zone whose signing job stopped
 keeps working until the signatures expire, then fails for every validating resolver at once.
@@ -604,9 +649,9 @@ stays at the parent, tells validating resolvers to expect signatures that never 
 Remove or replace the DS first, and wait one DS TTL.
 
 :::danger[A half-managed DNSSEC setup is worse than none]
-Signing by hand, with rollovers on a calendar reminder, is how zones go dark. Sign through a
-provider that automates signing and rollovers, use ECDSA P-256, and treat every DS change at the
-registrar as a migration with a TTL.
+Signing by hand, with rollovers on a calendar reminder, is how zones go dark: every row of the
+rollover table and every DS change is a step someone can forget. If you cannot automate them, do
+not sign.
 :::
 
 ## Trade-offs and when not to use it
@@ -617,20 +662,19 @@ registrar as a migration with a TTL.
   them under the line, RSA often does not.
 - **Only half the path.** It protects only users whose resolver validates, about a third of them.
 
-When not to bother: names nobody would bother to forge, run on a provider that cannot automate
-rollovers. A manual DNSSEC setup on a low-value name adds outage risk and protects little.
+When not to bother: names nobody would bother to forge. Signing them adds outage risk and protects
+little.
 
 ## Interview corner
 
-1. **"Is DNS UDP or TCP?"** Both: UDP first; TCP for answers above the 1,232 bytes most resolvers
-   advertise (the server sets TC) and for copying whole zones to secondary servers. TCP support is
-   mandatory, and blocking it breaks only big answers.
+1. **"Is DNS UDP or TCP?"** Both: UDP first, and TCP for answers above the 1,232 bytes most
+   resolvers advertise (the server sets TC). TCP support is mandatory.
 2. **"What does DNSSEC protect against, and what not?"** Forged answers and cache poisoning, for
    validating users. Not privacy (that is DoH/DoT), not a compromised name server holding the key.
 3. **"How does a resolver trust a zone's key?"** The parent publishes its hash in a DS record and
    signs it; the chain ends at the root key built into the resolver.
 4. **"Should we turn on DNSSEC?"** What it protects, what it costs (size, cold-cache lookups,
-   fail-closed outages), and how to do it safely (automated rollovers, ECDSA).
+   fail-closed outages), and the choices in the table above.
 
 ## Check yourself
 
@@ -697,6 +741,8 @@ documents, read in October to December 2026.
 
 - [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035) (1987, still the core standard) — the message format and the original 512-byte UDP limit.
 - [RFC 4033, DNSSEC](https://www.rfc-editor.org/rfc/rfc4033) and [RFC 4034, DNSSEC records](https://www.rfc-editor.org/rfc/rfc4034) (2005) — the chain of trust, the RRSIG fields and the DS digest rule.
+- [RFC 5452, resilience against forged answers](https://www.rfc-editor.org/rfc/rfc5452) (2009) — how attackers trigger queries and the odds of a forged reply landing.
+- [RFC 6781, DNSSEC operational practices](https://www.rfc-editor.org/rfc/rfc6781) (2012) — the order and waiting times of a key rollover.
 - [RFC 8198, aggressive use of the validated cache](https://www.rfc-editor.org/rfc/rfc8198) (2017) — why one NSEC proof answers for a range of names.
 - [RFC 6891, EDNS(0)](https://www.rfc-editor.org/rfc/rfc6891) (2013), [DNS Flag Day 2020](https://www.dnsflagday.net/2020/) (2020) and [RFC 9210, DNS over TCP](https://www.rfc-editor.org/rfc/rfc9210) (2022) — size limits, 1,232 bytes and mandatory TCP.
 - [RFC 8901, multi-signer DNSSEC](https://www.rfc-editor.org/rfc/rfc8901) (2020) — signing one zone at two providers.
@@ -709,4 +755,4 @@ documents, read in October to December 2026.
 - [APNIC: RSA-4096 and DNSSEC response sizes (2021)](https://labs.apnic.net/presentations/store/2021-11-25-rsa4096.pdf) — how big signed key sets get.
 - [CircleID on DNSSEC deployment (2026)](https://circleid.com/posts/dnssec-doesnt-need-a-better-story-it-needs-a-better-tuesday) — who validates and who signs.
 - [DENIC: the .de outage of 5 May 2026](https://blog.denic.de/en/analysis-of-the-dns-outage-on-5-may-2026/) and [Cloudflare's view of it (2026)](https://blog.cloudflare.com/de-tld-outage-dnssec/) — a signing failure at a top-level domain.
-- [ISC: KeyTrap, CVE-2023-50387 (2024)](https://kb.isc.org/docs/cve-2023-50387) and [the KeyTrap paper (2024)](https://arxiv.org/pdf/2406.03133) — validation as an attack surface.
+- [ISC: KeyTrap, CVE-2023-50387 (2024)](https://kb.isc.org/docs/cve-2023-50387) — validation as an attack surface.

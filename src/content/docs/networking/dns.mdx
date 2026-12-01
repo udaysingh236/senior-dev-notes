@@ -146,7 +146,7 @@ protection. No setting wins every row, which is why each name gets its own.
 
 ## The building blocks
 
-The story used seven ideas. Each gets a plain sentence, the reason it exists, a small example, and
+The story used six ideas. Each gets a plain sentence, the reason it exists, a small example, and
 then its precise version.
 
 ### Names and addresses
@@ -303,25 +303,9 @@ caches divided by the TTL:
 | 300 s | 5,000 ÷ 300 = about 17 per second, which is 1,000 per minute |
 | 60 s | 5,000 ÷ 60 = about 83 per second |
 
-What to notice: going from a day to a minute multiplies your query load by 1,440. DNS providers
-often bill per million queries, so the TTL is also a line on an invoice.
-
-"5,000 caches" also hides something, which shows up as soon as you look at real resolvers.
-
-**What anycast is.** **Anycast** means announcing one IP address from many places at once, so
-each user's questions reach the nearest machine that answers to it.
-
-**Why it exists.** A public resolver wants one address that everyone can type into their settings,
-served from many cities, both for speed and so that one city failing does not take it down.
-
-**Example.** A user in Mumbai and a user in Frankfurt both send questions to `1.1.1.1`, and two
-different machines, thousands of kilometres apart, answer them.
-
-**The technical version.** Behind each city there are many independent cache machines, and they
-fetch at different moments, so the same name shows a different remaining TTL depending on which
-one you reach. When we asked three public resolvers for `example.com` at the same moment in
-October 2026, they reported 264, 81 and 300 seconds left. So "one resolver" is really many
-caches, each with its own countdown.
+What to notice: the load follows one over the TTL, so every time you divide the TTL by ten, your
+name servers get ten times the queries. DNS providers often bill per million queries, so the TTL
+is also a line on an invoice.
 
 ## The obvious model, and why it breaks
 
@@ -331,8 +315,9 @@ resolves the name once at startup or resolves it on every request.
 
 To see both fail, we wrote a small authoritative server for this page. It runs on your own
 machine, serves a made-up zone, `shop.example.test`, and lets a script play the operator who
-changes records while clients run. In the code below, `resolve(API)` sends one question straight
-to that server and returns the first address and its TTL:
+changes records while clients run. In the code below, `API` is the name the clients need,
+`api.shop.example.test.`, and `resolve(API)` sends one question straight to that server and returns
+the first address and its TTL:
 
 <Tabs syncKey="lang">
   <TabItem label="Python">
@@ -454,6 +439,24 @@ The authoritative server's TTL is only the first row. The rows below it are set 
 may not control, and the bottom row is not DNS at all. That is why "we lowered the TTL to 60
 seconds" so often ends with traffic on the old server an hour later. Here is each row in turn.
 
+**One resolver address, many caches.** Even the first row below the authoritative server is not
+one cache, because public resolvers run on anycast.
+
+**What anycast is.** **Anycast** means announcing one IP address from many places at once, so
+each user's questions reach the nearest machine that answers to it.
+
+**Why it exists.** A public resolver wants one address that everyone can type into their settings,
+served from many cities, both for speed and so that one city failing does not take it down.
+
+**Example.** A user in Mumbai and a user in Frankfurt both send questions to `1.1.1.1`, and two
+different machines, thousands of kilometres apart, answer them.
+
+**The technical version.** Behind each city there are many independent cache machines, and they
+fetch at different moments, so the same name shows a different remaining TTL depending on which
+one you reach. When we asked three public resolvers for `example.com` at the same moment in
+October 2026, they reported 264, 81 and 300 seconds left. So "one resolver" is really many
+caches, each with its own countdown.
+
 **Resolvers cap TTLs, in both directions.** Resolver software clamps the TTLs it receives to
 limits set in its configuration file. BIND and Unbound are two widely run open-source resolvers.
 Here are Unbound's settings for this, written out with their default values (as of October
@@ -524,6 +527,22 @@ HTTP/2 `GOAWAY` message (the server telling the client "finish what you are doin
 reconnect"), with a maximum lifetime on the client's pool, or with a restart. Watch the old
 server's open connections, not the clock.
 
+**The whole chain, on one change.** Now put every row together. You publish a TTL of 60 s and
+change the address at 12:00:00. Between you and one Java service sit a resolver with
+`cache-min-ttl: 300`, Java's own 30-second cache, and a connection pool whose connections live for
+up to 30 minutes. Each holder took its copy of the old address at a different moment:
+
+| Holder | Took the old address at | Keeps it for | Lets go of it at |
+|---|---|---|---|
+| Authoritative server | — | — | 12:00:00, the moment you change it |
+| Resolver | 11:59:50 | 300 s, its minimum, not your 60 | 11:59:50 + 5 min = 12:04:50 |
+| Java's cache | 12:04:40, from the resolver | 30 s, whatever the TTL says | 12:04:40 + 30 s = 12:05:10 |
+| A pooled connection | opened 12:05:00, using Java's copy | its lifetime, 30 min | 12:05:00 + 30 min = 12:35:00 |
+
+What to notice: you published one minute, and this service sends requests to the old server until
+12:35, 35 minutes after the change. Each row started its countdown from the old copy the row above
+still held, so the delays add up instead of overlapping.
+
 :::note[One sentence to remember]
 The TTL you publish is only the first row: the old address lives as long as the slowest holder
 below it, and an open connection is the slowest of all.
@@ -571,16 +590,11 @@ the name up again (**pinned** clients). The defaults are plan A; then slide the 
 
 <MigrationSim />
 
-At a lead time of zero, the sim switches the old server off with 176 of 200 caches still pointing
-at it, and 28% of all lookups in the next 80 minutes fail; the last cache switches an hour after
-the change. With a lead of 60 minutes, which is one old TTL, the last cache switches within about
-two minutes, and the only failures come from the 2% of clients that never resolve again. A lead
-of 30 minutes leaves 68 caches on the old address and 6% of lookups failing.
-
-The price is in the query counter. With 60-second copies instead of one-hour ones, each cache asks
-up to 3,600 ÷ 60 = 60 times as often. The sim counts about fifty times as many queries, a little
-under sixty because not every cache is asked every minute. That is why the TTL goes back up once
-the move is done.
+The sim is the four-resolver table at a larger size: plan A leaves most caches on the old server
+when it goes off, and a lead of one old TTL leaves only the pinned clients failing. The price is
+in the query counter. With 60-second copies instead of one-hour ones, each cache may ask up to
+3,600 ÷ 60 = 60 times as often; the sim counts a little less than that, because not every cache is
+asked every minute. That is why the TTL goes back up once the move is done.
 
 The full plan uses **`dig`**, a command-line tool that sends one DNS question to the server you
 name after `@` and prints the whole reply:
@@ -608,14 +622,35 @@ box is your zone:
   <Delegation />
 </Figure>
 
-The `.com` servers hand out delegations with a TTL of 172,800 seconds, which is 48 hours. So a
-resolver that learned the old delegation one hour before your switch can keep asking the old
-provider for 48 − 1 = 47 more hours. And the parent's copy is not the only one. The DNS standards
-are published as numbered documents called **RFCs** (requests for comments), and one of them,
-[RFC 2181](https://www.rfc-editor.org/rfc/rfc2181) (section 5.4.1), tells resolvers to trust the
-child zone's own answer above the parent's referral. So a resolver that has asked your old
-provider may keep the old provider's copy of your `NS` records instead. Keep the old provider
-serving an identical zone for at least two days, and update the `NS` records in both zones.
+Picture moving house. The post office (the parent zone) has a forwarding card saying where your
+letters go, and your own letterhead (your zone) prints your address too. If you update only the
+post office, people who copied your address from your old letterhead keep writing to the old
+house, and the old house, still handing out the old letterhead, keeps telling them the old address.
+
+**Why the old copy can win.** The DNS standards are published as numbered documents called
+**RFCs** (requests for comments). One of them, [RFC 2181](https://www.rfc-editor.org/rfc/rfc2181)
+(section 5.4.1), tells resolvers to trust data that comes from a zone's own servers above a
+referral from the parent, because the zone's owner should know best. So once a resolver has
+asked your servers for your `NS` records, it believes *their* list, not the parent's.
+
+**Scenarios on one setup.** You move `example.in` from provider A to provider B on Monday at
+10:00, by changing the `NS` records at the parent through your registrar (the company you bought
+the domain from). Say the parent hands out delegations with a TTL of 172,800 s, which is
+172,800 ÷ 3,600 = 48 hours, as the `.com` servers do, and your zone's own `NS` records also have a
+48-hour TTL. Three resolvers, and two choices for what provider A's copy of your zone says
+afterwards:
+
+| Resolver, and what it holds at Monday 10:00 | If A's copy still lists A's servers | If A's copy is changed to list B's servers |
+|---|---|---|
+| R1: the parent's referral, learned Sunday 11:00 | asks A until Sunday 11:00 + 48 h = Tuesday 11:00, then asks the parent and gets B | the same at the latest; it may move sooner, the first time A's answers tell it "B" |
+| R2: nothing cached | asks the parent, gets B at once | the same |
+| R3: A's own `NS` list, fetched from A on Monday 09:00 | keeps it until Wednesday 09:00, refreshes it **from A**, is told "A" again, and can stay on A for as long as A answers | refreshes from A by Wednesday 09:00 at the latest, is told "B", and moves |
+
+What to notice: R3 is the trap. Changing only the parent leaves resolvers that trust the child's
+own list going round in a loop with the old provider. So the change touches three copies of your
+`NS` records: the parent's (at your registrar), the new provider's copy of your zone, and the old
+provider's copy, which must also list B's servers. Then keep the old provider serving identical
+records for at least 48 hours, so that R1 and R3 get correct answers while they still ask it.
 
 :::note[One sentence to remember]
 The TTL that matters on the day of a change is the one you set one old TTL earlier.
@@ -717,7 +752,7 @@ so a resolver may answer NXDOMAIN for `api.beta.example.in` from that one cached
 ([RFC 8020](https://www.rfc-editor.org/rfc/rfc8020)).
 
 **Failures are cached as well.** When a resolver cannot get an answer at all (the servers time
-out, return SERVFAIL, or send signed data that fails its checks), it now has to remember the
+out, or return SERVFAIL), it now has to remember the
 failure for at least 1 second and at most 5 minutes, and not ask again meanwhile
 ([RFC 9520](https://www.rfc-editor.org/rfc/rfc9520.html), December 2023). The reason is load:
 without it, every user lookup turns into fresh queries to servers that are already struggling.
@@ -782,11 +817,9 @@ servers. You set the record's TTL, the outage length and the share of resolvers 
 
 <OutageSim kind="unreachable" />
 
-The TTL sets how fast the failure spreads; serve-stale sets how much of it users see. With a
-300-second TTL and no serve-stale, every cache in the sim is failing by minute five. At 3,600 s,
-58% of lookups fail after half an hour and almost all by the end of the hour. Serve-stale on half
-the resolvers halves the failure, and on all of them hides it completely. And the moment the
-servers come back, every failing cache recovers on its next lookup.
+The sim is the four-resolver table with 200 resolvers. The TTL sets how fast the failure spreads;
+the serve-stale share sets how much of it users see. And the moment the servers come back, every
+failing cache recovers on its next lookup.
 
 **So what if the servers stay up and answer wrong?** On 19–20 October 2025, AWS published an empty
 record for its DynamoDB database service. AWS keeps those DNS records up to date with automation:
@@ -813,9 +846,9 @@ negative TTL:
 
 <OutageSim kind="empty" />
 
-The spread during the outage is the same as before. The difference is after the fix at +50 min:
-83% of lookups are still failing ten minutes later, and the last failure comes about 15 minutes
-after the fix, one negative TTL. A dead name server is better than a wrong one. The lesson for the
+Compare the two sims after the moment of the fix: the first recovers at once, the second keeps
+failing for up to one negative TTL, the last row of the table above. A dead name server is better
+than a wrong one. The lesson for the
 code that *writes* DNS: check that a plan is still the newest one at the moment you apply it,
 refuse to publish an empty set for a name that has always had addresses, and have a tested way to
 put a known-good record back by hand.
@@ -844,7 +877,7 @@ at 20, 90 and 600 ms. Change one thing at a time:
 | Scenario | Fastest | Band (fastest + 400 ms) | Servers that get queries |
 |---|---|---|---|
 | Normal day | 20 ms | 20 to 420 ms | the 20 ms and 90 ms servers, at random; the 600 ms one gets none until its measurement is forgotten |
-| You add a small "backup" server that answers in 300 ms | 20 ms | 20 to 420 ms | all three in the band, so the backup takes a real share of production queries |
+| You add a small "backup" server that answers in 300 ms | 20 ms | 20 to 420 ms | the 20, 90 and 300 ms servers, so the backup takes a real share of production queries. Even before it is measured, Unbound assumes 376 ms for it, inside the band, so it is tried from the start |
 | The 20 ms server dies | 90 ms | 90 to 490 ms | the 90 ms one and the backup; queries sent to the dead one first wait for a timeout |
 
 Three consequences follow:
@@ -934,13 +967,10 @@ resolvers, the share of clients that take the first address, and the TTL:
 
 <RoundRobinSim />
 
-Three things to take away. First, the imbalance at any moment is set by how big the largest
-resolvers are and how many clients take the first address, not by the TTL: with ten resolvers the
-busiest server peaks at about 3.5 times its share, and some server is always above 1.5 times.
-Second, the TTL sets only how long one server stays hot: up to 10 minutes at 300 s, under 2
-minutes at 30 s, most of an hour at 1,800 s. Third, averages lie: over two hours the busiest
-server looks only 1.19 times busier than fair, so dashboards built on averages miss the overload
-that matters. Size servers behind DNS balancing for the peak, and put a real load balancer behind
+Three things to take away. First, how uneven the load is at any moment depends on how big the
+largest resolvers are and how many clients take the first address, not on the TTL. Second, the
+TTL sets only how long one server stays hot: try 30 s and then 1,800 s. Third, averages lie, as in
+the three-period table: dashboards built on averages miss the overload that matters. Size servers behind DNS balancing for the peak, and put a real load balancer behind
 each address.
 
 **Failover through DNS is slow by construction.** A **health check** is a probe that a DNS
@@ -1369,10 +1399,10 @@ behind each address.
 
 ## Recap
 
-- A DNS answer is a **lease** you cannot recall. Plan for the longest time *any* holder might keep
-  it: resolver caps, runtime caches (Java 30 s, Chrome 60 s) and open connections.
-- After a change, copies live for up to the **old** TTL. Lower it one old TTL ahead, change, drain
-  the old server's connections, then switch it off.
+- Plan for the longest time *any* holder keeps an answer: resolver caps, runtime caches (Java
+  30 s, Chrome 60 s) and open connections, whose delays add up.
+- Lower the TTL one **old** TTL ahead, change, drain the old server's connections, then switch it
+  off. Moving name servers means changing the parent's and both providers' `NS` records.
 - **"No" is cached**: NXDOMAIN and NODATA for the smaller of the SOA's TTL and its minimum, and
   resolution failures for 1 s to 5 min. An NXDOMAIN also covers every name below it.
 - In an outage, failures grow with **time ÷ TTL**; serve-stale hides an unreachable server but never
