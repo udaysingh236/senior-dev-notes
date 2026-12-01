@@ -1,0 +1,741 @@
+---
+title: TCP Flow and Congestion Control
+description: How TCP decides how much data to send before it waits for an answer, explained with one small example and then in depth. The receive window, the bandwidth-delay product, slow start, what happens after a loss under Reno and CUBIC, the restart after idle, and BBR.
+tagline: Why a new connection is slow even on a fast line, and how TCP finds out how much the receiver and the network can take.
+difficulty: intermediate
+track: networking
+prerequisites: [tcp-vs-udp, latency-vs-throughput]
+next: [tls, http-evolution, connection-pooling, backpressure]
+lastReviewed: 2026-12-01
+sidebar:
+  order: 2.5
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Figure from '../../../components/Figure.astro';
+import NextTopics from '../../../components/NextTopics.astro';
+import MentalModel from '../../../components/diagrams/tcp-vs-udp-congestion-control/MentalModel.astro';
+import SlidingWindow from '../../../components/diagrams/tcp-vs-udp-congestion-control/SlidingWindow.astro';
+import RequestTimeline from '../../../components/diagrams/tcp-vs-udp-congestion-control/RequestTimeline.astro';
+import CwndSim from '../../../components/sims/tcp-vs-udp-congestion-control/CwndSim.astro';
+
+## The question
+
+A server 100 ms away sends you a 1 MB file over a brand-new connection. On a 50 Mbit/s line it takes
+about 0.7 seconds. Move to a 1 Gbit/s line, twenty times faster, and it still takes about
+0.7 seconds. Why does a faster line not help?
+
+The short answer: TCP does not know how fast the path is, so it does not send the whole file at
+once. It sends a little, waits one round trip to hear that it arrived, then sends twice as much, and
+so on. On a new connection the file is done after a certain number of those waits, and the number of
+waits depends on the file size, not on the line. A faster line only shortens the moments in between.
+
+This page explains why TCP holds back, the two limits it uses to decide how much to send, and what
+those limits cost. It builds on the [TCP vs UDP page](/networking/tcp-vs-udp/), which explains
+packets, segments, acknowledgements (ACKs) and the round-trip time (RTT). If those words are new,
+read that page first.
+
+## The idea in plain words
+
+### The picture: lorries to a warehouse you cannot see
+
+Imagine you run a depot that sends goods by lorry to a warehouse across town. You cannot see the
+roads, and you cannot see inside the warehouse. All you get back is a receipt for each lorry that
+arrives, and every receipt also says how much shelf space the warehouse has left.
+
+Two things can go wrong if you send too many lorries at once:
+
+- **The warehouse runs out of shelf space.** Goods that arrive with nowhere to go are thrown away.
+  You avoid that by never having more lorries on the road than the free space on the last receipt.
+- **The roads jam.** A junction can only let so many lorries through a minute; the rest wait in a
+  queue, and when the queue is full, new lorries are turned away and their goods are lost. You cannot
+  see the roads, so you guess: start with a few lorries, send more each time receipts come back, and
+  cut back as soon as a lorry goes missing.
+
+On any trip you send at most the smaller of the two numbers: the free shelf space and your guess
+about the roads. That is all of TCP flow and congestion control. Here is how each part of the picture
+maps to the real thing:
+
+| In the picture | In TCP |
+|---|---|
+| One lorry load | One **segment**: about 1,460 bytes of your data in one packet |
+| The receipt | An **ACK**: "I have every byte up to here" |
+| Free shelf space written on the receipt | The **receive window**: how many more bytes the receiver's buffer can take |
+| Never sending more than the shelf space | **Flow control**: protecting the receiver |
+| Your guess about the roads | The **congestion window** (cwnd): the sender's estimate of what the path can carry |
+| Guessing, growing, cutting back | **Congestion control**: protecting the network |
+| A junction with a queue | A **router**, with a waiting line for packets it cannot forward yet |
+| A lorry turned away at a full queue | A packet dropped by a router |
+| The time from sending a lorry to getting its receipt | The round-trip time |
+
+The picture stops working in one place: real lorries are not turned away on purpose. Routers are.
+Dropping a packet is the only way most routers have to tell senders "too much", and TCP reads every
+loss as that message.
+
+<Figure caption="TCP keeps two numbers: the free room the receiver reports on every ACK, and its own guess at what the road can carry. It never has more on the road than the smaller of the two.">
+  <MentalModel />
+</Figure>
+
+### Two words we need: "in flight" and "window"
+
+**In flight.** A segment is **in flight** from the moment it is sent until its ACK comes back. It
+exists because the sender must remember every unacknowledged segment, in case it has to send it
+again. Example: the sender sent segments 1 to 10 and has ACKs for 1 to 4, so 6 segments are in
+flight. Precisely: the bytes in flight are the bytes between the highest byte acknowledged and the
+highest byte sent.
+
+**Window.** A **window** is a limit on the bytes in flight. It exists so the sender knows when to
+stop and wait. Example: with a window of 10 segments, the sender sends 10, stops, and sends more
+only as ACKs come back. Precisely: TCP may send only while bytes in flight are below the smaller of
+the receive window and the congestion window.
+
+A window of 10 segments with a 100 ms round trip means about 10 segments every 100 ms: everything
+the sender may send goes out, and the next batch has to wait for the ACKs. So **a window sets the
+speed: one window per round trip.** Hold on to that sentence; the whole page builds on it.
+
+### One small setup
+
+We fix tiny numbers once and change one thing at a time. They are made up so you can follow them in
+your head, not measured:
+
+- The round trip is **100 ms**.
+- The receiver has room for **40 segments**.
+- The road delivers **30 segments per round trip**. That is the most the path can carry.
+- The router in the middle can hold **10 more** in its waiting line.
+- A new connection starts with a guess of **10 segments**, and every ACK raises the guess by one
+  segment.
+
+The last rule means the guess doubles every round trip: if 10 segments go out and all 10 come back
+acknowledged, the guess grows by 10, to 20. This start, small and doubling, is called **slow
+start**.
+
+**Scenario 1: a small reply of 8 segments.** The first guess is 10, so all 8 go out at once and
+the reply is done in one round trip. Neither limit matters. This is the normal case for a short
+API response.
+
+**Scenario 2: a reply of 60 segments on a new connection.** Now the guess matters:
+
+| Round trip | Guess (cwnd) | Free room | Segments sent this trip | Sent so far |
+|---|---|---|---|---|
+| 1 | 10 | 40 | 10 | 10 |
+| 2 | 20 | 40 | 20 | 30 |
+| 3 | 40 | 40 | 30 (the rest) | 60 |
+
+Three round trips, 300 ms. Now run the same 60 segments on a connection that has been busy for a
+while, whose guess has already grown to 30, the most the road can carry: 30 in the first round trip,
+30 in the second, done in 200 ms. Same reply, two settings:
+
+| Same 60 segments | Round trips | Time |
+|---|---|---|
+| New connection (guess starts at 10) | 3 | 300 ms |
+| Warm connection (guess already 30) | 2 | 200 ms |
+
+The extra round trip is the cost of not knowing the road. Engineers call a connection whose window
+has already grown **warm**, and a new one **cold**.
+
+**Scenario 3: a long download, going over the edge.** The guess keeps doubling until the road says
+no:
+
+| Round trip | Guess | On the road | In the router's line | Dropped |
+|---|---|---|---|---|
+| 3 | 40 | 30 | 10 | 0 |
+| 4 | 80, but free room is 40 | 30 | 10 | 0 |
+
+At round trip 3 the guess of 40 is more than the road's 30, so 10 segments wait in the router's
+line. Nothing is lost yet; those 10 only arrive a little later. At round trip 4 the guess would allow
+80, but the receiver has room for only 40, so the sender sends 40. Flow control has saved the network
+here, by luck.
+
+Now give the receiver room for 200 segments instead, and send the same download:
+
+| Round trip | Guess | Sent | Road + line can take | Dropped |
+|---|---|---|---|---|
+| 3 | 40 | 40 | 30 + 10 = 40 | 0 |
+| 4 | 80 | 80 | 40 | 80 − 40 = 40 |
+| 5 | cut to 40 | 40 | 40 | 0 |
+
+At round trip 4 the line overflows and the router drops 40 segments. The sender sees the losses as
+missing ACKs, resends those segments, and cuts its guess in half, to 40. From then on it grows the
+guess slowly, by one segment per round trip, to find the edge again without falling over it.
+
+**Scenario 4: the receiver stops reading.** Say the receiving program is busy and does not read for
+a while. Every segment that arrives stays in its buffer, so the free room on each ACK shrinks: 40,
+then 20, then 0. At 0 the sender stops and waits. Nothing is lost, and nothing is resent. When the
+program reads again, the next ACK reports free room again and the sender carries on. A receiver
+slowing a sender down like this is called **backpressure**.
+
+### Why it matters
+
+Without these two limits, a sender sends as fast as its own network card allows. The TCP vs UDP
+page measured what happens then: a UDP sender on one machine sent 5,000 messages in 14 ms to a
+receiver that could handle 5,000 a second, and 98% of them were thrown away with no error. With flow
+control, a TCP sender in the same place would have slowed to the receiver's pace and lost nothing.
+
+The network-wide version is worse, and it happened. In 1986, before TCP had congestion control, the
+early internet's senders resent lost packets as fast as they could into routers that were already
+full, which made the routers fuller still. Throughput between two sites at Berkeley fell by a factor
+of about a thousand. Congestion control was the fix
+([Jacobson and Karels, 1988, kept as history](https://ee.lbl.gov/papers/congavoid.pdf)).
+
+### One thing beginners often confuse
+
+Flow control and congestion control sound like the same thing. They are not. **Flow control
+protects the receiver**: the receiver tells the sender its free room on every ACK, so the number is
+known exactly. **Congestion control protects the network**: nobody tells the sender how full the
+routers are, so it guesses, and adjusts the guess from what it sees. Two different numbers, set by
+two different machines, and the sender obeys the smaller.
+
+And "slow start" is not slow. The window doubles every round trip, which is fast growth. The name
+means it starts from a small window instead of sending everything at once.
+
+:::tip[If you stop here]
+- TCP never has more bytes in flight than a **window**, so it sends at most **one window per round trip**.
+- The window is the smaller of two limits: the receiver's free room (**flow control**) and the
+  sender's guess at what the network can carry (**congestion control**).
+- A new connection starts with a guess of 10 segments and doubles it every round trip (**slow
+  start**). A loss tells the sender it went too far, so it cuts the guess and grows it carefully again.
+- So on a new connection, the number of round trips, not the line speed, decides how long a
+  response takes. Reusing a warm connection skips the climb.
+:::
+
+The one sentence to remember: **TCP sends one window per round trip, and it has to learn how big
+that window may be.**
+
+## Going deeper
+
+Part 1 used made-up numbers. Here is the real puzzle. A transfer between two data centres 100 ms
+apart, on a 1 Gbit/s link, runs at about 1.4 Mbit/s for hours. Nothing is broken: no errors, no
+alarms, and the link is almost empty. The receive window is large, and slow start ended long ago.
+What holds it there?
+
+The answer comes from how TCP reacts to loss, and it takes three steps to get there: how big the
+window must be to fill a link, how the window grows on a new connection, and what one loss does to
+it. Here is the map of every mechanism on this page, from the one you already know to the cleverest:
+
+| Mechanism | Which limit | What it does | Section |
+|---|---|---|---|
+| Receive window and window scaling | flow control | the receiver's free room, on every ACK | [The receive window](#the-receive-window-and-the-size-of-the-pipe) |
+| Slow start | congestion control | start at 10 segments, double every round trip | [Slow start](#slow-start-in-real-numbers) |
+| Reno | congestion control | after a loss, halve, then add one segment per round trip | [After a loss](#after-a-loss-reno-then-cubic) |
+| CUBIC | congestion control | after a loss, cut to 70%, then regrow by elapsed time | [After a loss](#after-a-loss-reno-then-cubic) |
+| Restart after idle | congestion control | shrink the window after a quiet spell | [Idle](#idle-connections-start-over) |
+| HyStart and BBR | congestion control | watch delay instead of waiting for a loss | [Without waiting for a loss](#without-waiting-for-a-loss-hystart-and-bbr) |
+
+## The obvious fix, and why it breaks
+
+The obvious fix for a slow transfer is "buy a faster link". It does nothing for a new connection,
+because slow start's round trips are set by the size of the response, and nothing for the 1.4 Mbit/s
+transfer, because the loss rate holds it there. The sections below show both in numbers.
+
+The second obvious fix is "send faster and resend anything lost". That is what senders did in 1986,
+and it is how a network collapses: every resend adds to the queues that caused the loss. The rule
+that came out of it still holds, also for programs that use UDP:
+[RFC 8085](https://www.rfc-editor.org/rfc/rfc8085), the guidelines for UDP applications from the
+IETF (the body that standardises internet protocols; its numbered documents are called RFCs),
+says anything that sends more than a little over UDP must control its rate in a way comparable to
+TCP.
+
+## How it works, piece by piece
+
+### The receive window, and the size of the pipe
+
+Start with the limit you already know from the warehouse: free shelf space. Every ACK carries a
+**receive window**: how many more bytes the receiver's buffer can take right now. Picture the byte
+stream as a row of bytes with the window laid over it like a frame:
+
+<Figure caption="With a 4,000-byte window, after ACK 2001 the sender may have bytes 2,001 to 6,000 out; byte 6,001 must wait. ACK 3001 moves the frame 1,000 bytes to the right and lets 1,000 more bytes go. This is the sliding window.">
+  <SlidingWindow />
+</Figure>
+
+Each ACK slides the frame forward by the bytes it confirms, which is why this is called a **sliding
+window**. If the receiving program stops reading, the frame stops moving and its right edge stays
+put, which is Scenario 4 from Part 1.
+
+**One window per round trip, in real numbers.** With a 4,000-byte window and a 100 ms round trip,
+the sender sends 4,000 bytes and then waits for ACKs. That is 4,000 bytes every 0.1 s, and
+4,000 ÷ 0.1 = 40,000 bytes a second, 40 KB/s, however fast the link is.
+
+**How big must the window be?** Turn the rule around. To keep a 100 Mbit/s link busy over a 100 ms
+round trip, you need **1.25 MB** in flight at all times. Here is the working:
+
+1. 100 Mbit/s is 100,000,000 bits a second.
+2. A byte is 8 bits, so that is 100,000,000 ÷ 8 = 12,500,000 bytes a second.
+3. A round trip of 100 ms is 0.1 s.
+4. In one round trip the link carries 12,500,000 × 0.1 = 1,250,000 bytes, which is 1.25 MB.
+
+That product of bandwidth and round-trip time is the **bandwidth-delay product** (BDP): how many
+bytes fit "inside the pipe" at once. It is the size of Part 1's road, in bytes. A window smaller than
+the BDP leaves the link partly idle; a window larger than it fills router queues.
+
+**The 16-bit limit.** The window field in the TCP header is 16 bits, so on its own it can say at
+most 65,535 bytes. On our 100 ms path that caps the speed at about **5.2 Mbit/s**:
+
+1. 65,535 bytes is 65,535 × 8 = 524,280 bits.
+2. The sender may send that once per round trip, 0.1 s.
+3. 524,280 ÷ 0.1 = 5,242,800 bits a second, about 5.2 Mbit/s.
+
+The **window scale** option ([RFC 7323](https://www.rfc-editor.org/rfc/rfc7323)), agreed during
+the handshake, multiplies the field and lifts the limit to about 1 GB. Every modern system uses it.
+
+**Same path, two settings.** A 100 MB file over that 100 Mbit/s, 100 ms path. 100 MB is
+100 × 8 = 800 Mbit.
+
+| Window | Speed | Time for 100 MB |
+|---|---|---|
+| 64 KB (no scaling, or a capped buffer) | 5.2 Mbit/s | 800 ÷ 5.2 ≈ 154 s |
+| 1.25 MB (one BDP) | 100 Mbit/s | 800 ÷ 100 = 8 s |
+
+Notice that nothing is lost in the slow row. It is slow only because the window is small.
+
+**Decode the setting you will meet.** On Linux, the receive buffer, and so the largest window a
+connection can advertise, is set by the `tcp_rmem` sysctl (a **sysctl** is a kernel setting an
+administrator can read or change while the machine runs). Reading it on the Linux machine that ran
+this page's examples gives:
+
+```text title="sysctl net.ipv4.tcp_rmem"
+net.ipv4.tcp_rmem = 4096	131072	33554432
+```
+
+| Value | Meaning |
+|---|---|
+| 4096 | the smallest buffer a TCP socket keeps, 4 KB, even when memory is short |
+| 131072 | the starting buffer, 128 KB, which gives a first advertised window of 65,535 bytes |
+| 33554432 | the most Linux will grow the buffer to on its own, 32 MB; the default lies between 128 KB and 32 MB depending on the machine's memory |
+
+Linux grows each connection's buffer automatically up to the third number
+([kernel docs](https://docs.kernel.org/networking/ip-sysctl.html), as of December 2026). A program
+that sets its own buffer size with `SO_RCVBUF`, a socket option (a setting a program can change on
+one socket), turns that growth off for its socket.
+So when a transfer between distant machines is slow, nothing is lost and the link is idle, a capped
+buffer is the first thing to check.
+
+The sentence to remember: **a connection can go no faster than one window per round trip, so the
+window must be at least bandwidth × round-trip time.**
+
+### Slow start in real numbers
+
+The receive window says what the receiver can take. On a new connection the sender has no idea what
+the network can take, so it starts the congestion window small, as in Part 1. Real TCP starts at
+**10 segments**, about 14.6 KB (10 × 1,460 bytes)
+([RFC 6928](https://www.rfc-editor.org/rfc/rfc6928)). Every segment acknowledged adds one segment
+to the window, so the window doubles each round trip:
+
+| Round trip | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| cwnd (segments) | 10 | 20 | 40 | 80 |
+| Sent so far | 14.6 KB | 43.8 KB | 102 KB | 219 KB |
+
+The last row adds up the windows: 10 segments, then 10 + 20 = 30, then 30 + 40 = 70, then
+70 + 80 = 150, each times 1.46 KB (so 150 × 1.46 ≈ 219 KB).
+
+So a 100 KB response is done in round trip 3: after two round trips only 43.8 KB has gone, and after
+three, 102 KB has. Carry the table on and 1 MB needs 7 round trips. That number depends only on how
+many times the window must double, not on the link. This is the opening question answered: 7 round
+trips of 100 ms is 700 ms on any link.
+
+**Where the time goes in one ordinary request.** Take a 100 KB HTTPS response on a new connection,
+100 ms away, on a 50 Mbit/s link. Before any data moves, TCP's handshake costs one round trip, and
+HTTPS adds **TLS**, the layer that encrypts the connection, whose version 1.3 costs one more (the
+[TLS page](/networking/tls/) explains it). The figure lays the round trips out end to end; read it
+from top to bottom.
+
+<Figure caption="One 100 KB response on a new connection takes about 509 ms. The bytes need 16 ms of the link; the rest is two handshake round trips and three slow-start round trips, each waiting for acknowledgements before the window may grow.">
+  <RequestTimeline />
+</Figure>
+
+Two of the five round trips are handshakes, and three are slow start sending 10, 20 and then the
+last 39 segments. The link alone could have carried the 100 KB in 16 ms: 100,000 bytes × 8 =
+800,000 bits, and 800,000 ÷ 50,000,000 bits a second = 0.016 s. Nothing in this picture is lost or
+broken; it is TCP being careful.
+
+**Same response, two settings, two links.** The calculator below does Part 1's counting for real
+sizes: round trips on a cold connection (starting at 10 segments) and a warm one (window already one
+BDP), on a 50 Mbit/s and a 1 Gbit/s link, with a 100 ms round trip.
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="slow_start.py"
+# runnable version: examples/tcp-vs-udp-congestion-control/python/slow_start.py
+MSS = 1460  # bytes of data in one segment
+INITIAL_WINDOW = 10  # segments, RFC 6928
+
+
+def pipe_segments(bandwidth_bits: float, rtt_s: float) -> float:
+    """The bandwidth-delay product: how many segments fit in the pipe during one round trip."""
+    return bandwidth_bits / 8 * rtt_s / MSS
+
+
+def round_trips(size_bytes: int, bandwidth_bits: float, rtt_s: float, warm: bool) -> int:
+    """Round trips to send the response. Cold: 10, 20, 40, ... segments. Warm: a full pipe."""
+    segments = math.ceil(size_bytes / MSS)
+    pipe = pipe_segments(bandwidth_bits, rtt_s)
+    window = pipe if warm else INITIAL_WINDOW
+    sent, rounds = 0.0, 0
+    while sent < segments:
+        sent += min(window, pipe)  # the link cannot carry more than one pipe per round trip
+        window *= 2  # every segment acknowledged adds one segment: the window doubles
+        rounds += 1
+    return rounds
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="slow-start.mjs"
+// runnable version: examples/tcp-vs-udp-congestion-control/js/slow-start.mjs
+const MSS = 1460; // bytes of data in one segment
+const INITIAL_WINDOW = 10; // segments, RFC 6928
+
+/** The bandwidth-delay product: how many segments fit in the pipe during one round trip. */
+function pipeSegments(bandwidthBits, rttS) {
+  return ((bandwidthBits / 8) * rttS) / MSS;
+}
+
+/** Round trips to send the response. Cold: 10, 20, 40, ... segments. Warm: a full pipe. */
+function roundTrips(sizeBytes, bandwidthBits, rttS, warm) {
+  const segments = Math.ceil(sizeBytes / MSS);
+  const pipe = pipeSegments(bandwidthBits, rttS);
+  let window = warm ? pipe : INITIAL_WINDOW;
+  let sent = 0;
+  let rounds = 0;
+  while (sent < segments) {
+    sent += Math.min(window, pipe); // the link cannot carry more than one pipe per round trip
+    window *= 2; // every segment acknowledged adds one segment: the window doubles
+    rounds++;
+  }
+  return rounds;
+}
+```
+  </TabItem>
+</Tabs>
+
+```text title="python slow_start.py (node slow-start.mjs prints the same)"
+100 ms round trip. Round trips to send the response (handshakes not counted):
+         | 50 Mbit/s link | 1 Gbit/s link
+    size |   cold   warm |   cold   warm
+   14 KB |      1      1 |      1      1
+  100 KB |      3      1 |      3      1
+ 1000 KB |      7      2 |      7      1
+10000 KB |     21     17 |     10      1
+```
+
+Read the columns in pairs. For 100 KB and 1 MB the cold column is the same on both links, 3 and 7:
+bandwidth bought nothing, and a warm connection saved most of the round trips. Only for 10 MB does
+the link start to matter: at 50 Mbit/s one round trip carries at most one BDP, 625,000 bytes
+(50,000,000 ÷ 8 × 0.1), so even a warm connection needs 17 round trips. **On a new connection, small
+and medium responses are limited by round trips; only large ones are limited by bandwidth.**
+
+That is why teams reuse connections (a **connection pool** keeps a few open and lends them out) and
+put servers closer to users: fewer handshakes, no climb, shorter round trips.
+
+### After a loss: Reno, then CUBIC
+
+Slow start ends in one of two ways: the window reaches the receive window, or a packet is lost. A
+classic TCP treats every loss as Scenario 3's message, "a queue overflowed", and reacts. There are
+two common reactions; we start with the simpler one.
+
+**Reno, the classic.** On a loss, halve the window. Then add one segment per round trip, slowly
+walking back towards the edge. In numbers: with the window at 100 segments when a loss happens on a
+100 ms path, Reno drops to 50, and needs 100 − 50 = 50 round trips of 0.1 s to climb back, which is
+5 seconds.
+
+Drawn over time, the window climbs in a straight line, drops by half at a loss, and climbs again: a
+shape engineers call a **sawtooth**.
+
+**CUBIC, the default today.** Five seconds to recover is a long time on a fast path. **CUBIC**
+([RFC 9438](https://www.rfc-editor.org/rfc/rfc9438)), the default congestion control in the TCP
+code of Linux, Windows and Apple's systems, changes two things. It cuts less, to 70% instead of 50%.
+And it regrows by time since the loss, not by round trips, along a curve shaped to be fast when far
+below the window where the loss happened (called *W*max), nearly flat near it, and fast again past
+it.
+
+**Same loss, two algorithms.** Window at the loss: 100 segments, round trip 100 ms. Reno's numbers
+are 50 plus one segment per 0.1 s; CUBIC's come from RFC 9438's formula with its standard constants:
+
+| Seconds after the loss | 0 | 2 | 4.2 | 6 | 8 |
+|---|---|---|---|---|---|
+| Reno cwnd (segments) | 50 | 70 | 92 | 110 | 130 |
+| CUBIC cwnd (segments) | 70 | 96 | 100 | 102 | 122 |
+
+Notice two things. CUBIC is back near 100 within 2 seconds, while Reno is still at 70. And CUBIC then
+pauses around 100, where the last loss happened, before probing faster again; Reno climbs at the
+same steady pace the whole time.
+
+**What one loss in a hundred costs.** Now the puzzle from "Going deeper". On a path with random
+loss, the sawtooth never ends: every time the window climbs, another loss cuts it. Here is the
+arithmetic for Reno, with numbers small enough to follow:
+
+1. Suppose the window climbs from 8 to 16 segments, loses one packet, drops back to 8, and repeats.
+2. One climb takes 8 round trips (from 8 up to 16, one segment at a time).
+3. The window averages about 12 segments over the climb, so each cycle sends about
+   8 × 12 = 96 segments, roughly 100, with one loss.
+4. One loss per 100 segments is a 1% loss rate. So at 1% loss the window settles into exactly this
+   8-to-16 sawtooth.
+5. 12 segments per 100 ms round trip is 12 × 1,460 = 17,520 bytes every 0.1 s, which is
+   175,200 bytes a second, or 175,200 × 8 ≈ **1.4 Mbit/s**. The link speed appears nowhere in
+   this calculation.
+
+The general version of this is the Mathis formula
+([Mathis et al., 1997, kept as history](https://courses.cs.duke.edu/fall24/compsci514/readings/mathis-tcpmodel-ccr97.pdf)).
+It needs one piece of school maths: the **square root** of a number is the number that, multiplied
+by itself, gives it back. The square root of 0.01 is 0.1, because 0.1 × 0.1 = 0.01. In words, the
+long-run rate is the segment size divided by the round trip, times 1.22, divided by the square root of
+the loss rate:
+
+> rate ≈ (MSS ÷ RTT) × 1.22 ÷ √*p*
+
+Here MSS is the segment size in bytes (1,460), RTT the round trip in seconds and *p* the loss rate
+(0.01 for 1%). Plug in our numbers: 1,460 ÷ 0.1 = 14,600; 14,600 × 1.22 = 17,812; 17,812 ÷ 0.1 =
+178,120 bytes a second; 178,120 × 8 ≈ 1.4 Mbit/s. The same answer as the step-by-step version. The
+calculator from the previous section prints the four cases worth comparing:
+
+```text title="python slow_start.py, second half"
+Long-run rate under random loss (Mathis), whatever the link speed:
+  loss 1.0%, round trip 100 ms:   1.4 Mbit/s
+  loss 1.0%, round trip  50 ms:   2.8 Mbit/s
+  loss 0.1%, round trip 100 ms:   4.5 Mbit/s
+  loss 0.1%, round trip  50 ms:   9.0 Mbit/s
+```
+
+Halving the round trip doubles the rate. Cutting the loss ten times raises it only about 3.2 times,
+because √10 ≈ 3.2. **On a lossy path, loss and distance cap the speed, not the link.**
+
+The simulation runs one connection sending the same response again and again, so you can see all of
+this happen. Each bar is one round trip: how many segments the sender had in flight. The dashed line
+is the pipe, one BDP. The **bottleneck**, the slowest link on the path, can queue one more pipe's
+worth, and anything beyond that is dropped.
+
+<CwndSim />
+
+At the defaults (a 1 MB response, 100 ms away, 50 Mbit/s), the first response climbs 10, 20, 40,
+80, 160, 320 and finishes in the seventh round trip, **713 ms**. The link alone needs 260 ms: one
+100 ms round trip plus 160 ms to push the bytes (1 MB is 1,000,000 × 8 = 8,000,000 bits, and
+8,000,000 ÷ 50,000,000 = 0.16 s). The second response, on the now warm connection, takes about
+that. Slide the bandwidth to 1,000 Mbit/s and the first response takes 701 ms: twenty times the
+bandwidth bought 713 − 701 = 12 ms.
+
+Then set the response to 5,000 KB and random loss to 1%. The window never gets near the pipe: each
+loss cuts it, and it climbs back by only a few segments per round trip. The sim settles at about
+1.6 Mbit/s on the 50 Mbit/s link. That is a little above the Mathis figure, because the sim follows
+CUBIC, which cuts less and regrows faster than Reno.
+
+The sentence to remember: **a loss-based TCP reads every loss as "too fast", so on a lossy path its
+speed is set by the loss rate and the round trip.**
+
+### Idle connections start over
+
+A warm connection skips slow start. Does it stay warm? Not if it goes quiet. If a connection sends
+nothing for longer than one **retransmission timeout** (RTO, the timer TCP uses to decide a segment
+is lost, about 300 ms on a 100 ms Linux path, as the TCP vs UDP page works out), Linux shrinks the
+window before sending again, because what it learned about the path may be out of date. The setting
+is `tcp_slow_start_after_idle`, on by default
+([kernel docs](https://docs.kernel.org/networking/ip-sysctl.html), as of December 2026).
+
+In the simulation, slide the idle gap to 1,000 ms. The window halves once for every RTO of idle time:
+1,000 ÷ 300 ≈ 3 times, so it falls from 640 segments to 640 ÷ 2 ÷ 2 ÷ 2 = 80. Same input, two
+settings:
+
+| Idle gap between responses | Window at the next response | Time for each warm 1 MB response |
+|---|---|---|
+| 0 ms | 640 segments | about 260 ms |
+| 1,000 ms | 80 segments | 429 ms |
+
+This is the trap in "we reuse connections, so slow start is not our problem": a connection that
+idles for a second between bursts climbs part of slow start again on every burst. Servers that hold
+long-lived connections between machines in their own network (HTTP/2, gRPC, database proxies) often
+turn the setting off for exactly this reason.
+
+```text title="sysctl net.ipv4.tcp_slow_start_after_idle"
+net.ipv4.tcp_slow_start_after_idle = 1
+```
+
+A 1 means on, the default; 0 turns the shrink off for every connection on that machine.
+
+### Without waiting for a loss: HyStart and BBR
+
+Everything so far waits for a loss to learn that it went too far, and a loss means a queue already
+overflowed. The newer ideas look at something that changes earlier: delay. When a router's waiting
+line grows, packets wait longer in it, so round trips get longer before anything is dropped.
+
+**HyStart.** Linux's CUBIC watches the round-trip time during slow start, and when it starts rising,
+leaves slow start before the first loss. It rarely overshoots as hard as the sim's 5 MB run
+([netdev 0x1A, 2026](https://netdevconf.info/0x1A/sessions/talk/validation-and-evaluation-of-hystart-for-linux.html)).
+
+**BBR.** Google's **BBR** goes further and does not use loss as its main signal at all. It keeps two
+measurements: the highest delivery rate it has seen recently (the bottleneck's bandwidth) and the
+lowest round trip over the last 10 seconds (the path with empty queues). Their product is its
+estimate of the BDP, and it spaces its packets evenly in time to send at that rate. It reacts to loss
+only above a threshold, so random loss of around 1% does not shrink its window the way it shrinks
+CUBIC's. Its third version is an IETF draft, not a standard, as of December 2026
+([draft-ietf-ccwg-bbr-07](https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/)).
+
+Which one a Linux machine uses is a sysctl too. Most distributions ship CUBIC; the machine that ran
+this page's examples had been switched to BBR by its operator:
+
+```text title="sysctl net.ipv4.tcp_congestion_control"
+net.ipv4.tcp_congestion_control = bbr
+```
+
+## Choosing between them
+
+Most of the time you do not choose: the operating system does. You choose when you run the servers.
+
+| | Reno | CUBIC | BBR |
+|---|---|---|---|
+| Signal it reacts to | loss | loss | measured bandwidth and minimum round trip |
+| Cut on a loss | to 50% | to 70% | only when loss passes a threshold |
+| Regrowth | one segment per round trip | by elapsed time, flat near the last loss | paced at the measured rate |
+| Random loss of 1% | very slow | slow | holds up well |
+| Status | the classic, used to describe TCP | default in Linux, Windows and Apple systems | an IETF draft; available in Linux |
+
+One line to remember each:
+
+- **Reno**: halve on loss, add one per round trip; the sawtooth.
+- **CUBIC**: cut less, regrow by the clock, pause where it last fell.
+- **BBR**: measure the pipe, send at its rate, do not panic at every loss.
+
+In practice: leave CUBIC on unless measurements on your own traffic say otherwise. Consider BBR for
+servers that send large responses over long, slightly lossy paths, and test it, because it can take
+more than its share of a link shared with CUBIC flows.
+
+## Build it yourself
+
+The calculator above is the whole build for this page: both files are in
+[examples/tcp-vs-udp-congestion-control](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/tcp-vs-udp-congestion-control),
+standard library only, and the outputs shown came from running them in December 2026. Change the
+round trip, the link speed or the initial window and watch which column moves.
+
+:::tip[See it on your own machine]
+On Linux, `ss -ti` lists each TCP connection with its `cwnd` (congestion window, in segments), `rtt`
+(smoothed round trip and its variation, in ms) and `rto`. Open a large download and run it a few
+times: you can watch `cwnd` climb.
+:::
+
+## How real systems do it
+
+**The default everywhere is CUBIC.** RFC 9438 records it as the default in the TCP code of Linux,
+Windows and Apple's systems, so almost every connection you open runs the table in the "After a
+loss" section.
+
+**Initial window of 10.** RFC 6928 raised the first window from about 3 segments to 10, so a reply up
+to about 14.6 KB fits in the first round trip. That is why teams try to keep the first part of a web
+page, and small API responses, under about 14 KB.
+
+**Long-lived connections between services.** HTTP/2, gRPC and database drivers keep connections
+open and reuse them, which skips both handshakes and slow start; the idle restart above is the reason
+some operators turn `tcp_slow_start_after_idle` off on those hosts.
+
+## Gotchas
+
+:::caution[A buffer someone capped years ago]
+A program or a tuning guide sets `SO_RCVBUF` or `tcp_rmem` small, and every long-distance transfer
+from that host runs at a fraction of the link with no loss and no error. The window table in "The
+receive window" shows the size of the effect. Check the buffer before blaming the network.
+:::
+
+:::caution[Warm connections that go cold]
+Connection reuse only helps while the connection stays warm. Traffic in bursts a second or more apart
+pays part of slow start every time, unless `tcp_slow_start_after_idle` is off.
+:::
+
+:::danger[A UDP sender without rate control]
+UDP has no congestion control. A program that sends large amounts of data over UDP as fast as the
+socket accepts it fills router queues for everyone sharing the path. RFC 8085 asks every UDP
+application that sends more than a little to pace itself and back off on loss.
+:::
+
+## Trade-offs and when not to use it
+
+Congestion control costs round trips on every new connection and speed on every lossy path. You
+cannot turn it off for TCP, and you should not: a sender without it harms everyone sharing the path.
+What you can do is avoid paying for it again and again: reuse connections, keep them warm, serve from
+closer, and give long-distance transfers big enough buffers.
+
+## Interview corner
+
+1. **"A 1 MB response is slow for distant users though bandwidth is fine. Why?"** Slow start: about
+   seven round trips on a new connection, plus the TCP and TLS handshakes. Reuse and warm connections,
+   and serve closer to the user.
+2. **"Flow control versus congestion control?"** Flow control protects the receiver, using the window
+   it reports on every ACK. Congestion control protects the network, using the sender's own estimate,
+   grown during slow start and cut on loss. The sender obeys the smaller.
+3. **"A transfer across continents on a 1 Gbit/s link runs at 2 Mbit/s with no errors. What do you
+   check?"** The receive buffer against the bandwidth-delay product, then the loss rate (Mathis: rate
+   falls with the square root of loss), and whether BBR would suit the path.
+
+## Check yourself
+
+<details>
+<summary>1. A 300 KB response, a new HTTPS connection with TLS 1.3, 100 ms round trip, a 1 Gbit/s link, no loss. Roughly how long until the last byte arrives?</summary>
+
+300 KB is 300,000 bytes, and 300,000 ÷ 1,460 ≈ 206 segments. Slow start sends 10, 20, 40 and 80
+(10 + 20 + 40 + 80 = 150 so far) and the remaining 206 − 150 = 56 in the fifth round trip, so five
+round trips of data. Add one for TCP and one for TLS: about seven round trips, 7 × 100 = 700 ms. The
+1 Gbit/s link needs 300,000 × 8 ÷ 1,000,000,000 = 0.0024 s, about 2.4 ms, for the bytes; it barely
+matters.
+
+</details>
+
+<details>
+<summary>2. A link is 200 Mbit/s and the round trip is 50 ms. What is the bandwidth-delay product, and is a 1 MB receive window enough?</summary>
+
+200 Mbit/s is 200,000,000 ÷ 8 = 25,000,000 bytes a second. 50 ms is 0.05 s. 25,000,000 × 0.05 =
+1,250,000 bytes, 1.25 MB. A 1 MB window is a little smaller, so the transfer reaches about
+1 ÷ 1.25 = 80% of the link: about 160 Mbit/s.
+
+</details>
+
+<details>
+<summary>3. A gRPC service holds one HTTP/2 connection to a backend 80 ms away. Requests come in bursts every 2 seconds and each burst is slow, though the connection is never closed. Why, and what would you change?</summary>
+
+Between bursts the connection is idle for longer than the RTO (about 80 ms of round trip plus Linux's
+200 ms minimum, so about 280 ms), so `tcp_slow_start_after_idle` shrinks the congestion window back
+towards 10 segments, and each burst climbs part of slow start again. Turn the setting off on that
+host, or keep a little traffic flowing; also check that the receive window is not the limit.
+
+</details>
+
+<details>
+<summary>4. Under Reno, a path with a 50 ms round trip loses 1% of packets. Roughly how fast does a long transfer go, and what if the loss drops to 0.1%?</summary>
+
+Mathis: 1,460 ÷ 0.05 = 29,200; × 1.22 ≈ 35,600; ÷ √0.01 = ÷ 0.1 → 356,000 bytes a second, ×8 ≈
+2.8 Mbit/s. At 0.1% loss, √0.001 ≈ 0.032, so 35,600 ÷ 0.032 ≈ 1,125,000 bytes a second, about
+9 Mbit/s: ten times less loss, about 3.2 times the speed.
+
+</details>
+
+## Recap
+
+- TCP sends at most **one window per round trip**; the window is the smaller of the receive window
+  (flow control) and the congestion window (congestion control).
+- To fill a link, the window must reach the **bandwidth-delay product**: bandwidth × round trip.
+- **Slow start** begins at 10 segments and doubles each round trip: about 3 round trips for 100 KB
+  and 7 for 1 MB, on any link.
+- After a loss, **Reno** halves and adds one segment per round trip; **CUBIC** cuts to 70% and regrows
+  by time. Under steady loss, rate ≈ (MSS ÷ RTT) × 1.22 ÷ √p.
+- An **idle** connection shrinks its window; a capped **buffer** caps the speed with no loss at all.
+- **BBR** measures the path instead of reacting to every loss.
+
+## Where to go next
+
+<NextTopics items={[
+  { slug: 'tls', why: 'The second handshake in the request timeline, and how TLS 1.3 got it down to one round trip.' },
+  { slug: 'http-evolution', why: 'How HTTP/1.1, HTTP/2 and HTTP/3 each live with slow start and loss: parallel connections, one shared connection, then QUIC.' },
+  { slug: 'connection-pooling', why: 'The practical answer to handshakes and slow start: keep connections warm and reuse them.' },
+  { slug: 'backpressure', why: 'The receive window generalised: how any system tells a fast producer to slow down before something overflows.' },
+]} />
+
+## Further reading
+
+**Specs & official docs**
+
+- [RFC 7323, window scaling](https://www.rfc-editor.org/rfc/rfc7323) (2014, the current standard) — windows beyond 64 KB, and why they are needed.
+- [RFC 6928, initial window](https://www.rfc-editor.org/rfc/rfc6928) (2013, the current standard) — why a new connection starts at 10 segments.
+- [RFC 9438, CUBIC](https://www.rfc-editor.org/rfc/rfc9438) (2023) — the default congestion control, its 70% cut and its curve.
+- [RFC 8085, UDP usage guidelines](https://www.rfc-editor.org/rfc/rfc8085) (2017, the current best practice) — the duty of UDP applications to control their rate.
+- [draft-ietf-ccwg-bbr](https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/) (version 07, November 2026) — BBR's model of the path, its pacing and its loss threshold.
+- [Linux kernel: IP sysctls](https://docs.kernel.org/networking/ip-sysctl.html) (read December 2026) — `tcp_rmem`, `tcp_slow_start_after_idle` and `tcp_congestion_control`.
+
+**Papers & talks**
+
+- [Validation and evaluation of HyStart for Linux](https://netdevconf.info/0x1A/sessions/talk/validation-and-evaluation-of-hystart-for-linux.html) (netdev 0x1A, 2026) — leaving slow start before the first loss.
+- [Jacobson and Karels: Congestion Avoidance and Control](https://ee.lbl.gov/papers/congavoid.pdf) (1988, kept as history) — the 1986 congestion collapse and the ideas in every TCP since.
+- [Mathis, Semke, Mahdavi and Ott: The Macroscopic Behavior of the TCP Congestion Avoidance Algorithm](https://courses.cs.duke.edu/fall24/compsci514/readings/mathis-tcpmodel-ccr97.pdf) (1997, kept as history) — the formula for speed under steady loss.

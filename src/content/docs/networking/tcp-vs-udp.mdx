@@ -1,12 +1,12 @@
 ---
 title: TCP vs UDP
-description: What TCP and UDP each promise, explained from zero with one voice call that loses one packet, then in depth. Byte-stream framing, retransmission timers, head-of-line blocking, slow start and the congestion window in numbers, Nagle plus delayed ACK, TIME-WAIT and ephemeral ports, idle timeouts in NATs and load balancers, and why QUIC moved to UDP.
+description: What TCP and UDP each promise, explained from zero with one voice call that loses one packet, then in depth. Message framing on a byte stream, how TCP finds and repairs a loss, head-of-line blocking, Nagle plus delayed ACK, TIME-WAIT and running out of ports, idle timeouts in NATs and load balancers, what you rebuild on UDP, and why QUIC moved to UDP.
 tagline: Two ways to send data across the internet. One makes sure everything arrives, in order; the other sends fast and accepts losses. When to use which?
 difficulty: intermediate
 track: networking
 prerequisites: [how-the-web-works, dns]
-next: [tls, http-evolution, connection-pooling, timeouts, websockets, backpressure]
-lastReviewed: 2026-11-07
+next: [tcp-vs-udp-congestion-control, tls, http-evolution, connection-pooling, timeouts, websockets]
+lastReviewed: 2026-12-01
 sidebar:
   order: 2
 ---
@@ -15,20 +15,18 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 import Figure from '../../../components/Figure.astro';
 import NextTopics from '../../../components/NextTopics.astro';
 import MentalModel from '../../../components/diagrams/tcp-vs-udp/MentalModel.astro';
-import RequestTimeline from '../../../components/diagrams/tcp-vs-udp/RequestTimeline.astro';
 import Framing from '../../../components/diagrams/tcp-vs-udp/Framing.astro';
 import SetupCost from '../../../components/diagrams/tcp-vs-udp/SetupCost.astro';
 import NatTimeout from '../../../components/diagrams/tcp-vs-udp/NatTimeout.astro';
-import SlidingWindow from '../../../components/diagrams/tcp-vs-udp/SlidingWindow.astro';
 import TransportSim from '../../../components/sims/tcp-vs-udp/TransportSim.astro';
-import CwndSim from '../../../components/sims/tcp-vs-udp/CwndSim.astro';
 
 ## The question
 
 Open a web page on a weak mobile signal and it arrives complete: not one letter is missing. Make a
 video call on the same signal and every few seconds a word drops out, or the call freezes and then
-rushes to catch up. Both travel as the same small chunks of data, called packets, over the same network. Why does one
-arrive whole and the other not, and why would anyone choose the one that loses words?
+rushes to catch up. Both travel as the same small chunks of data, called packets, over the same
+network. Why does one arrive whole and the other not, and why would anyone choose the one that loses
+words?
 
 The short answer: the network underneath loses a few packets and delivers the rest when it can.
 Programs choose one of two sets of rules to deal with that. **TCP**, which most web pages travel on,
@@ -36,8 +34,7 @@ numbers everything it sends, has the receiver confirm what arrived, resends what
 hands the data over strictly in order. Nothing is lost, but when something is lost, everything
 behind it waits for the repair. **UDP**, which most calls travel on, sends each message once and
 forgets it. Nothing ever waits, but a lost message is gone. So the choice is never "reliable or
-fast". It is: when a packet is lost, would you rather wait, or do without it? The rest of Part 1
-walks through that slowly with one voice call; Part 2 opens up each mechanism and puts numbers on it.
+fast". It is: when a packet is lost, would you rather wait, or do without it?
 
 ## The idea in plain words
 
@@ -46,45 +43,103 @@ understand each other. HTTP is a protocol you already know. TCP and UDP sit one 
 decide how the bytes of an HTTP request, a database query or a voice call get from one machine to
 the other.
 
-Follow one voice call. Your phone cuts your voice into small pieces, one piece for every 20 ms of
-sound. A second is 1,000 ms, so that is 1,000 ÷ 20 = 50 pieces a second. Each piece takes 50 ms to cross the network to your friend's phone.
-The mobile network is poor today and loses about 1 piece in 25, which is 4%. (These numbers are
-illustrative, but a bad mobile link behaves like this.)
+### The picture: postcards, or numbered pages by courier
 
-**Over UDP:**
+**UDP is a stack of postcards.** You write each message on its own card and drop it in the post. Each
+card travels on its own. Most arrive, a few get lost, some overtake others, and nobody ever tells you
+which. If you want to know, you have to ask.
 
-1. Each piece leaves as one packet the moment it is ready. There is no set-up first, so the very
-   first piece leaves at once.
-2. Pieces 1 to 6 arrive 50 ms after they left, and your friend's phone plays each one as it lands.
-3. Piece 7 is lost on the way. Nobody tells your phone, so it never finds out. Your friend's phone
-   notices only because piece 8 is the next to arrive, and it covers the missing 20 ms of sound as
-   best it can: a short click.
-4. Pieces 8, 9 and 10 arrive on time. The whole cost of the loss is 20 ms of sound.
+**TCP is a courier delivering the numbered pages of a long letter.** Before the first page, the
+courier phones the reader to check they are home. Every page carries a number. The reader keeps
+sending back a note, "I have every page up to 6". If page 7 goes missing, the courier sends it again,
+and the reader is handed the pages only in order: pages 8, 9 and 10 sit in a tray, unread, until the
+new page 7 arrives.
 
-**Over TCP:**
+Each part of the picture is a real mechanism, and this page names each one:
 
-5. Before any sound leaves, TCP sets up a **connection**: the two phones exchange greeting messages,
-   which costs one trip there and back, 100 ms.
-6. TCP numbers what it sends, and your friend's phone answers every arrival with a short note,
-   "I have everything up to piece 6". That note is an **acknowledgement**.
-7. Piece 7 is lost. Start a stopwatch when it leaves: 0 ms. Pieces 8, 9 and 10 leave at 20, 40 and
-   60 ms and arrive at 70, 90 and 110 ms.
-8. TCP must hand pieces over in order, so your friend's phone keeps 8, 9 and 10 in memory and does
-   not play them. Each arrival triggers the same note again: "I still have everything only up to
-   piece 6".
-9. Your phone receives the third copy of that note at 160 ms (it was sent at 110 ms and needs 50 ms
-   to come back). It waits for three copies, not one, because a single repeat could mean that two
-   pieces only swapped places on the way. Now it resends piece 7.
-10. The new copy of piece 7 arrives at 210 ms (sent at 160 ms, plus 50 ms on the way). Pieces 11 to
-    14 have also arrived by then, so your friend's phone hands pieces 7 to 14, everything that
-    arrived while it waited, to the call app at once.
-11. Count the delays. Piece 7 left at 0 ms and was played at 210 ms. Piece 8 left at 20 ms and waited
-    190 ms; piece 9, 170 ms; piece 10, 150 ms. A conversation starts to feel awkward when the sound
-    is more than about 150 ms behind ([ITU-T G.114](https://www.itu.int/rec/T-REC-G.114)). One lost
-    piece made three pieces too late and pushed four more close to the limit. Your friend hears the
-    call freeze for 210 ms, about a fifth of a second, then rush.
+| In the picture | In the real network |
+|---|---|
+| A postcard | A UDP **datagram**: one message in one packet |
+| The post office that sometimes loses a card | The network itself, which loses, delays and reorders some packets |
+| The phone call before the first page | The TCP **handshake** that opens a **connection** |
+| The number on each page | A **sequence number** |
+| The note "I have every page up to 6" | An **acknowledgement** (ACK) |
+| Sending page 7 again | A **retransmission** |
+| Pages 8 to 10 waiting in the tray for page 7 | **In-order delivery**, and the wait it causes |
 
-Here are both outcomes side by side, with five pieces and the third one lost:
+The picture stops working in one place: TCP's pages are not your pages. TCP numbers bytes, not
+messages, and it cuts and joins your data into pages as it likes. The building blocks below come back
+to this, and Part 2 shows the bug it causes.
+
+### One small setup: a voice call
+
+We follow one voice call and fix its numbers once. Your phone cuts your voice into small pieces, one
+piece for every 20 ms of sound. A second is 1,000 ms, so that is 1,000 ÷ 20 = 50 pieces a second.
+Each piece takes 50 ms to cross the network to your friend's phone. The mobile network is poor today
+and loses about 1 piece in 25, which is 4%. (These numbers are illustrative, but a bad mobile link
+behaves like this.)
+
+Now we run the call through four scenarios, each a little harder than the last.
+
+**Scenario 1: nothing is lost.** Over UDP, each piece leaves the moment it is ready and arrives 50 ms
+later. Over TCP, the phones first spend one trip there and back, 100 ms, on the handshake; after that,
+each piece also arrives 50 ms after it left. With no loss the two behave the same: TCP is not slower
+at carrying bytes. The only difference is that first 100 ms.
+
+**Scenario 2: piece 7 is lost, over UDP.** Start a stopwatch when piece 7 leaves: 0 ms.
+
+| Time | What happens | What your friend hears |
+|---|---|---|
+| 0 ms | piece 7 leaves and is lost on the way | |
+| 20 ms | piece 8 leaves | |
+| 50 ms | piece 7 should have arrived; nothing comes | |
+| 70 ms | piece 8 arrives and is played at once | a 20 ms click where piece 7 was, then normal sound |
+| 90, 110 ms | pieces 9 and 10 arrive and are played | normal sound |
+
+Nobody tells your phone that piece 7 was lost, so it never finds out. Your friend's phone notices only
+because piece 8 is the next to arrive, and it covers the missing 20 ms of sound as best it can. The
+whole cost of the loss is 20 ms of sound.
+
+**Scenario 3: the same piece 7 is lost, over TCP.** TCP numbers every piece, and your friend's phone
+answers every arrival with a short note, "I have everything up to piece N". Pieces 8, 9 and 10 leave
+at 20, 40 and 60 ms and arrive 50 ms later.
+
+| Time | At your phone | At your friend's phone | Played |
+|---|---|---|---|
+| 0 ms | sends piece 7; it is lost | | |
+| 70 ms | | piece 8 arrives; held, because 7 is missing. Note: "up to 6" | nothing |
+| 90 ms | | piece 9 arrives; held. Note: "up to 6" again | nothing |
+| 110 ms | | piece 10 arrives; held. Note: "up to 6", the third repeat | nothing |
+| 160 ms | the third repeated note arrives (sent at 110 ms, plus 50 ms); resends piece 7 | | |
+| 210 ms | | the new piece 7 arrives (sent at 160 ms, plus 50 ms) | pieces 7 to 14, all at once |
+
+Why wait for three repeated notes, not one? Packets sometimes swap places on the way, and a single
+repeat could mean only that. Three in a row is taken as "lost, not late".
+
+By 210 ms pieces 11 to 14 have also arrived, so your friend's phone hands pieces 7 to 14, everything
+that arrived while it waited, to the call app at once. Count the delays. Piece 7 left at 0 ms and was
+played at 210 ms. Piece 8 left at 20 ms and waited 210 − 20 = 190 ms; piece 9, 170 ms; piece 10,
+150 ms. A conversation starts to feel awkward when the sound is more than about 150 ms behind
+([ITU-T G.114](https://www.itu.int/rec/T-REC-G.114)). One lost piece made three pieces too late and
+pushed more pieces close to the limit. Your friend hears the call freeze for about a fifth of a
+second, then rush.
+
+**Scenario 4: the repair is lost too.** If the resent piece 7 is also lost, there are no more pieces
+behind it to trigger repeated notes in time, so your phone falls back on a timer that is hundreds of
+milliseconds long. Part 2 works out how long. Every piece behind it keeps waiting.
+
+**Same input, two settings.** Here is the same loss of piece 7 through both sets of rules:
+
+| Piece | Sent at | Delay from sent to played, UDP | Delay from sent to played, TCP |
+|---|---|---|---|
+| 7 | 0 ms | never played (a 20 ms gap) | 210 ms |
+| 8 | 20 ms | 50 ms | 190 ms |
+| 9 | 40 ms | 50 ms | 170 ms |
+| 10 | 60 ms | 50 ms | 150 ms |
+
+Read the columns, not the rows: UDP keeps every piece at its normal 50 ms and loses one; TCP loses
+nothing and makes several pieces wait, then plays them together. Here are both outcomes as a picture, with five pieces and the third
+one lost:
 
 <Figure caption="The same lost piece, two outcomes. UDP delivers every other piece on time and leaves a gap. TCP resends the lost piece and holds the pieces behind it until the copy arrives, so nothing is missing but several pieces come late, together.">
   <MentalModel />
@@ -95,8 +150,8 @@ pieces behind the loss wait. That is the price of "in order".
 
 Now flip the example. If those pieces were part of a web page, a payment or a database query, the UDP
 outcome would be the disaster: a page with a missing chunk is broken, and a payment with a missing
-digit is worse. The TCP outcome would be nothing worth noticing, because a page whose last chunk arrives
-160 ms late (at 210 ms instead of 50) is still a whole page.
+digit is worse. The TCP outcome would be nothing worth noticing, because a page whose last chunk
+arrives 160 ms late (at 210 ms instead of 50 ms) is still a whole page.
 
 So, in one breath each:
 
@@ -107,19 +162,12 @@ So, in one breath each:
   and also by slowing the sender down when the receiver or the network cannot keep up. Every one of
   those mechanisms costs someone some waiting.
 
-An everyday picture. UDP is a stack of postcards: each one travels on its own, a few get lost, and
-nobody tells the sender. TCP is a courier delivering the numbered pages of a long letter, who hands
-you the pages only in order: if page 7 goes missing, you get nothing after page 6 until a
-replacement arrives. The picture stops working in one place: TCP's pages are not your pages. TCP
-numbers bytes, not messages, and it cuts and joins them as it likes. The building blocks below come
-back to this.
-
 In practice the choice comes out like this. When every byte must arrive (web pages, API calls,
 payments, database queries), use TCP. When late data is worthless (live voice and video, the
 positions in a fast game), use UDP. When the whole exchange is one small question and one small
-answer, such as looking up a website's address in DNS, UDP with a retry is enough. A newer third option, QUIC,
-runs on UDP and rebuilds most of TCP inside the program; HTTP/3 runs on it, and Part 2 explains why
-it exists.
+answer, such as looking up a website's address in DNS, UDP with a retry is enough. A newer third
+option, QUIC, runs on UDP and rebuilds most of TCP inside the program; HTTP/3 runs on it, and Part 2
+explains why it exists.
 
 ## The building blocks
 
@@ -136,9 +184,9 @@ conversations use the same cables at once, a few packets each, and lets each pac
 route is free.
 
 **Example.** A 100 KB web page leaves the server as about 70 packets (each carries about 1,460
-bytes of the page, and 100,000 ÷ 1,460 ≈ 69). One of them passes through a
-busy **router**, a box that passes packets from one cable to the next, whose waiting line is full,
-so the router drops it. The other 69 arrive.
+bytes of the page, and 100,000 ÷ 1,460 ≈ 69). One of them passes through a busy **router**, a box
+that passes packets from one cable to the next, whose waiting line is full, so the router drops it.
+The other 69 arrive.
 
 **The precise version.** The protocol that carries packets is **IP** (Internet Protocol), and it is
 "best effort": a packet can be lost, delayed, duplicated or delivered out of order, and IP tells
@@ -154,14 +202,13 @@ English text.
 bits per second (Mbit/s). Mixing the two up puts you out by a factor of 8.
 
 **Example.** A 50 Mbit/s link carries 50 million bits a second, which is 50,000,000 ÷ 8 = 6.25
-million bytes, about 6.25 MB a second. A 1 MB file needs about 1 ÷ 6.25 = 0.16 s, 160 ms, of that
-link's time.
+million bytes, about 6.25 MB a second.
 
-**The precise version.** On this page KB means 1,000 bytes, Mbit/s a million bits per second and
-Gbit/s a billion. Every packet starts with a **header**, a few bytes of labels such as the addresses;
-the rest is the **payload**, your data. IP and TCP headers take 40 bytes together, so a 1,500-byte
-packet carries 1,460 bytes of your data. A number stored in 16 bits can be anything from 0 to 65,535,
-a limit that comes up several times below.
+**The precise version.** On this page KB means 1,000 bytes and Mbit/s a million bits per second.
+Every packet starts with a **header**, a few bytes of labels such as the addresses; the rest is the
+**payload**, your data. IP and TCP headers take 40 bytes together, so a 1,500-byte packet carries
+1,460 bytes of your data. A number stored in 16 bits can be anything from 0 to 65,535, a limit that
+comes up several times below.
 
 ### Sockets and the kernel
 
@@ -198,7 +245,7 @@ time to cover the distance.
 **The precise version.** The RTT is travel time both ways plus any time spent in router queues, so it
 changes from moment to moment, and TCP measures it on every connection. RTT and link speed are
 independent: a faster link puts the bits onto the cable faster, but it does not make the trip
-shorter. Speed is also called **bandwidth**.
+shorter. Link speed is also called **bandwidth**.
 
 ### Sequence numbers and acknowledgements
 
@@ -220,9 +267,9 @@ numbered from 1 for readability (real connections start from a random number):
 
 **The precise version.** An ACK names the next byte the receiver expects. ACKs are **cumulative**:
 ACK 4001 also confirms segments 1 and 2, so a lost ACK costs nothing once a later one arrives. A byte
-that stays unacknowledged for too long is taken as lost and sent again; much of Part 2 is about how
-long "too long" is. UDP has none of this: no numbers, no ACKs. If your program needs them, it adds
-them, and Part 2 does exactly that.
+that stays unacknowledged for too long is taken as lost and sent again; Part 2 works out how long
+"too long" is. UDP has none of this: no numbers, no ACKs. If your program needs them, it adds them,
+and Part 2 does exactly that.
 
 ### A connection, and the handshake that opens it
 
@@ -257,9 +304,18 @@ sends each write as one packet, so the edge survives, but the message must fit i
 and `WORLD`, unless one of them is lost.
 
 **The precise version.** Every protocol built on TCP marks where its own messages end. This is called
-**framing**, and the usual way is to put each message's length in front of it. Part 2 shows the bug
-you get when you forget, and builds the fix. A UDP datagram can in theory hold 65,507 bytes; Part 2
-explains why, in practice, you keep it under about 1,200.
+**framing**. Part 2 shows the bug you get when you forget, and builds the fix.
+
+### One thing beginners often confuse
+
+"UDP is faster" is the most common wrong idea about this topic. Scenario 1 showed why it is wrong:
+with nothing lost, both carry bytes at the same speed, and a TCP connection that is already open has
+no extra cost at all. The difference shows up only when something goes wrong: TCP waits, UDP does
+without.
+
+The second wrong idea is "TCP guarantees that the other program got my data". It guarantees that the
+other machine's kernel got it, in order, or that you get an error. Part 2 explains why that gap
+matters.
 
 :::tip[If you stop here]
 - The network loses and reorders some packets. TCP and UDP are two ways to deal with that.
@@ -272,16 +328,19 @@ explains why, in practice, you keep it under about 1,200.
 - TCP delivers a stream of bytes, not messages: your program must mark where each message ends.
 :::
 
+The one sentence to remember: **when a packet is lost, TCP makes everything behind it wait, and UDP
+lets it go.**
+
 ## Going deeper
 
-Part 1 had one call and one lost piece. Here are four puzzles from real services, which the rest of
+Part 1 had one call and one lost piece. Here are three puzzles from real services, which the rest of
 this page solves. A client sends each request to a server 0.1 ms away as two writes, a header and
-then a body, and every request takes 44 ms. A 1 MB download on a new connection to a server 100 ms
-away takes about 700 ms on a 50 Mbit/s link, and about 700 ms on a 1 Gbit/s link that is twenty
-times faster. A voice call over TCP on a link that loses 4% of packets misses its deadline on 17% of
-its pieces, four times the loss. And a service that opens 500 new connections a second to one
-backend starts failing after about a minute with "cannot assign requested address", from code that
-never chose an address.
+then a body, and every request takes 44 ms. A voice call over TCP on a link that loses 4% of packets
+misses its deadline on 17% of its pieces, four times the loss. And a service that opens 500 new
+connections a second to one backend starts failing after about a minute with "cannot assign
+requested address", from code that never chose an address. (A fourth puzzle, why a 1 MB download
+takes 0.7 s on any link speed, has its own page:
+[TCP flow and congestion control](/networking/tcp-vs-udp-congestion-control/).)
 
 None of these is a bug. Each is one of TCP's guarantees doing its job, enforced the way Part 1's lost
 piece was: **somebody waits**, for a round trip, a timer or a missing packet. The rest of this page
@@ -304,9 +363,8 @@ slowly and four consequences fall out, each of which this page measures:
 2. **Ordered means a gap blocks everything behind it**, as piece 7 showed.
 3. **Reliable means retried, by timers.** Those timers are measured in hundreds of milliseconds, and
    TCP keeps retrying for minutes before it reports the error.
-4. **The sender is held back** by two limits: the free space in the receiver's buffer (**flow
-   control**) and the sender's estimate of what the network can carry (**congestion control**). On a
-   new connection that estimate starts small.
+4. **The sender is held back** by the free space in the receiver's buffer and by its own estimate of
+   what the network can carry.
 
 "Between two kernels" is the part people miss. When the other machine's kernel acknowledges your
 bytes, your side is done. If the program on that machine crashes before it reads them, they are gone,
@@ -317,17 +375,18 @@ server can recognise a retry of a payment it already made and not charge twice.
 
 ### The map: one wait per guarantee
 
-Every TCP guarantee is a wait with a known size. This table is the map; each row has its own section
-below, where the mechanism gets its name and its numbers.
+Every TCP guarantee is a wait with a known size. This table is the map. The sections below take its
+rows in this order, starting from the loss you already watched in Part 1:
 
-| Guarantee | What TCP waits for | Typical cost |
-|---|---|---|
-| Both sides agree to talk | the handshake | 1 round trip per new connection |
-| Don't flood the network | permission to send more, which grows one round trip at a time | several round trips on a new connection |
-| Nothing lost | repeated ACKs, or a timer | 1 round trip, or 200 ms to seconds |
-| In order | the missing segment | everything behind a loss waits too |
-| Fewer tiny packets | an ACK that the other side delays on purpose | up to 40 ms on Linux, 200 ms elsewhere |
-| No stale packets in a new connection | a cooling-off period after closing | the port, for 60 s on Linux |
+| Guarantee | What TCP waits for | Typical cost | Where |
+|---|---|---|---|
+| Both sides agree to talk | the handshake | 1 round trip per new connection | Part 1 |
+| Message edges are your job | nothing: you must add them | a bug if you forget | [Framing](#a-byte-stream-so-you-frame-your-own-messages) |
+| Nothing lost | repeated ACKs, or a timer | 1 round trip, or 200 ms to seconds | [Loss repair](#loss-repair-repeated-acks-timers-and-the-one-second-spike) |
+| In order | the missing segment | everything behind a loss waits too | [Head-of-line blocking](#head-of-line-blocking-what-in-order-costs) |
+| Don't flood the receiver or the network | permission to send more | several round trips on a new connection | [Sending rate](#how-fast-tcp-may-send-the-short-version) |
+| Fewer tiny packets | an ACK that the other side delays on purpose | up to 40 ms on Linux, 200 ms elsewhere | [Nagle](#nagle-and-delayed-ack-the-44-ms-request) |
+| No stale packets in a new connection | a cooling-off period after closing | the port, for 60 s on Linux | [Closing](#closing-time-wait-close_wait-and-running-out-of-ports) |
 
 UDP waits for none of these and guarantees none of them. So Part 1's choice, wait or do without,
 becomes precise: **which of these waits can your data afford, and which guarantees are you willing
@@ -338,8 +397,8 @@ to rebuild yourself?**
 Two beliefs cause most transport bugs. The first is that **one send on one side is one receive on
 the other.** Here is a server that treats each read on a TCP socket as one JSON message. Each read,
 `recv(65536)` in Python or a `data` event in Node, returns whatever bytes are in the receive buffer at
-that moment, up to 65,536 bytes. The client sends five small score updates and then one 220 KB leaderboard,
-while the server is busy for 50 ms:
+that moment, up to 65,536 bytes. The client sends five small score updates and then one 220 KB
+leaderboard, while the server is busy for 50 ms:
 
 <Tabs syncKey="lang">
   <TabItem label="Python">
@@ -388,8 +447,9 @@ server: the reads above. Message boundaries did not survive the trip.
 
 Six messages went in, four reads came out, and none parsed. The first read holds all five small
 messages and the start of the leaderboard, so the JSON parser finds a complete value followed by
-more ("Extra data"). The third read starts in the middle of a message ("Expecting value"). On a quiet test machine each `recv` often does return
-one message, which is why this code passes tests and fails in production under load.
+more ("Extra data"). The third read starts in the middle of a message ("Expecting value"). On a quiet
+test machine each `recv` often does return one message, which is why this code passes tests and fails
+in production under load.
 
 The second belief is that **UDP is TCP minus the overhead.** `udp_loss.py` sends 5,000 numbered
 1,000-byte datagrams from one process to another on the same machine, over **loopback** (the
@@ -406,64 +466,99 @@ sender:   5000 datagrams sent in 1667 ms, 0 send errors
 receiver: 5000 received, 0 lost (0%), 0 gaps, 0 out of order
 ```
 
-98% vanished, with no error on either side. The receiver handles one datagram every 0.2 ms, and a second has 1,000 ms, so at
-most 1,000 ÷ 0.2 = 5,000 a second, while the sender produced all 5,000 in 14 ms. The receiving socket's buffer filled
-within milliseconds, and the kernel dropped everything that did not fit. TCP's flow control would
-have slowed the sender down instead. Paced to 3,000 a second, below what the receiver can handle,
-nothing was lost. UDP did not remove that overhead; it handed you the job.
+98% vanished, with no error on either side. The receiver handles one datagram every 0.2 ms, and a
+second has 1,000 ms, so at most 1,000 ÷ 0.2 = 5,000 a second, while the sender produced all 5,000 in
+14 ms. The receiving socket's buffer filled within milliseconds, and the kernel dropped everything
+that did not fit. TCP would have slowed the sender down to the receiver's pace instead. Paced to
+3,000 a second, below what the receiver can handle, nothing was lost. UDP did not remove that
+overhead; it handed you the job.
 
 ## How it works, piece by piece
 
 ### A byte stream, so you frame your own messages
 
-The bug above is Part 1's `HELLO` and `WORLD` at full size. TCP's specification says outright that
-there is no link between how the application writes and how segments are cut
-([RFC 9293 §3.7](https://www.rfc-editor.org/rfc/rfc9293)).
+**The picture: a hose, not a stack of envelopes.** Pour three cups of water into one end of a hose.
+At the other end you get water, as fast as it comes, not three cups. If you need to know where one
+cup ended, you have to mark it yourself, for example by saying "the next 200 ml is one cup" before
+pouring. That is a TCP connection: bytes in, bytes out, no cups.
 
-On the sending side, the kernel may merge small writes into one segment and must split a large
-write into pieces. The largest piece is the **MSS** (maximum segment size), the 1,460 bytes of data
-that fit in a 1,500-byte packet after 40 bytes of headers. The 220 KB leaderboard therefore leaves
-as about 150 segments (220,000 ÷ 1,460 ≈ 151).
+| In the picture | In TCP |
+|---|---|
+| Pouring a cup | one `send()` of one message |
+| The hose | the connection: one stream of bytes |
+| Water arriving as fast as it comes | each `recv()` returns whatever bytes are in the receive buffer |
+| "The next 200 ml is one cup" | a **length prefix** in front of each message |
 
+**Why the edges disappear.** TCP's specification says outright that there is no link between how
+the application writes and how segments are cut
+([RFC 9293 §3.7](https://www.rfc-editor.org/rfc/rfc9293)). On the sending side, the kernel may merge
+small writes into one segment and must split a large write into pieces. The largest piece is the
+**MSS** (maximum segment size): the 1,460 bytes of data that fit in a 1,500-byte packet after 40
+bytes of headers. So the 220 KB leaderboard leaves as about 150 segments (220,000 ÷ 1,460 ≈ 151).
 On the receiving side, the kernel appends every arriving byte to the one receive buffer, and a read
 returns whatever is there at that moment. Nothing in the buffer records where one write ended.
+
+**Three scenarios, same code.** Watch the receive buffer at the moment the server calls `recv()`:
+
+| Scenario | In the receive buffer | One read returns | Naive parser |
+|---|---|---|---|
+| Quiet test machine, one 47-byte message at a time | one message | one message | works, by luck |
+| Busy server, five 47-byte messages arrive while it works | five messages, 235 bytes | all five together | "Extra data" |
+| One 220 KB message | the first 65,536 bytes of it | part of one message | a parse error: the JSON is cut off |
+
+The code did not change; only the timing did. That is why this bug passes tests.
 
 <Figure caption="The application writes three messages. TCP delivers the same bytes in whatever chunks happen to be ready, so a read can hold one and a half messages. UDP keeps each datagram whole. With a length field before each message, a TCP reader can find the boundaries again.">
   <Framing />
 </Figure>
 
-Every protocol on TCP marks its own boundaries, in one of three ways:
+**The ways to mark edges, from the one you know to the most robust.**
 
+- **A delimiter**: a byte that cannot appear inside a message, such as a newline. You already use
+  this every time you read a text file line by line. Newline-delimited JSON works this way, and so
+  does the blank line that ends HTTP/1.1 headers. It breaks when the delimiter can appear in the data.
 - **A length prefix**: a few bytes in front of each message saying how long it is. DNS over TCP uses
   2 bytes; HTTP/2 puts a 24-bit length on every **frame**, its name for one message
-  ([RFC 9113](https://www.rfc-editor.org/rfc/rfc9113)). The most robust choice; we build it below.
-- **A delimiter**: a byte that cannot appear inside a message, such as the newline in
-  newline-delimited JSON or the blank line that ends HTTP/1.1 headers.
+  ([RFC 9113](https://www.rfc-editor.org/rfc/rfc9113)). The data can contain any byte at all. We
+  build it below.
 - **A library that does it**: WebSocket, gRPC (a framework for calls between services) and database
   drivers frame for you. The bug appears when someone opens a plain socket beside them.
 
 A length prefix needs one more defence: the length comes from the network. Without a maximum, one
 corrupt or hostile header claiming 4 GB makes your server try to allocate 4 GB.
 
-UDP has the opposite problem. A datagram keeps its boundary, but it has a size limit. The largest
-packet a link will carry is its **MTU** (maximum transmission unit), 1,500 bytes on most links. IP
-can send a bigger datagram by cutting it into several packets called **fragments**, but the receiver
-needs every fragment, so losing any one loses the whole datagram, and many **firewalls** (boxes that
-filter traffic by rules) drop fragments outright.
+**The neighbour: UDP keeps edges, but limits size.** A datagram keeps its boundary, but it must fit
+somewhere. The largest packet a link will carry is its **MTU** (maximum transmission unit), 1,500
+bytes on most links. IP can send a bigger datagram by cutting it into several packets called
+**fragments**, but the receiver needs every fragment, so losing any one loses the whole datagram, and
+many **firewalls** (boxes that filter traffic by rules) drop fragments outright.
 
-So the theoretical limit, 65,507 bytes of payload over IPv4, the common version of IP (65,535 for the 16-bit length field,
-minus 20 bytes of IP header and 8 of UDP header), is not the useful one. The largest payload that
-fits one 1,500-byte packet is 1,500 − 20 − 8 = 1,472 bytes. QUIC, the UDP-based protocol near the
-end of this page, stays at or below about 1,200 bytes, the size it assumes every path carries.
+So the theoretical limit, 65,507 bytes of payload over IPv4, the common version of IP (65,535 for the
+16-bit length field, minus 20 bytes of IP header and 8 of UDP header), is not the useful one. The
+largest payload that fits one 1,500-byte packet is 1,500 − 20 − 8 = 1,472 bytes. QUIC, the UDP-based
+protocol near the end of this page, stays at or below about 1,200 bytes, the size it assumes every
+path carries.
 
-### Loss repair: fast retransmit, timers, and the one-second spike
+The sentence to remember: **TCP keeps your bytes and loses your edges; UDP keeps your edges and may
+lose the message.**
 
-Part 1's piece 7 was repaired because the sender saw the same note three times. Here is that
-mechanism exactly, then the slower one TCP falls back on when it cannot be used.
+### Loss repair: repeated ACKs, timers and the one-second spike
 
-When a segment in the middle of a busy stream is lost, the segments after it still arrive. The
-receiver cannot acknowledge past the hole, so it repeats its last ACK for each of them. Five
-1,000-byte segments, the second one lost:
+**The picture.** Go back to the courier. The reader keeps sending notes, "I have every page up to 6".
+The courier has two ways to learn that page 7 is missing. If more pages keep arriving, the reader
+keeps repeating "up to 6", and after three repeats the courier resends page 7 at once. If nothing
+else arrives, there are no notes to repeat, so the courier waits on a kitchen timer and resends when
+it rings.
+
+| In the picture | In TCP |
+|---|---|
+| Three repeated "up to 6" notes | three **duplicate ACKs**, which trigger **fast retransmit** |
+| The kitchen timer | the **retransmission timeout** (RTO) |
+| Ringing later each time it rings for nothing | **exponential backoff**: the timer doubles after each expiry |
+
+**The fast way: three duplicate ACKs.** When a segment in the middle of a busy stream is lost, the
+segments after it still arrive. The receiver cannot acknowledge past the hole, so it repeats its last
+ACK for each of them. Five 1,000-byte segments, the second one lost:
 
 | Arrives at the receiver | ACK it sends | What the sender concludes |
 |---|---|---|
@@ -473,29 +568,24 @@ receiver cannot acknowledge past the hole, so it repeats its last ACK for each o
 | bytes 3,001–4,000 | ACK 1001, duplicate 2 | still maybe reordering |
 | bytes 4,001–5,000 | ACK 1001, duplicate 3 | lost: resend 1,001–2,000 now |
 
-Networks reorder a packet or two often enough that one **duplicate ACK** proves nothing; three
-are taken as "lost, not late". The sender resends without waiting for any timer: **fast
-retransmit**, roughly one round trip after the loss. A plain ACK cannot say which later bytes
-arrived, so **SACK** (selective acknowledgement, on by default everywhere) adds that: each
-duplicate ACK also lists the later ranges that did arrive ("SACK 2001–5000"), so only the hole is
-resent.
+This is Part 1's Scenario 3. The resend goes out about one round trip after the loss. A plain ACK
+cannot say which later bytes arrived, so **SACK** (selective acknowledgement, on by default
+everywhere) adds that: each duplicate ACK also lists the later ranges that did arrive ("SACK
+2001–5000"), so only the hole is resent.
 
-Fast retransmit needs later segments to produce those duplicate ACKs. When the lost segment is the
-last of a burst, or the connection is quiet, nothing comes back. Then only the **retransmission
-timeout** (RTO) is left: a timer on the oldest unacknowledged segment that resends it when it
-fires. Too short, and it resends segments that were only late; too long, and every loss at the end
-of a burst waits for nothing. So the sender sets it from what it measures.
+**The slow way: the timer.** Fast retransmit needs later segments to produce those duplicate ACKs.
+When the lost segment is the last of a burst, or the connection is quiet, nothing comes back. Then
+only the RTO is left: a timer on the oldest unacknowledged segment that resends it when it fires.
 
+**Why the timer is hard to set.** Too short, and it resends segments that were only late. Too long,
+and every loss at the end of a burst waits for nothing. So the sender sets it from what it measures.
 Each ACK gives one **RTT sample**: the time from sending a segment to its ACK. Samples vary, because
-router queues grow and shrink; that variation is called **jitter**. One sample is therefore noisy,
-so [RFC 6298](https://www.rfc-editor.org/rfc/rfc6298) keeps two running averages. The **smoothed
-RTT** (SRTT) moves 1/8 of the way towards each new sample. The **RTT variation** (RTTVAR) moves 1/4
-of the way towards how far that sample was from SRTT. The timer is the average plus four times the
-typical deviation:
+router queues grow and shrink; that variation is called **jitter**.
 
-> RTO = SRTT + 4 × RTTVAR
-
-The first sample sets SRTT to itself and RTTVAR to half of it. Three steady samples, then a spike:
+**How the timer is set.** One sample is noisy, so [RFC 6298](https://www.rfc-editor.org/rfc/rfc6298)
+keeps two running averages. The **smoothed RTT** (SRTT) moves 1/8 of the way towards each new sample.
+The **RTT variation** (RTTVAR) moves 1/4 of the way towards how far that sample was from SRTT. The
+first sample sets SRTT to itself and RTTVAR to half of it. Three steady samples, then a spike:
 
 | Sample | SRTT | RTTVAR | SRTT + 4 × RTTVAR |
 |---|---|---|---|
@@ -505,43 +595,75 @@ The first sample sets SRTT to itself and RTTVAR to half of it. Three steady samp
 | 180 ms | 110 | 41.1 | 274 ms |
 
 In rows 2 and 3 each sample equals SRTT, so it is 0 ms away, and RTTVAR moves a quarter of the way
-towards 0: 50 − 50 ÷ 4 = 37.5, then 37.5 − 37.5 ÷ 4 ≈ 28.1. Each timer is SRTT + 4 × RTTVAR, for
-example 100 + 4 × 37.5 = 250 ms. Read the last row like this. The 180 ms sample is 80 ms away from SRTT, so RTTVAR moves a quarter
-of the way from 28.1 towards 80: 28.1 + (80 − 28.1) ÷ 4 = 41.1. SRTT moves an eighth of the way from
-100 towards 180: 110. The timer becomes 110 + 4 × 41.1 = 274 ms. A steady path pulls the timer down
-towards the RTT; jitter pushes it up, so a merely slow ACK is not mistaken for a loss.
+towards 0: 50 − 50 ÷ 4 = 37.5, then 37.5 − 37.5 ÷ 4 ≈ 28.1. In the last row the 180 ms sample is
+80 ms away from SRTT, so RTTVAR moves a quarter of the way from 28.1 towards 80:
+28.1 + (80 − 28.1) ÷ 4 = 41.1. SRTT moves an eighth of the way from 100 towards 180: 110. The timer is
+the average plus four times the typical deviation:
 
-Four rules surround it. Before any measurement, the RTO is **1 second**. It has a floor: the RFC
-asks for at least 1 s, which would lift every row above to 1 s; Linux instead never lets the
-4 × RTTVAR term count for less than **200 ms**, so its RTO is at least SRTT + 200 ms. It **doubles
-after every expiry**, so a dead path is not flooded with copies. And a retransmitted segment is
-never used to measure the round trip, because the sender cannot tell which copy the ACK was for
-(**Karn's rule**).
+> RTO = SRTT + 4 × RTTVAR
 
-**A worked example.** On a steady 100 ms path, Linux's RTO is therefore about 100 + 200 =
-**300 ms**. The last segment of a response is lost: the sender waits 300 ms and
-resends. If that copy is lost too, it waits 600 ms, then 1.2 s. One unlucky segment has cost over
-two seconds on a path where a round trip is a tenth of a second. Linux softens the first case with
-a **tail loss probe** that resends after about two round trips instead of the full RTO
-([RFC 8985](https://www.rfc-editor.org/rfc/rfc8985)), but repeated losses still back off.
+so the last row gives 110 + 4 × 41.1 = 274 ms. A steady path pulls the timer down towards the RTT;
+jitter pushes it up, so a merely slow ACK is not mistaken for a loss.
 
-A lost **SYN**, the handshake's first message, is worse, because there is no measurement yet: the
-client waits the initial **1 second**. On older Linux kernels the SYN retries then double (1, 2,
-4 s), so a request whose first two SYNs are lost connects 1 + 2 = 3 s late. That is why graphs of
-request latency (how long each request takes) so often show a cluster of requests at almost exactly 1 s and 3 s above normal.
+Four rules surround it. Before any measurement, the RTO is **1 second**. It has a floor: the RFC asks
+for at least 1 s; Linux instead never lets the 4 × RTTVAR term count for less than **200 ms**, so its
+RTO is at least SRTT + 200 ms. It **doubles after every expiry**, so a dead path is not flooded with
+copies. And a retransmitted segment is never used to measure the round trip, because the sender
+cannot tell which copy the ACK was for (**Karn's rule**).
 
-Newer kernels changed the spacing through a **sysctl**: a kernel setting, named like
-`net.ipv4.tcp_syn_linear_timeouts`, that an administrator can read or change while the machine
-runs. Since 2023 (Linux 6.5), this one is 4 by default, so the first four SYN retries are spaced
-1 s apart (as of October 2026, [kernel docs](https://docs.kernel.org/networking/ip-sysctl.html)),
-and the clusters sit at 1, 2, 3 and 4 s. Either way, a latency that is a suspiciously round number
-of seconds is almost always a timer.
+**Scenarios that get harder, on a steady 100 ms Linux path.** The RTO there is about
+100 + 200 = 300 ms.
 
-TCP is also patient past the point of usefulness. Linux keeps retrying a `connect()` (the call that
-opens a connection) for about 2 minutes, and data on an open connection for about 15 minutes
-(the `tcp_retries2` sysctl, 15 retries), before it reports an error. Your application needs its own,
-much shorter timeouts. The **socket option** `TCP_USER_TIMEOUT`, a setting the program can change
-on one socket, caps the kernel's patience for that socket.
+| What is lost | How TCP finds out | Extra delay |
+|---|---|---|
+| One segment in the middle of a busy stream | three duplicate ACKs | about 1 round trip, 100 ms |
+| The last segment of a response | the timer | 300 ms |
+| That segment, and its first resend | timer, then doubled timer | 300 + 600 = 900 ms |
+| That segment, and two resends | 300, 600, then 1,200 ms | 300 + 600 + 1,200 = 2,100 ms |
+
+One unlucky segment can cost over two seconds on a path where a round trip is a tenth of a second.
+Linux softens the second row with a **tail loss probe**, which resends after about two round trips
+instead of the full RTO ([RFC 8985](https://www.rfc-editor.org/rfc/rfc8985)), but repeated losses
+still back off.
+
+**A lost SYN is the worst case**, because there is no measurement yet: the client waits the initial
+1 second. How the next retries are spaced depends on the kernel. Same lost SYNs, two settings:
+
+| First two SYNs lost | Retries wait | Connects late by |
+|---|---|---|
+| Older Linux, before 6.5 | 1 s, then 2 s, then 4 s… | 1 + 2 = 3 s |
+| Linux 6.5 and later (`tcp_syn_linear_timeouts` = 4) | 1 s, 1 s, 1 s, 1 s, then doubling | 1 + 1 = 2 s |
+
+That is why graphs of request latency (how long each request takes) so often show clusters of
+requests at almost exactly 1 s, 2 s or 3 s above normal. A latency that is a suspiciously round
+number of seconds is almost always a timer.
+
+**Decode the settings.** These timers are **sysctls**: kernel settings, with names like
+`net.ipv4.tcp_syn_retries`, that an administrator can read or change while the machine runs. Reading
+them on the Linux 6.18 machine that ran this page's examples:
+
+```text title="sysctl net.ipv4.tcp_syn_retries net.ipv4.tcp_syn_linear_timeouts net.ipv4.tcp_retries2"
+net.ipv4.tcp_syn_retries = 6
+net.ipv4.tcp_syn_linear_timeouts = 4
+net.ipv4.tcp_retries2 = 15
+```
+
+| Setting | Value | What it means for your program |
+|---|---|---|
+| `tcp_syn_retries` | 6 | a `connect()` (the call that opens a connection) to a dead address resends its SYN 6 times before it fails; with the older doubling spacing that takes 1 + 2 + 4 + 8 + 16 + 32 + 64 = 127 s, about 2 minutes |
+| `tcp_syn_linear_timeouts` | 4 | the first 4 SYN retries are 1 s apart, then they double |
+| `tcp_retries2` | 15 | data on an open connection is retried for at least about 15 minutes (924.6 s) before TCP reports an error |
+| `tcp_rto_min_us` (not shown) | 200000 | the 200 ms floor, written in microseconds (millionths of a second): 200,000 µs = 200 ms |
+
+([Kernel docs](https://docs.kernel.org/networking/ip-sysctl.html), as of December 2026.)
+
+**One thing people get wrong.** These are TCP's own retry timers, not your application's timeout.
+TCP is patient past the point of usefulness: minutes. Your application needs its own, much shorter
+timeouts. The **socket option** `TCP_USER_TIMEOUT`, a setting the program can change on one socket,
+caps the kernel's patience for that socket.
+
+The sentence to remember: **a loss in a busy stream costs one round trip; a loss with nothing behind
+it costs a timer, and timers start at hundreds of milliseconds.**
 
 ### Head-of-line blocking: what "in order" costs
 
@@ -551,11 +673,10 @@ wait in the receiver's buffer, because the application cannot have byte 2,001 un
 2,000. This is **head-of-line blocking**: the segment at the head of the line holds up everything
 behind it, for a round trip or more.
 
-For a file download that stall is a rounding error. For anything with a deadline it is the whole
-problem. The simulation runs Part 1's call for as long as you like: 50 small messages a second, a
-100 ms round trip, 4% loss. Each bar is one message's delay from being sent to reaching the
-application; the dashed line is the 150 ms deadline. Press "Lose the next packet" to make a loss
-happen on demand.
+For a file download that stall hardly matters. For anything with a deadline it is the whole problem.
+The simulation runs Part 1's call for as long as you like: 50 small messages a second, a 100 ms round
+trip, 4% loss. Each bar is one message's delay from being sent to reaching the application; the
+dashed line is the 150 ms deadline. Press "Lose the next packet" to make a loss happen on demand.
 
 <TransportSim mode="tcp" />
 
@@ -565,207 +686,80 @@ instant. That staircase is Part 1's freeze-then-rush.
 
 Over a long run at 4% loss, the model shows **17%** of messages late, four times the loss rate. Most
 of that is the staircase: each loss makes three or four messages late, not one. The rest comes from
-the occasional resend that is lost too, which only the RTO from the previous section can recover. At
-a 200 ms round trip, 42% of messages are late, because every wait is a round trip long.
+the occasional resend that is lost too, which only the timer from the previous section can recover.
+At a 200 ms round trip, 42% of messages are late, because every wait is a round trip long.
 
 UDP on the same link has no staircase: every message that arrives is 50 ms old, and 4% never arrive.
 For voice that is the better trade. The **codec**, the code that compresses and plays the audio, can
 hide a missing 20 ms of sound; nobody can hide a 200 ms freeze.
 
+**One thing beginners often confuse.** Head-of-line blocking does not make TCP carry fewer bytes per
+second; a download still finishes at the same time. It bunches the delay: many messages late
+together, instead of one message missing.
+
 **HTTP/2 inherits this.** HTTP/1.1 answers one request at a time on each connection, so browsers
-open about six connections per site to fetch files in parallel. HTTP/2 instead sends many requests
-at once over one TCP connection, each as its own **stream**, with their frames interleaved. The
-streams are independent to HTTP, but they share one TCP byte stream, so one lost segment stalls
-every stream on the connection, including ones whose data all arrived. On a lossy mobile link the
-six HTTP/1.1 connections can beat one HTTP/2 connection, because a loss on one of six stalls only a
-sixth of the traffic. That is the problem QUIC was built to remove, and we come back to it with the
-same simulation below.
+open about six connections per site to fetch files in parallel. HTTP/2 instead sends many requests at
+once over one TCP connection, each as its own **stream**, with their frames interleaved. The streams
+are independent to HTTP, but they share one TCP byte stream, so one lost segment stalls every stream
+on the connection, including ones whose data all arrived. On a lossy mobile link the six HTTP/1.1
+connections can beat one HTTP/2 connection, because a loss on one of six stalls only a sixth of the
+traffic. That is the problem QUIC was built to remove, and we come back to it with the same
+simulation below.
 
-### Flow control: the receive window and the bandwidth-delay product
+### How fast TCP may send: the short version
 
-The UDP demo above showed what happens without this: a fast sender overflows a slow receiver's
-buffer. TCP prevents it with a number in every ACK, the **receive window**: how many more bytes the
-receiver's buffer can take right now. The sender may have at most that many bytes **in flight**,
-meaning sent but not yet acknowledged. Picture the stream as a row of bytes with the window as a
-frame laid over it:
+Part 1's UDP demo above showed a sender drowning a receiver. TCP prevents that, and protects the
+routers in between too, with two limits. This is a large topic with its own page; here is the map.
 
-<Figure caption="With a 4,000-byte window, after ACK 2001 the sender may have bytes 2,001 to 6,000 out; byte 6,001 must wait. ACK 3001 moves the frame 1,000 bytes to the right and lets 1,000 more bytes go. This is the sliding window.">
-  <SlidingWindow />
-</Figure>
+- **One window per round trip.** TCP never has more unacknowledged bytes out than a **window**, so it
+  sends at most one window per round trip. With a 64 KB window and a 100 ms round trip, that is 64 KB every
+  0.1 s, and 64 × 10 = 640 KB a second, however fast the link.
+- **Two limits set the window.** The receiver reports its free buffer space on every ACK (**flow
+  control**), and the sender keeps its own guess at what the network can carry (**congestion
+  control**). It obeys the smaller.
+- **A new connection starts small.** The guess starts at 10 segments, about 14.6 KB, and doubles each
+  round trip (**slow start**), so a 1 MB response on a new connection needs about 7 round trips on
+  any link speed.
+- **A loss cuts the guess.** On a path with steady random loss, that caps the speed far below the
+  link: about 1.4 Mbit/s at 1% loss and a 100 ms round trip.
 
-Each ACK slides the frame forward by the bytes it confirms. If the receiving application stops
-reading, its buffer fills, the window it advertises shrinks to zero and the sender stops without
-losing a byte. A receiver telling a sender to slow down like this is called **backpressure**, and it
-is why the UDP demo above lost 98% while a TCP version would have lost nothing.
-
-The window has a second effect: it caps **throughput**, the bytes delivered per second, at **one
-window per round trip**, however fast the link. The sender sends a full window, then waits a round
-trip for the ACKs that let it send more. With a 4,000-byte window and a 100 ms round trip, that is
-4,000 bytes every 0.1 s, and 4,000 ÷ 0.1 = 40,000 bytes, 40 KB, a second, even on a 1 Gbit/s link.
-
-Turn it around to ask how big the window must be. To keep a 100 Mbit/s link busy over a 100 ms
-round trip, you need **1.25 MB** in flight at all times. Here is why: 100 Mbit/s is 100,000,000 bits
-a second, which is 100,000,000 ÷ 8 = 12,500,000 bytes a second, and a round trip of 100 ms is 0.1 s,
-so 12,500,000 × 0.1 = 1,250,000 bytes are on their way at any moment. That product of
-bandwidth and round-trip time is the **bandwidth-delay product** (BDP): the number of bytes that fit
-"inside the pipe" at once. The original window field has 16 bits, so it allows at most 65,535
-bytes, which caps that path at about **5.2 Mbit/s**: 65,535 bytes is 65,535 × 8 = 524,280 bits, and
-the sender may send them once per 0.1 s round trip, so 524,280 ÷ 0.1 ≈ 5,200,000 bits a second.
-
-The window scale option ([RFC 7323](https://www.rfc-editor.org/rfc/rfc7323)) multiplies the field
-and lifts the limit to about 1 GB, and Linux grows socket buffers automatically up to the maximum in
-the `tcp_rmem` sysctl. When a transfer between two distant data centres is slow on a fast link and
-nothing is lost, a buffer that an application or a sysctl capped is the first suspect.
-
-### Congestion control: slow start in numbers
-
-The receive window protects the receiver. Nothing in it protects the routers in between. Senders
-that resend lost packets into a network that is already full make it fuller, and in 1986 that
-nearly stopped the early internet: throughput between two Berkeley sites fell by a factor of about
-a thousand ([Jacobson and Karels, 1988](https://ee.lbl.gov/papers/congavoid.pdf)). Their fix is
-still the shape of every TCP.
-
-The sender keeps a second limit, the **congestion window** (cwnd): its own guess at how much the
-network path can hold. It may have in flight only the smaller of cwnd and the receive window. With a
-256 KB receive window and a cwnd of 14.6 KB, it sends 14.6 KB; once cwnd grows past 256 KB, the
-receiver is the limit.
-
-**Why a guess.** The sender cannot see the routers. A router sends packets out of each link at that
-link's speed and holds any excess in a queue; when the queue is full, it drops new arrivals. A
-50 Mbit/s link forwards about 4,170 full-size packets a second (50,000,000 ÷ 8 ÷ 1,500). If senders push 5,000 a second,
-its queue grows by about 830 packets a second, a 1,000-packet queue is full in 1.2 s, and from
-then on every extra packet is dropped. The sender sees only the effects: ACKs come back later as
-the queue grows, and one goes missing when a packet is dropped. So a classic TCP probes: it raises
-cwnd while everything is acknowledged and cuts it when a loss shows that a queue overflowed.
-
-**Slow start.** A new connection starts at 10 segments, about 14.6 KB
-([RFC 6928](https://www.rfc-editor.org/rfc/rfc6928)). Every segment acknowledged raises cwnd by one
-segment, so 10 segments acknowledged make a window of 20: the window doubles every round trip.
-
-| Round trip | 1 | 2 | 3 | 4 |
-|---|---|---|---|---|
-| cwnd (segments) | 10 | 20 | 40 | 80 |
-| Sent so far | 14.6 KB | 43.8 KB | 102 KB | 219 KB |
-
-The last row adds up the windows: 10 segments, then 10 + 20 = 30, then 30 + 40 = 70, then
-70 + 80 = 150, each times 1.46 KB (so 150 × 1.46 ≈ 219 KB).
-
-So a 100 KB response is done in round trip 3, because after two round trips only 43.8 KB has gone
-and after three 102 KB has. Carry the table on and 1 MB needs 7 round trips and 10 MB needs 10,
-**whatever the bandwidth**: the number of round trips depends only on how many times the window must
-double. (As a formula: after *k* round trips the sender has sent 10 × (2<sup>*k*</sup> − 1)
-segments.)
-
-Here is the bill for one ordinary request: a 100 KB HTTPS response on a new connection, 100 ms
-away, on a 50 Mbit/s link. HTTPS adds **TLS**, the layer that encrypts the connection, and TLS 1.3
-needs one more round trip after TCP's handshake to agree on keys (the [TLS page](/networking/tls/)
-explains it).
-
-<Figure caption="One 100 KB response on a new connection takes about 509 ms. The bytes need 16 ms of the link; the rest is two handshake round trips and three slow-start round trips, each waiting for acknowledgements before the window may grow.">
-  <RequestTimeline />
-</Figure>
-
-Two of the five round trips are handshakes (TCP, then TLS), and three are slow start sending 10, 20
-and then the last 39 segments. The link could have carried the whole response in one round trip plus
-16 ms (100,000 bytes × 8 ÷ 50,000,000 bits per second). Nothing in this picture is lost or broken;
-it is TCP being careful. The rest of the algorithm:
-
-- **A loss means congestion.** The sender assumes a queue overflowed and cuts cwnd: to 70% under
-  **CUBIC** ([RFC 9438](https://www.rfc-editor.org/rfc/rfc9438)), the default in the TCP code of
-  Linux, Windows and Apple's systems, or to 50% under **Reno**, the classic algorithm older TCPs
-  used.
-- **Then it probes again**, more carefully than in slow start (below).
-- **Idle resets it.** If a connection sits idle for longer than one RTO, Linux shrinks cwnd back
-  towards 10 segments before sending again, because what it learned about the path may be stale
-  (`tcp_slow_start_after_idle`, on by default, from [RFC 2861](https://www.rfc-editor.org/rfc/rfc2861)).
-
-**How it climbs back.** Reno adds one segment per round trip: after a cut from 100 segments to 50
-on a 100 ms path, it must add 100 − 50 = 50 segments, one per round trip, so 50 round trips of
-0.1 s: 5 s to get back. CUBIC grows by elapsed time instead,
-along a cubic curve centred on *W*max, the window at which the last loss happened. With RFC 9438's
-constants and *W*max = 100 segments:
-
-| Seconds after the loss | 0 | 2 | 4.2 | 6 | 8 |
-|---|---|---|---|---|---|
-| cwnd (segments) | 70 | 96 | 100 | 102 | 122 |
-
-Fast while well below the old limit, nearly flat around it, where the last loss happened, then
-faster again to look for more.
-
-Here is one connection sending the same response again and again. Each bar is one round trip: how
-many segments the sender had in flight. The dashed line is the pipe, the BDP. The **bottleneck**,
-the slowest link on the path, can queue one more pipe's worth, and anything beyond that is dropped.
-
-<CwndSim />
-
-The defaults are a 1 MB response, 100 ms away, on 50 Mbit/s. The first response climbs 10, 20, 40,
-80, 160, 320 and finishes in the seventh round trip, **713 ms**. The link alone needs 260 ms: one
-100 ms round trip plus 164 ms to push the bytes (1 MB is about 8.2 million bits, and
-8,200,000 ÷ 50,000,000 ≈ 0.164 s), which is what the second response takes: the connection is now
-**warm**, meaning its window has already grown, so it sends at full speed from the start. Slide
-the bandwidth to 1,000 Mbit/s and the first response takes 701 ms: twenty times the bandwidth
-bought 713 − 701 = 12 ms. On a new connection, round-trip time is the only number that matters.
-
-Then slide the idle gap to 1,000 ms, longer than the 300 ms RTO. The window halves once per RTO of
-idle time, so three times during the gap (1,000 ÷ 300 ≈ 3), falls from 640 segments to 640 ÷ 2 ÷ 2 ÷ 2 =
-80, and every warm response takes 429 ms instead of 260.
-This is the trap of "we reuse connections, so slow start is not our problem": a connection that
-idles for a second between bursts pays part of slow start again on every burst. Servers that hold
-long-lived connections (HTTP/2, gRPC, database proxies) often turn `tcp_slow_start_after_idle` off
-for exactly this reason.
-
-**Loss caps throughput, not bandwidth.** Set the response to 5,000 KB and random loss to 1%. The
-window never gets near the pipe: each loss cuts it, and it climbs back by only a few segments per
-round trip. The sim settles at about **1.6 Mbit/s on a 50 Mbit/s link**.
-
-The classic model of this is the Mathis formula
-([Mathis et al., 1997](https://courses.cs.duke.edu/fall24/compsci514/readings/mathis-tcpmodel-ccr97.pdf)),
-and it follows from the shape of Reno's window over time, a **sawtooth**: the window climbs by one
-segment per round trip, a loss halves it, and it climbs again.
-
-Work it through with numbers. Suppose the window climbs from 8 to 16 segments, loses one packet, drops
-back to 8, and repeats. One climb takes 8 round trips (from 8 up to 16, one segment at a time), and
-the window averages about 12 segments over it, so each cycle sends about 8 × 12 = 96 segments, roughly
-100, with one loss. One loss per 100 segments is a 1% loss rate. So at 1% loss the window settles into
-exactly this 8-to-16 sawtooth, averaging 12 segments per 100 ms round trip. That is 12 × 1,460 =
-17,520 bytes every 0.1 s, or 175,200 bytes a second, which is 175,200 × 8 ≈ **1.4 Mbit/s**, whatever
-the link.
-
-The same reasoning in general gives a long-run rate of about (MSS ÷ RTT) × 1.22 ÷ √*p*, where *p* is
-the loss rate and √*p* its square root. Check it on our numbers: (1,460 bytes ÷ 0.1 s) × 1.22 ÷ √0.01
-= 14,600 × 1.22 ÷ 0.1 ≈ 178,000 bytes a second (the square root of 0.01 is 0.1, because
-0.1 × 0.1 = 0.01). In bits that is 178,000 × 8 ≈ 1,424,000 a second, the same 1.4 Mbit/s. Halve the round trip and the rate doubles; cut the loss to 0.1% and it rises about three
-times (√10 ≈ 3.2). This is why a long-distance transfer over a slightly lossy link is slow even on
-a huge pipe.
-
-Two refinements matter in practice. Linux's CUBIC uses **HyStart** to leave slow start before the
-first loss, by watching round-trip times rise as the queue fills, so it rarely overshoots as hard as
-the sim's 5 MB run does ([netdev 0x1A, 2026](https://netdevconf.info/0x1A/sessions/talk/validation-and-evaluation-of-hystart-for-linux.html)).
-And Google's **BBR** stops treating loss as the signal at all: it measures the bottleneck bandwidth
-and the minimum round trip, and spaces its packets evenly in time to match, which holds up far
-better on links with random loss ([ACM Queue, 2016](https://queue.acm.org/detail.cfm?id=3022184)). BBR's third version
-is still an IETF draft as of October 2026
-([draft-ietf-ccwg-bbr](https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/)).
-
-UDP has none of this, which is fine for one DNS question and harmful for a program that sends
-megabytes as fast as the socket accepts them. [RFC 8085](https://www.rfc-editor.org/rfc/rfc8085),
-the IETF's rules for UDP applications, says anything sending more than a little over UDP must
-control its rate in a way comparable to TCP.
+The [TCP flow and congestion control](/networking/tcp-vs-udp-congestion-control/) page teaches all
+of this step by step, with a simulation of the window growing round trip by round trip.
 
 ### Nagle and delayed ACK: the 44 ms request
 
 Back to the first puzzle, the 44 ms request. It comes from two features that are each sensible
 alone, and both exist to avoid packets that carry almost nothing.
 
-IP and TCP headers take 40 bytes, so a 1-byte write, such as one keystroke typed into a remote
-terminal over SSH, would cost a 41-byte packet. **Nagle's algorithm**
-([RFC 896](https://www.rfc-editor.org/rfc/rfc896)), on by default, holds back small writes while any
-sent data is unacknowledged, and sends them together when the ACK comes. Ten keystrokes typed during
-one round trip leave as one packet instead of ten.
+**The picture.** A minibus driver will leave with a single passenger only if the minibus has come back
+from its last trip; while it is still out, new passengers wait at the stop and leave together on the
+next trip. That is **Nagle's algorithm**. At the other end, a waiter does not bring your receipt the
+moment you pay; he waits a little, hoping to bring it together with your food. That is **delayed
+ACK**.
 
-A bare ACK is also a 40-byte packet. So **delayed ACK** makes the receiver wait a little before
-acknowledging, hoping to send the ACK inside its reply instead of on its own: at least 40 ms on
-Linux, up to 200 ms on Windows. Now the request sent as two writes:
+| In the picture | In TCP |
+|---|---|
+| A passenger | a small write, a few bytes |
+| The minibus still out on its last trip | earlier data sent but not yet acknowledged |
+| Passengers leaving together | small writes combined into one segment |
+| The waiter holding the receipt | the receiver holding its ACK, hoping to send it inside its reply |
+
+**Why each exists.** IP and TCP headers take 40 bytes, so a 1-byte write, such as one keystroke typed
+into a remote terminal over SSH, would cost a 41-byte packet. Nagle holds back small writes while any
+sent data is unacknowledged, and sends them together when the ACK comes; ten keystrokes typed during
+one round trip leave as one packet instead of ten. A bare ACK is also a 40-byte packet, so delayed ACK
+makes the receiver wait a little before acknowledging: at least 40 ms on Linux, up to 200 ms on
+Windows, and never more than 500 ms ([RFC 9293](https://www.rfc-editor.org/rfc/rfc9293), which
+describes both).
+
+**Scenarios, from harmless to stuck.**
+
+- **One write per request.** Nothing is unacknowledged when the write happens, so Nagle sends at once.
+  Nothing to see.
+- **Many keystrokes.** Nagle bundles them while the first is unacknowledged. This is what it was
+  designed for, and it helps.
+- **A request sent as two writes, header then body**, to a server that replies only once it has the
+  whole request:
 
 | Time | Client | Server |
 |---|---|---|
@@ -774,9 +768,10 @@ Linux, up to 200 ms on Windows. Now the request sent as two writes:
 | ~40 ms | | delayed-ACK timer fires; sends the bare ACK |
 | ~40 ms | ACK arrives; sends the body | has the body; replies |
 
-Each side waits for the other until the timer fires. `nagle.py` and `nagle.mjs` time 50 such
-requests on loopback and print the **median** (the middle value: half the requests were faster) and
-the worst:
+Each side waits for the other until the timer fires.
+
+**Same request, three settings.** `nagle.py` and `nagle.mjs` time 50 such requests on loopback and
+print the **median** (the middle value: half the requests were faster) and the worst:
 
 ```text title="python nagle.py (Linux; node nagle.mjs gave the same)"
 nagle on, two writes     median  44.01 ms   worst  48.20 ms
@@ -785,18 +780,41 @@ nagle on, one write      median   0.06 ms   worst   0.10 ms
 ```
 
 The first line is the stall: about 44 ms, the delayed-ACK timer firing a little after its 40 ms
-minimum. That is
-44.01 ÷ 0.06 ≈ 730 times slower than the other two lines, from one extra write. The better fix is the
-last line: build the whole message in memory and write it once, as the framing code below does. The
-socket option `TCP_NODELAY` turns Nagle off for one socket. Most HTTP and database libraries set it;
-Node's `http.createServer` does by default since version 18, but a plain `net.Socket` does not ([Node docs](https://nodejs.org/api/http.html)).
+minimum. That is 44.01 ÷ 0.06 ≈ 730 times slower than the other two lines, from one extra write. The
+better fix is the last line: build the whole message in memory and write it once, as the framing code
+below does.
+
+**Decode what you will meet.** The socket option `TCP_NODELAY` turns Nagle off for one socket:
+
+| Where | How Nagle is turned off |
+|---|---|
+| Python, any socket | `sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)` |
+| Node, a plain `net.Socket` | `socket.setNoDelay(true)`; Nagle is on until you call it |
+| Node, `http.createServer` | already off: its `noDelay` option defaults to `true` since Node 18 ([Node docs](https://nodejs.org/api/http.html)) |
+| Most HTTP and database client libraries | already off |
+
 Windows' loopback path does not show the stall, so measure on the operating system you deploy to.
+
+**One thing people get wrong.** Nagle does not delay every small write. It delays a small write only
+while earlier data is still unacknowledged. That is why one write per request never stalls.
+
+The sentence to remember: **write each message in one call, and small writes never wait.**
 
 ### Closing: TIME-WAIT, CLOSE_WAIT and running out of ports
 
-A TCP connection is named by four numbers, the **four-tuple**: source address, source port,
-destination address, destination port. The kernel uses it to find which socket an arriving segment
-belongs to, so no two live connections may share one. For a client calling one database, three of
+**The picture.** When you give up a phone number, the company does not hand it to a new customer the
+next day. It rests it for a while, so a late call meant for you does not ring the new owner. TCP does
+the same with the four numbers that name a connection.
+
+| In the picture | In TCP |
+|---|---|
+| A phone number | the **four-tuple**: source address, source port, destination address, destination port |
+| Resting the number after it is given up | **TIME-WAIT**, a cooling-off state after closing |
+| A late call for the old owner | a delayed segment from the old connection, still in the network |
+| Running out of free numbers | running out of **ephemeral ports** |
+
+**The four-tuple.** The kernel uses those four numbers to find which socket an arriving segment
+belongs to, so no two live connections may share them. For a client calling one database, three of
 the four never change:
 
 | Source address | Source port | Destination address | Destination port |
@@ -804,19 +822,28 @@ the four never change:
 | 10.0.1.7 | 51000 | 10.0.2.9 | 5432 |
 | 10.0.1.7 | 51001 | 10.0.2.9 | 5432 |
 
-Only the source port tells these two connections apart, and the kernel picks it for you from a
-range of temporary **ephemeral ports**. That is the limit this section ends on.
+Only the source port tells these two connections apart, and the kernel picks it for you from a range
+of temporary **ephemeral ports**.
 
-The side that closes first does not free its four-tuple at once. It enters **TIME-WAIT**, a
-cooling-off state, for twice the **maximum segment lifetime** (MSL), the longest a segment is assumed
-to survive in the network before a router discards it.
+**The states of a close, in one map.** Part 1 met FIN and RST. Here is every state that matters when
+closing, from the normal case to the leak:
 
-That wait does two jobs. If the last ACK of the closing exchange is lost, the other side resends
-its FIN and still gets an answer. And a late copy of a segment from this connection, still
-wandering the network, cannot be mistaken for data in a new connection with the same four numbers.
-The RFC's MSL is 2 minutes, so TIME-WAIT lasts 4; Linux uses a fixed **60 seconds**.
+| What happens | State | Who is in it | Is it a problem? |
+|---|---|---|---|
+| Both sides send FIN and ACK it | normal close | | no |
+| You closed first | TIME-WAIT, for 60 s on Linux | the side that closed first | only on busy clients: it holds a port |
+| The other side closed; your code never called `close()` | CLOSE_WAIT, for ever | your side | always a bug |
+| Someone sent RST | gone at once | | data in flight may be lost |
 
-Which side holds it is decided by who calls `close()` first.
+**Why TIME-WAIT exists.** The side that closes first keeps the four-tuple for twice the **maximum
+segment lifetime** (MSL), the longest a segment is assumed to survive in the network before a router
+discards it. That wait does two jobs. If the last ACK of the closing exchange is lost, the other side
+resends its FIN and still gets an answer. And a late copy of a segment from this connection cannot be
+mistaken for data in a new connection with the same four numbers. The RFC's MSL is 2 minutes, so
+TIME-WAIT lasts 4; Linux uses a fixed **60 seconds**.
+
+**Same 500 requests, three settings.** Which side holds TIME-WAIT is decided by who calls `close()`
+first.
 [`time_wait.py`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/tcp-vs-udp/python/time_wait.py)
 makes 500 requests three ways and counts the TIME-WAIT sockets left behind:
 
@@ -829,21 +856,36 @@ ephemeral ports 32768-60999: 28232. Linux keeps TIME_WAIT for 60 s, so one clien
 can open at most about 470 new connections a second to one server address and port.
 ```
 
-TIME-WAIT on a server costs a little memory and nothing else, because the server's port is fixed
-and each four-tuple differs by the client's address and port. On a client it is a real limit. Each
-outgoing connection takes an ephemeral port from 32,768–60,999 on Linux by default (28,232
-ports, as of October 2026), and a port stays taken for 60 s after the client closes. Per
-destination address and port:
+TIME-WAIT on a server costs a little memory and nothing else, because the server's port is fixed and
+each four-tuple differs by the client's address and port. On a client it is a real limit.
 
-> maximum new connections per second ≈ 28,232 ÷ (connection lifetime + 60 s) ≈ 470
+**Decode the port range.** On the same Linux machine:
 
-The connection lifetime is small next to 60 s, so the limit is about 28,232 ÷ 60 ≈ 470. The service
-from the Going deeper puzzles, at 500 new connections a second, needs 500 × 60 = 30,000 ports. It
-runs out after about 28,232 ÷ 500 ≈ 56 seconds, and `connect()` fails with `EADDRNOTAVAIL`,
-"cannot assign requested address", from code that never chose a port. The typical culprit is an
-HTTP client created per request, or a proxy (a server that forwards requests to another server)
-calling one backend without **keep-alive** (keeping a
-connection open for the next request instead of closing it).
+```text title="sysctl net.ipv4.ip_local_port_range net.ipv4.tcp_tw_reuse"
+net.ipv4.ip_local_port_range = 32768	60999
+net.ipv4.tcp_tw_reuse = 2
+```
+
+The first line says ephemeral ports run from 32,768 to 60,999. That is 60,999 − 32,768 + 1 = 28,232
+ports (as of December 2026, the Linux default). The second says reusing ports in TIME-WAIT is allowed
+only on loopback (0 is off, 1 is on everywhere, 2 is loopback only).
+
+**Scenarios that get harder.** A client opens new connections to one database address and port, and
+closes each first, so each port rests for 60 s. The ports in TIME-WAIT at any moment are the rate
+times 60 s:
+
+| New connections a second | Ports resting at once | Out of 28,232 | What happens |
+|---|---|---|---|
+| 100 | 100 × 60 = 6,000 | 21% | nothing |
+| 400 | 400 × 60 = 24,000 | 85% | still works, close to the edge |
+| 500 | 500 × 60 = 30,000 | more than exist | fails |
+
+At 500 a second the client runs out after about 28,232 ÷ 500 ≈ 56 seconds, and `connect()` fails
+with `EADDRNOTAVAIL`, "cannot assign requested address", from code that never chose a port. That is
+the third puzzle. The edge is about 28,232 ÷ 60 ≈ 470 new connections a second per destination. The
+typical culprit is an HTTP client created per request, or a proxy (a server that forwards requests to
+another server) calling one backend without **keep-alive** (keeping a connection open for the next
+request instead of closing it).
 
 The fixes, best first:
 
@@ -851,30 +893,44 @@ The fixes, best first:
    requests in turn, so 500 connections a second become a handful of long-lived ones; the third line
    of the output is the whole argument.
 2. **Spread over more four-tuples**: more backend addresses or ports, or more source addresses
-   (Cloudflare describes the socket options for this:
-   [Cloudflare, 2022](https://blog.cloudflare.com/how-to-stop-running-out-of-ephemeral-ports-and-start-to-love-long-lived-connections/)).
-3. **Widen `ip_local_port_range`** (the sysctl that sets the ephemeral range) or enable **`tcp_tw_reuse`** (default 2: loopback only), which
-   lets a new outgoing connection take a port in TIME-WAIT. It relies on **TCP timestamps**, an
-   option that stamps every segment with a clock value, to reject old segments. Its cousin
-   `tcp_tw_recycle` broke clients that share one public address (the NAT setups of the next
-   section) and was removed in Linux 4.12.
+   ([Cloudflare, 2022](https://blog.cloudflare.com/how-to-stop-running-out-of-ephemeral-ports-and-start-to-love-long-lived-connections/)
+   describes the socket options for this).
+3. **Widen `ip_local_port_range`** or set **`tcp_tw_reuse`** to 1, which lets a new outgoing
+   connection take a port in TIME-WAIT. It relies on **TCP timestamps**, an option that stamps every
+   segment with a clock value, to reject old segments.
 
 Do not "fix" TIME-WAIT by closing with the socket option `SO_LINGER` set to 0: that sends an RST
 instead of a FIN, skips the safety TIME-WAIT exists for, and can throw away data the other side has
 not read yet.
 
-**CLOSE_WAIT is the opposite state, and it is always your bug.** It means the other side closed and
-your application never called `close()`, usually on an error path. The kernel will wait for ever.
-Each such socket holds a **file descriptor**, the number the operating system gives a program for
-each open file or socket, and a process may hold only so many. A growing CLOSE_WAIT count in
+**One thing people get wrong.** A pile of TIME-WAIT sockets looks like a leak, and it is not: each one
+disappears after 60 s on its own. **CLOSE_WAIT is the real leak.** It means the other side closed
+and your application never called `close()`, usually on an error path, and the kernel will wait for
+ever. Each such socket holds a **file descriptor**, the number the operating system gives a program
+for each open file or socket, and a process may hold only so many. A growing CLOSE_WAIT count in
 `ss -tan` (a Linux command that lists TCP sockets) is a leak in progress.
+
+The sentence to remember: **TIME-WAIT rests a port for 60 s on the side that closes first, so a
+client that opens a new connection per request runs out of ports; reuse connections.**
 
 ### Idle connections: the middleboxes that forget them
 
-Between your two kernels sit boxes that remember every connection passing through them; engineers
-call them **middleboxes**. The commonest is a **NAT** (network address translation). Many machines
-with private addresses, such as 10.0.1.7, share one public address, so the NAT rewrites the source
-of each outgoing packet and remembers the swap in a table (written as address:port):
+**The picture.** A large office building has one reception desk. Visitors write their name and the
+room they are going to in a register. When a parcel arrives for a visitor, the receptionist looks the
+name up and sends it to that room. To keep the register short, the receptionist crosses out anyone who
+has not been seen for a while, without telling them. A parcel for a crossed-out visitor is sent back.
+
+| In the picture | In the network |
+|---|---|
+| The reception desk | a **middlebox**: a box between the two machines that tracks connections |
+| A line in the register | a row in its connection table |
+| Crossing out quiet visitors | the **idle timeout** |
+| The parcel sent back | the next packet dropped, or answered with an RST |
+| Waving at the desk now and then | a **keep-alive**: a small packet sent only to stay in the register |
+
+**Why the register exists.** The commonest middlebox is a **NAT** (network address translation).
+Many machines with private addresses, such as 10.0.1.7, share one public address, so the NAT rewrites
+the source of each outgoing packet and remembers the swap in a table (written as address:port):
 
 | Inside | Rewritten to | Talking to |
 |---|---|---|
@@ -886,11 +942,7 @@ connections over several servers; firewalls that track connections; and Linux's 
 kernel's connection-tracking table, which Linux firewalls and Kubernetes (a system that runs
 containers across many machines) use to route traffic.
 
-Each row has an idle timer, and when it expires the row is deleted without telling either end. The
-next packet on that connection is dropped silently, or answered with an RST. TCP has its own
-keep-alive, a small probe packet sent on an idle connection, which could keep the row fresh. But it
-is off unless you enable it, and once enabled Linux waits **2 hours** before its first probe. Every
-one of these timeouts is shorter (as of October 2026):
+**The timeouts you will meet** (as of December 2026):
 
 | Box | Idle timeout | What happens next |
 |---|---|---|
@@ -900,85 +952,132 @@ one of these timeouts is shorter (as of October 2026):
 | Google Cloud NAT | TCP 20 min, UDP 30 s | port mapping freed ([Google Cloud](https://cloud.google.com/nat/docs/tune-nat-configuration)) |
 | Linux conntrack | TCP 5 days, UDP 30 s (120 s once two-way) | entry deleted ([kernel docs](https://docs.kernel.org/networking/nf_conntrack-sysctl.html)) |
 
-The classic symptom: a service keeps a pool of database connections through a NAT gateway; traffic
-is near zero overnight; the first queries every morning fail with "connection reset", then
-everything works. Make the pool discard connections idle for longer than the shortest timeout on
-the path, or send keep-alives more often than it (the socket option `TCP_KEEPIDLE` sets how
-long TCP waits before its first probe; an application-level ping works too). Retry requests that
-are **idempotent**, safe to run twice, such as a read, once on a reset on a pooled connection,
-because that is the common case of a stale entry. The mirror image, a backend that closes idle connections before its load balancer does and causes
-502s, is on the [proxy and load balancer page](/traffic/proxy-lb-gateway/#what-every-extra-hop-costs).
+**Scenarios that get harder.** A pool of database connections goes through an AWS NAT gateway, whose
+rows expire after 350 s of silence:
 
-UDP has no FIN, so these boxes can only guess when a UDP conversation is over, and they guess short:
-[RFC 4787](https://www.rfc-editor.org/rfc/rfc4787) asks NATs to keep a UDP row at least 2 minutes,
-but QUIC's designers found that sending something every 30 seconds is needed in practice
-([RFC 9000 §10.1.2](https://www.rfc-editor.org/rfc/rfc9000)). The figure follows one UDP client
-behind a NAT whose rows expire after 30 seconds of silence:
+| The connection… | Row in the NAT | The next query |
+|---|---|---|
+| carries a query every few seconds | kept fresh | works |
+| is idle for 5 minutes (300 s) | still there, 50 s to spare | works |
+| is idle for 6 minutes (360 s) overnight | deleted at 350 s, nobody told | gets an RST: "connection reset" |
+
+That last row is the classic symptom: the first queries every morning fail with "connection reset",
+then everything works.
+
+**Why TCP's own keep-alive does not save you by default.** TCP has a keep-alive probe that would keep
+the row fresh, but it is off unless the program turns it on, and once on, Linux waits a long time
+before the first probe. The defaults, on the same machine:
+
+```text title="sysctl net.ipv4.tcp_keepalive_time net.ipv4.tcp_keepalive_intvl net.ipv4.tcp_keepalive_probes"
+net.ipv4.tcp_keepalive_time = 7200
+net.ipv4.tcp_keepalive_intvl = 75
+net.ipv4.tcp_keepalive_probes = 9
+```
+
+| Setting | Value | Meaning |
+|---|---|---|
+| `tcp_keepalive_time` | 7200 | first probe after 7,200 s of silence, which is 2 hours |
+| `tcp_keepalive_intvl` | 75 | then a probe every 75 s if there is no answer |
+| `tcp_keepalive_probes` | 9 | give up after 9 unanswered probes, 9 × 75 = 675 s, about 11 minutes |
+
+Two hours is far longer than every timeout in the table above. Same idle connection, two settings:
+
+| Keep-alive | Packets during a 6-minute idle spell | NAT row at 360 s | Morning query |
+|---|---|---|---|
+| default (off, or first probe after 2 hours) | none | deleted | connection reset |
+| on, `TCP_KEEPIDLE` = 60 s (the socket option for the first probe) | a probe every 60 s or so | fresh | works |
+
+So: make the pool discard connections idle for longer than the shortest timeout on the path, or turn
+on keep-alives with an idle time below it; an application-level ping works too. Retry requests that
+are **idempotent**, safe to run twice, such as a read, once on a reset on a pooled connection,
+because a stale row is the common cause. The mirror image, a backend that closes idle connections
+before its load balancer does and causes 502s, is on the
+[proxy and load balancer page](/traffic/proxy-lb-gateway/#what-every-extra-hop-costs).
+
+**UDP has it worse.** UDP has no FIN, so these boxes can only guess when a UDP conversation is over,
+and they guess short. [RFC 4787](https://www.rfc-editor.org/rfc/rfc4787) asks NATs to keep a UDP row
+at least 2 minutes, but QUIC's designers found that sending something every 30 seconds is needed in
+practice ([RFC 9000 §10.1.2](https://www.rfc-editor.org/rfc/rfc9000)). The figure follows one UDP
+client behind a NAT whose rows expire after 30 seconds of silence:
 
 <Figure caption="A NAT keeps a row for each UDP flow and deletes it after a silence. With a small keep-alive every 25 seconds the server's reply gets back in; after 30 seconds of silence the row is gone and the reply is dropped without a word.">
   <NatTimeout />
 </Figure>
 
 That is why voice and game clients send a tiny packet every 15 to 30 seconds even when nobody
-speaks; RFC 8085 asks for no more than one every 15 seconds.
+speaks; [RFC 8085](https://www.rfc-editor.org/rfc/rfc8085), the IETF's guidelines for applications
+that use UDP, asks for no more than one every 15 seconds.
+
+The sentence to remember: **"connectionless" UDP and idle TCP both depend on rows in boxes that
+forget; send something before the shortest timeout on the path.**
 
 ### Why QUIC moved to UDP
 
 If TCP's waits hurt, why not change TCP? Because TCP lives in two places that are very hard to
 change. It is in the operating system kernel, so a new feature reaches users only as fast as phones
 and servers update their kernels. And it is inspected by millions of firewalls, NATs and load
-balancers that parse its headers and drop what they do not recognise. **TCP Fast Open**, which
-lets data ride on the SYN ([RFC 7413](https://www.rfc-editor.org/rfc/rfc7413)), is the cautionary
-tale: boxes that drop SYNs carrying data kept it from wide use. The network has frozen around what
-TCP looked like; engineers call this **ossification**.
+balancers that parse its headers and drop what they do not recognise. **TCP Fast Open**, which lets
+data ride on the SYN ([RFC 7413](https://www.rfc-editor.org/rfc/rfc7413)), shows the problem:
+boxes that drop SYNs carrying data kept it from wide use. The network has frozen around what TCP
+looked like; engineers call this **ossification**.
 
 UDP is the one other transport every network passes. **QUIC**
 ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000), 2021) runs in **user space**, as a library
 inside the application rather than in the kernel, on top of UDP. It rebuilds TCP's machinery there
-(numbers, acknowledgements, timers, congestion control) and changes the parts that hurt:
+(numbers, acknowledgements, timers, congestion control). One more term first: **TLS** is the layer
+that encrypts a connection, and on top of TCP it needs its own handshake, one more round trip in
+TLS 1.3 (the [TLS page](/networking/tls/) explains it). Here is the map of what QUIC changes, each
+against a TCP wait this page has measured:
 
-- **Independent streams.** One connection carries many streams, each ordered on its own, like
-  HTTP/2's streams but without one shared byte stream underneath. A loss stalls only its own
-  stream: head-of-line blocking moves from the connection to the stream.
-- **Encryption built in.** TLS 1.3 is part of the handshake, so transport and encryption are set
-  up in one round trip; a returning client can send data in its very first packet (**0-RTT**,
-  zero round trips).
-- **Connection IDs.** A connection is named by an ID in each packet, not by the four-tuple, so it
-  survives a phone moving from Wi-Fi to mobile data (a new address) and a NAT changing its port.
-- **Nearly every header byte encrypted**, so middleboxes cannot learn to depend on it and freeze it
-  again.
+| TCP's wait | QUIC's answer |
+|---|---|
+| One loss stalls every HTTP/2 stream | **Independent streams**: each ordered on its own, so a loss stalls only its own stream |
+| TCP handshake, then a TLS handshake | **Encryption built in**: TLS 1.3 is part of the handshake, one round trip for both; a returning client can send data in its very first packet (**0-RTT**, zero round trips) |
+| A new address breaks the four-tuple | **Connection IDs**: a connection is named by an ID in each packet, so it survives a phone moving from Wi-Fi to mobile data, or a NAT changing its port |
+| Middleboxes freeze the header | **Nearly every header byte encrypted**, so boxes cannot learn to depend on it |
 
 <Figure caption="Round trips spent before the first byte of a request can reach the server, at 100 ms each. QUIC sets up transport and encryption together, and a returning client can send data in its first packet.">
   <SetupCost />
 </Figure>
 
-Here are TCP, QUIC and UDP on identical traffic and identical losses. The QUIC lane spreads the
-messages over four independent streams by default. The TCP lane is also what HTTP/2's streams get,
-since they share one TCP connection.
+**The picture for streams.** A supermarket with one checkout line: if one customer's card is
+declined, everyone behind them waits, even those buying something else. Open four lines and spread
+customers over them: a declined card holds up only its own line. One TCP connection is one line;
+QUIC's streams are several.
+
+**Same losses, three settings.** Here are TCP, QUIC and UDP on identical traffic and identical losses.
+The QUIC lane spreads the messages over four independent streams by default. The TCP lane is also
+what HTTP/2's streams get, since they share one TCP connection.
 
 <TransportSim mode="compare" />
 
-At the defaults, TCP settles at about 17% of messages late, QUIC with four streams at about 6%,
-and UDP loses exactly the 4% the network dropped. Now set QUIC streams to 1: its chart becomes
-identical to TCP's, 17%. QUIC's gain comes entirely from splitting independent data across
-streams. A single ordered stream over QUIC (one video, one file, one voice channel sent as a
-reliable stream) blocks behind a loss exactly as TCP does; voice over QUIC uses unreliable
+At the defaults, TCP settles at about 17% of messages late, QUIC with four streams at about 6%, and
+UDP loses exactly the 4% the network dropped. Now set QUIC streams to 1: its chart becomes identical
+to TCP's, 17%.
+
+**One thing beginners often confuse.** QUIC is not "unreliable, because it is UDP". It is as
+reliable as TCP; UDP is only the envelope. And its gain comes entirely from splitting independent
+data across streams. A single ordered stream over QUIC (one video, one file, one voice channel sent
+as a reliable stream) blocks behind a loss exactly as TCP does; voice over QUIC uses unreliable
 datagrams for that reason.
 
-QUIC has real costs. Over decades, kernels and network cards have learned to do much of TCP's work
-in optimised code or in hardware; QUIC in user space has little of that help, so it uses more CPU
-per byte. Google's 2017 paper put it at about 3.5 times TLS over TCP at the time
-([Google, SIGCOMM 2017](https://research.google/pubs/the-quic-transport-protocol-design-and-internet-scale-deployment/)).
+**What QUIC costs.** Over decades, kernels and network cards have learned to do much of TCP's work in
+optimised code or in hardware; QUIC in user space has little of that help, so it uses more CPU per
+byte. Google's 2017 paper, the first large report on QUIC, put it at about 3.5 times TLS over TCP at
+the time ([Google, SIGCOMM 2017, kept as history](https://research.google/pubs/the-quic-transport-protocol-design-and-internet-scale-deployment/)).
 Some corporate networks block UDP, so every HTTP/3 client must be able to fall back to TCP. And an
 attacker who records 0-RTT data can send it again (a **replay**), so 0-RTT is only safe for
-idempotent requests. Even so,
-HTTP/3 carried about 21% of the requests Cloudflare saw in 2025
+idempotent requests. Even so, HTTP/3 carried about 21% of the requests Cloudflare saw in 2025
 ([Cloudflare Radar](https://radar.cloudflare.com/year-in-review/2025)).
+
+The sentence to remember: **QUIC is TCP's machinery rebuilt on UDP, and its real gain is
+independent streams.**
 
 ### What you must rebuild if you choose UDP
 
 Choosing UDP directly, for a game server, the audio and video of a call, or a stream of monitoring
-measurements, means taking on the duties TCP would have done. RFC 8085 is the checklist; here are the parts that bite:
+measurements, means taking on the duties TCP would have done. RFC 8085 is the checklist; here are
+the parts that bite:
 
 - **Size**: stay at or under about 1,200 bytes per datagram, unless your protocol measures the
   largest packet the whole path carries (**path MTU discovery**).
@@ -1004,15 +1103,16 @@ of memcached servers (a popular in-memory cache) left open on UDP port 11211, fo
 address as the source, and each server sent its much larger reply to GitHub: amplification of up
 to 51,000 times. GitHub was unreachable for about five minutes and intermittently for nine, until
 its traffic moved behind DDoS protection
-([GitHub incident report](https://github.blog/news-insights/company-news/ddos-incident-report/)).
+([GitHub incident report, 2018, kept as history](https://github.blog/news-insights/company-news/ddos-incident-report/)).
 :::
 
 One more rule: **never carry TCP inside a TCP tunnel.** A **VPN** (virtual private network) is a
 tunnel: it carries a whole network's packets inside one connection to a VPN server. If that outer
 connection is TCP and the traffic inside is TCP too, a lost packet makes the inner and outer
 connections both retransmit and both back off, with timers that fight each other. This is why
-WireGuard, a widely used VPN, runs only over UDP ([WireGuard](https://www.wireguard.com/known-limitations/)), and why
-VPNs that fall back to TCP feel so much worse on a lossy network.
+WireGuard, a widely used VPN, runs only over UDP
+([WireGuard](https://www.wireguard.com/known-limitations/)), and why VPNs that fall back to TCP feel
+so much worse on a lossy network.
 
 ## Choosing between them
 
@@ -1027,6 +1127,12 @@ Read the table as "what you get without writing code".
 | Survives a network change | no | if your protocol does | yes, with connection IDs |
 | State in middleboxes | until close, or idle timeout | idle timeout only, often 30 s | idle timeout only |
 | Typical uses | APIs, databases, HTTP/1.1 and HTTP/2, SSH | DNS, voice and video media, games, VPN tunnels, metrics | HTTP/3, mobile apps on lossy networks |
+
+One line to remember each:
+
+- **TCP**: every byte, in order, or an error; a loss makes everything behind it wait.
+- **UDP**: each message once, whole or not at all; you build anything else.
+- **QUIC**: TCP's guarantees on UDP, with independent streams and a faster start.
 
 In practice you rarely pick TCP or UDP directly; you pick a protocol that sits on one of them.
 
@@ -1045,7 +1151,7 @@ In practice you rarely pick TCP or UDP directly; you pick a protocol that sits o
 
 Two pieces: framing on a TCP stream, and reliability on UDP. Standard library only; every file is in
 [examples/tcp-vs-udp](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/tcp-vs-udp),
-and every output on this page came from running them in October 2026.
+and every output on this page came from running them.
 
 ### Step 1: a length prefix on a TCP stream
 
@@ -1120,10 +1226,19 @@ class MessageReader {
 
 Read it like this. The sender turns the body's length into 4 bytes, biggest part first (called
 **network byte order**, the order internet protocols use), and sends those 4 bytes and the body in
-one write. A 47-byte score update goes out as four bytes with the values 0, 0, 0 and 47, followed by the
-47 bytes of JSON. The reader never trusts one read to be one message: it reads until it has 4 bytes,
-learns the length, then reads until it has that many more. The Node version does the same with a
-growing buffer that it cuts whenever a whole message is inside.
+one write. The reader never trusts one read to be one message: it reads until it has 4 bytes, learns
+the length, then reads until it has that many more. The Node version does the same with a growing
+buffer that it cuts whenever a whole message is inside.
+
+**Decode one message on the wire.** A 47-byte score update goes out as 51 bytes. **Hex** is a way of
+writing a byte as two characters from 0–9 and a–f, so that every byte takes the same space; 47 in
+hex is `2f`, because 2 × 16 + 15 = 47.
+
+| Bytes on the wire | Value | Meaning |
+|---|---|---|
+| `00 00 00 2f` | 47 | the length: the next 47 bytes are one message |
+| `7b 22 74 79 …` | `{"ty…` | the 47 bytes of JSON |
+| `00 00 00 2f` | 47 | the next message's length |
 
 With the same traffic and the same busy server, all six messages parse, the leaderboard included.
 Note the single `sendall` of header plus body: two writes would invite the Nagle stall above.
@@ -1131,10 +1246,10 @@ Note the single `sendall` of header plus body: two writes would invite the Nagle
 ### Step 2: reliability on top of UDP
 
 Now the other direction: enough of TCP's machinery on UDP to deliver 100 messages in order over a
-bad link. A wrapper drops 10% of datagrams each way and delays the rest by 20 to 30 ms, so they
-also reorder. The receiver buffers early arrivals and delivers in order; the sender keeps a timer
-per message and doubles it on each resend. The full file also sets the timeout with RFC 6298's
-formula and Karn's rule.
+bad link. A wrapper drops 10% of datagrams each way and delays the rest by 20 to 30 ms, so they also
+reorder. The receiver buffers early arrivals and delivers in order; the sender keeps a timer per
+message and doubles it on each resend. The full file also sets the timeout with RFC 6298's formula
+and Karn's rule.
 
 <Tabs syncKey="lang">
   <TabItem label="Python">
@@ -1188,8 +1303,8 @@ formula and Karn's rule.
   </TabItem>
 </Tabs>
 
-The same code runs three ways: plain UDP, **stop-and-wait** (a window of 1: send one message, wait
-for its ACK), and a **sliding window** of 16:
+The same code runs three ways: plain UDP, **stop-and-wait** (send one message, wait for its ACK, then
+send the next), and a **sliding window** of 16 (up to 16 messages unacknowledged at once):
 
 ```text title="python reliable_udp.py (Linux)"
 link: 10% loss each way, 20-30 ms delay each way
@@ -1208,58 +1323,52 @@ link: 10% loss each way, 20-30 ms delay each way
 Plain UDP lost 9 messages and delivered half out of order. Stop-and-wait paid one round trip per
 message. A round trip on this link is about 50 ms (20 to 30 ms each way, so about 25 + 25 ms), so 100
 messages need at least 100 × 50 ms = 5,000 ms, which is 5 s, and the 18 timeouts add the rest: almost
-7 seconds. That is the flow-control rule, one
-window per round trip, with a window of one. The sliding window was seven times faster. The last line is head-of-line blocking
-again, now in our own code: 76 of 100 messages arrived and waited for an earlier one. This is
-roughly TCP without congestion control or decades of tuning, which makes it a good way to
-understand TCP and a bad thing to ship.
+7 seconds. The sliding window was about seven times faster (6.71 ÷ 0.89 ≈ 7.5), because it keeps 16
+messages on the way instead of one. The last line is head-of-line blocking again, now in our own code:
+76 of 100 messages arrived and waited for an earlier one. This is roughly TCP without congestion
+control or decades of tuning, which makes it a good way to understand TCP and a bad thing to ship.
 
 :::tip[See it on your own machine]
 `ss -tan state time-wait | wc -l` counts TIME-WAIT sockets on Linux, and `ss -tan state close-wait`
-lists the leaks. `ss -ti` shows each connection's `cwnd`, `rtt` and retransmissions. On a test box,
-Linux's traffic-control tool can add loss and delay to a network interface:
-`tc qdisc add dev eth0 root netem loss 3% delay 100ms` turns a good link into a bad mobile one in
-one command.
+lists the leaks. On a test box, Linux's traffic-control tool can add loss and delay to a network
+interface: `tc qdisc add dev eth0 root netem loss 3% delay 100ms` turns a good link into a bad mobile
+one in one command.
 :::
 
 ## How real systems do it
 
-**Voice and games ride on UDP, with only the reliability they need.** Discord described in 2018 how
-its native clients send voice over UDP to its own servers, with periodic pings to keep NATs and
-firewalls open, serving 2.6 million concurrent voice users at the time
-([Discord engineering](https://discord.com/blog/how-discord-handles-two-and-half-million-concurrent-voice-users-using-webrtc)).
-Fast multiplayer games send frequent snapshots of the world and never resend an old one, because
-the next snapshot replaces it ([Gaffer on Games](https://gafferongames.com/post/udp_vs_tcp/)).
+**Calls ride on UDP, with TCP as the fallback.** WebRTC, the standard that browser and app calls use,
+assumes UDP for its media and allows TCP only for networks that block UDP, warning that TCP can bring
+head-of-line blocking ([RFC 8835, 2021](https://www.rfc-editor.org/rfc/rfc8835)).
 
-**HTTP/3 pays off where loss and distance are high.** Google's 2017 QUIC paper reported 15–18%
-fewer YouTube **rebuffers** (moments when a video stops to wait for more data) and Search latency
-down 3.6–8%, with the biggest gains on slow, distant paths, exactly where head-of-line blocking and
-handshake round trips cost most
-([Google Research](https://research.google/pubs/the-quic-transport-protocol-design-and-internet-scale-deployment/)).
-Uber moved its rider and driver apps to QUIC in 2019 and reported **tail latency**, the time taken
-by the slowest few percent of requests, down 10–30% on mobile networks
-([Uber engineering](https://www.uber.com/blog/employing-quic-protocol/)).
+**Games send state that the next update replaces.** Game networking libraries send world snapshots
+many times a second over an unreliable UDP channel, buffer a few, and fill the gap left by a lost one by blending
+the snapshots before and after it, instead of waiting for a resend
+([Mirror networking docs](https://mirror-networking.gitbook.io/docs/manual/components/network-transform/snapshot-interpolation)).
+
+**HTTP/3 pays off where loss and distance are high.** Facebook reported in 2020, after moving its apps
+to QUIC, 6% fewer request errors and 20% lower **tail latency** (the time taken by the slowest few
+percent of requests) for its API calls, and 20% fewer video stalls, compared with HTTP/2 over TCP
+([Facebook engineering, 2020](https://engineering.fb.com/2020/10/21/networking-traffic/how-facebook-is-bringing-quic-to-billions/)).
 
 ## Gotchas and war stories
 
 :::caution[The five-second DNS lookups in Kubernetes]
-Around 2017 to 2019, many Kubernetes clusters saw DNS lookups that occasionally took exactly 5
+From 2017 to 2019, many Kubernetes clusters saw DNS lookups that occasionally took exactly 5
 seconds. The standard C library on Linux (glibc), which most programs use to look up names, sends
-the queries for a name's IPv4 and IPv6 addresses at the same moment from one UDP socket. A **race**
+the queries for a name's IPv4 and IPv6 addresses (the older and newer versions of IP) at the same moment from one UDP socket. A **race**
 in conntrack, a bug that appears only when two packets are handled at almost the same instant,
 sometimes dropped one of the pair. Nothing retries a lost UDP packet except the application, so the
 client waited out the lookup's 5-second timeout. The kernel races were fixed in Linux 4.19 and 5.0
-([kubernetes/kubernetes#56903](https://github.com/kubernetes/kubernetes/issues/56903)).
+([kubernetes/kubernetes#56903](https://github.com/kubernetes/kubernetes/issues/56903), kept as
+history).
 :::
 
-**TCP's own machinery is attack surface.** In June 2019 Netflix disclosed "SACK Panic"
-(CVE-2019-11477; a CVE is the public ID given to a security hole). A peer that announced a tiny MSS
-of 48 bytes and then sent crafted SACKs made Linux split its **retransmission queue**, the sent
-segments it keeps in case they must be resent, into so many pieces that a 16-bit counter overflowed
-and the kernel crashed, on every version since 2.6.29. The mitigations, before patched kernels shipped,
-were to disable SACK or drop connections with a very small MSS
-([Red Hat](https://access.redhat.com/security/vulnerabilities/tcpsack)). Every feature in the
-kernel's TCP is code an untrusted peer can drive.
+:::caution[A new HTTP client per request]
+Creating an HTTP client object per request usually means a new TCP connection per request, closed by
+the client. Each one costs a handshake and rests a port in TIME-WAIT for 60 s; at a few hundred
+requests a second to one backend, the client runs out of ports. Create one client and share it.
+:::
 
 :::note[From the trenches]
 Teams usually discover their transport behaviour during an incident, not a design review. Three
@@ -1270,68 +1379,65 @@ path. Each one predicts an outage described on this page.
 
 ## Trade-offs and when not to use it
 
-**TCP costs** round trips before and during every new connection, a stall behind every loss,
-kernel timers your application must cut short, and a port held for a minute after every close.
-Avoid it when late data is useless (live voice and video, game state), when the whole exchange is
-one tiny question, or when you need to send one packet to every machine, or to a group of machines,
-on a local network (**broadcast** and **multicast**, which only UDP supports).
+**TCP costs** round trips before and during every new connection, a stall behind every loss, kernel
+timers your application must cut short, and a port held for a minute after every close. Avoid it when
+late data is useless (live voice and video, game state), when the whole exchange is one tiny
+question, or when you need to send one packet to every machine, or to a group of machines, on a local
+network (**broadcast** and **multicast**, which only UDP supports).
 
 **UDP costs** every guarantee you need, rebuilt by you, plus a TCP fallback for networks that block
-it. Avoid it when all your data must arrive in order: you would end up rebuilding TCP, and the
-first home-made TCP is always worse than the real one. If you need TCP's guarantees without its
+it. Avoid it when all your data must arrive in order: you would end up rebuilding TCP, and the first
+home-made TCP is always worse than the real one. If you need TCP's guarantees without its
 head-of-line blocking or handshakes, use QUIC through a well-tested library.
 
 ## Interview corner
 
-A weak answer recites "reliable versus fast". A strong one names the mechanism behind each
-guarantee and what it costs when packets are lost.
+A weak answer recites "reliable versus fast". A strong one names the mechanism behind each guarantee
+and what it costs when packets are lost.
 
-1. **"TCP or UDP for a voice chat app?"** UDP for audio, because head-of-line blocking turns each
-   loss into a stall of at least one round trip and late audio is useless; then list what you must
-   add (sequence numbers; a **jitter buffer**, a short delay at the receiver that lets unevenly
-   arriving pieces play smoothly; rate control; NAT keep-alives; encryption) and say you would use
-   WebRTC. Chat and settings stay on TCP.
-2. **"A 1 MB response is slow for distant users though bandwidth is fine. Why?"** Slow start:
-   about seven round trips on a new connection, plus two handshakes. Reuse and warm connections,
-   serve closer to the user.
+1. **"TCP or UDP for a voice chat app?"** UDP for audio, because head-of-line blocking turns each loss
+   into a stall of at least one round trip and late audio is useless; then list what you must add
+   (sequence numbers; a **jitter buffer**, a short delay at the receiver that lets unevenly arriving
+   pieces play smoothly; rate control; NAT keep-alives; encryption) and say you would use WebRTC.
+   Chat and settings stay on TCP.
+2. **"Your TCP server sometimes gets two messages in one read. Is TCP broken?"** No: TCP is a byte
+   stream. Add framing, usually a length prefix, read exactly that many bytes, and cap the length.
 3. **"Why does HTTP/3 run on UDP?"** TCP is ossified by kernels and middleboxes; QUIC rebuilds
    reliability and congestion control in user space with independent streams (no cross-stream
-   head-of-line blocking), a combined transport and TLS handshake, and connection IDs that
-   survive a change of network. Bonus: on a single stream it blocks exactly like TCP.
-4. **"Your service logs `EADDRNOTAVAIL` under load."** Ephemeral ports held in client-side
-   TIME-WAIT; about 470 new connections a second per destination. Pool connections first.
+   head-of-line blocking), a combined transport and TLS handshake, and connection IDs that survive a
+   change of network. Bonus: on a single stream it blocks exactly like TCP.
+4. **"Your service logs `EADDRNOTAVAIL` under load."** Ephemeral ports held in client-side TIME-WAIT;
+   about 470 new connections a second per destination. Pool connections first.
 
 ## Check yourself
 
 <details>
-<summary>1. A 300 KB response, a new HTTPS connection with TLS 1.3, 100 ms round trip, a 1 Gbit/s link, no loss. Roughly how long until the last byte arrives?</summary>
+<summary>1. A client sends a request as two writes and the server takes about 40 ms longer than expected on every request. What is happening, and what is the best fix?</summary>
 
-300 KB is 300,000 bytes, and 300,000 ÷ 1,460 ≈ 206 segments. Slow start sends 10, 20, 40 and 80
-(10 + 20 + 40 + 80 = 150 so far) and the remaining 206 − 150 = 56 in the fifth round trip, so five
-round trips of data. Add one for TCP and one for TLS: about seven round trips, 7 × 100 = 700 ms. The
-1 Gbit/s link needs 300,000 × 8 ÷ 1,000,000,000 = 0.0024 s, about 2.4 ms, for the bytes; it barely
-matters.
+Nagle holds the second write because the first is unacknowledged, and the server delays its ACK
+because it is waiting for the whole request to reply. Each waits for the other until the delayed-ACK
+timer fires, about 40 ms on Linux. The best fix is to build the whole request in memory and write it
+once; setting `TCP_NODELAY` also works.
 
 </details>
 
 <details>
 <summary>2. A voice app sends 50 packets a second over TCP, the round trip is 120 ms, and one packet in the middle of the stream is lost. How late is the lost packet, and how many packets miss a 150 ms deadline?</summary>
 
-The three packets after it are sent at 20, 40 and 60 ms and arrive 60 ms later; the third duplicate
-ACK reaches the sender at 60 + 120 = 180 ms, and the resend arrives at 240 ms. Packets sent at 20,
-40, 60 and 80 ms wait until then too, with delays of 220, 200, 180 and 160 ms. Five packets miss the
-deadline from one loss; UDP would have lost one and delivered the rest on time.
+One way takes 120 ÷ 2 = 60 ms. The three packets after it are sent at 20, 40 and 60 ms and arrive at
+80, 100 and 120 ms; the third duplicate ACK reaches the sender at 120 + 60 = 180 ms, and the resend
+arrives at 180 + 60 = 240 ms. Packets sent at 20, 40, 60 and 80 ms wait until then too, with delays
+of 220, 200, 180 and 160 ms. Five packets miss the deadline from one loss; UDP would have lost one
+and delivered the rest on time.
 
 </details>
 
 <details>
-<summary>3. A gRPC service holds one HTTP/2 connection to a backend 80 ms away. Requests come in bursts every 2 seconds and each burst is slow, though the connection is never closed. Why, and what would you change?</summary>
+<summary>3. An HTTP/2 connection carries four downloads at once over a lossy link, and one segment of download A is lost. Which downloads stall? What changes over HTTP/3?</summary>
 
-Between bursts the connection is idle for longer than the RTO (about 80 ms of round trip plus
-Linux's 200 ms minimum, so about 280 ms), so Linux's
-`tcp_slow_start_after_idle` shrinks the congestion window back towards 10 segments, and each burst
-pays part of slow start again. Turn `tcp_slow_start_after_idle` off on that host, or keep a little
-traffic flowing; also check that the receive window is not the limit.
+All four stall, because HTTP/2's streams share one TCP byte stream and TCP will not hand over any
+byte after the gap. Over HTTP/3, QUIC keeps each stream ordered on its own, so only download A waits
+for the resend.
 
 </details>
 
@@ -1360,61 +1466,50 @@ below 350 s, and retry idempotent queries once on a reset.
 - **UDP** adds ports, a checksum and message boundaries to IP. Rate, order and loss are yours.
 - **TCP** is a reliable, ordered **byte stream between kernels, or an error**. Frame your messages,
   and confirm important work at the application level.
-- **Every guarantee is a wait**: handshake round trips, slow start round trips, a stall behind
-  every loss, RTO timers from 200 ms (1 s for a SYN), 40 ms Nagle stalls, 60 s of TIME-WAIT.
-- **On a new connection, round-trip time decides speed**, not bandwidth: slow start needs one round
-  trip per doubling of the window, about 3 for 100 KB and 7 for 1 MB. Under loss, rate ≈ (MSS ÷ RTT) × 1.22 ÷ √p.
-- **Reuse connections**, keep them warm, and expire them before the shortest idle timeout on the
-  path; a new connection per request runs out of ports at about 470 a second per destination.
+- **Every guarantee is a wait**: a handshake round trip, a stall behind every loss, RTO timers of at
+  least the round trip plus 200 ms on Linux (1 s for a SYN), 40 ms Nagle stalls, 60 s of TIME-WAIT.
+- **A loss in a busy stream costs a round trip; a loss with nothing behind it costs a timer**, and
+  everything behind it waits either way.
+- **Reuse connections**, write each message in one call, and expire idle connections before the
+  shortest idle timeout on the path; a new connection per request runs out of ports at about 470 a
+  second per destination.
 - **QUIC** moves TCP's machinery onto UDP with independent streams, a one-round-trip encrypted
   handshake and connection IDs. Its gain is from streams; one stream blocks like TCP.
 
 ## Where to go next
 
 <NextTopics items={[
-  { slug: 'tls', why: 'The handshake that sits on top of TCP, and the round trip it adds to the timeline on this page.' },
+  { slug: 'tcp-vs-udp-congestion-control', why: 'How fast TCP may send: the receive window, slow start, what a loss does to the speed, and why a fast link does not make a new connection fast.' },
+  { slug: 'tls', why: 'The handshake that sits on top of TCP, and the round trip it adds before the first request.' },
   { slug: 'http-evolution', why: 'How HTTP/1.1, HTTP/2 and HTTP/3 each work around TCP: parallel connections, multiplexed streams, then QUIC.' },
-  { slug: 'connection-pooling', why: 'The practical answer to handshakes, slow start and TIME-WAIT, and how to size and expire a pool.' },
+  { slug: 'connection-pooling', why: 'The practical answer to handshakes and TIME-WAIT, and how to size and expire a pool.' },
   { slug: 'timeouts', why: 'TCP will wait minutes before giving up. How to choose application timeouts that match what users can tolerate.' },
   { slug: 'websockets', why: 'A long-lived, framed, two-way channel on top of TCP, the right tool for most real-time features that are not voice or video.' },
-  { slug: 'backpressure', why: 'The receive window generalised: how any system tells a fast producer to slow down before something overflows.' },
 ]} />
 
 ## Further reading
 
 **Specs & official docs**
 
-- [RFC 768, UDP](https://www.rfc-editor.org/rfc/rfc768) (1980, still the standard) and [RFC 8085, UDP usage guidelines](https://www.rfc-editor.org/rfc/rfc8085) (2017) — the whole of UDP, and the checklist for building on it.
-- [RFC 9293, TCP](https://www.rfc-editor.org/rfc/rfc9293) (2022) — the current TCP specification: the byte-stream rule, states and TIME-WAIT.
-- [RFC 6298, the retransmission timer](https://www.rfc-editor.org/rfc/rfc6298) (2011) and [RFC 8985, RACK-TLP](https://www.rfc-editor.org/rfc/rfc8985) (2021) — RTO, backoff, and tail loss probes.
-- [RFC 6928, initial window](https://www.rfc-editor.org/rfc/rfc6928) (2013), [RFC 9438, CUBIC](https://www.rfc-editor.org/rfc/rfc9438) (2023) and [RFC 2861, congestion window validation](https://www.rfc-editor.org/rfc/rfc2861) (2000) — slow start's starting point, the default congestion control, and the restart after idle.
-- [RFC 7323, window scaling](https://www.rfc-editor.org/rfc/rfc7323) (2014) — windows beyond 64 KB, and the bandwidth-delay product.
-- [RFC 896, Nagle's algorithm](https://www.rfc-editor.org/rfc/rfc896) (1984) — the original small-packet problem.
-- [RFC 9000, QUIC](https://www.rfc-editor.org/rfc/rfc9000) and [RFC 9002, QUIC loss detection](https://www.rfc-editor.org/rfc/rfc9002) (both 2021) — streams, connection IDs, anti-amplification, NAT keep-alive advice.
-- [RFC 7413, TCP Fast Open](https://www.rfc-editor.org/rfc/rfc7413) (2014) and [RFC 4787, NAT behaviour for UDP](https://www.rfc-editor.org/rfc/rfc4787) (2007) — ossification in practice, and why NATs forget UDP flows.
+- [RFC 768, UDP](https://www.rfc-editor.org/rfc/rfc768) (1980, still the standard) and [RFC 8085, UDP usage guidelines](https://www.rfc-editor.org/rfc/rfc8085) (2017, the current best practice) — the whole of UDP, and the checklist for building on it.
+- [RFC 9293, TCP](https://www.rfc-editor.org/rfc/rfc9293) (2022) — the current TCP specification: the byte-stream rule, Nagle, delayed ACK, states and TIME-WAIT.
+- [RFC 6298, the retransmission timer](https://www.rfc-editor.org/rfc/rfc6298) (2011, the current standard) and [RFC 8985, RACK-TLP](https://www.rfc-editor.org/rfc/rfc8985) (2021) — RTO, backoff, and tail loss probes.
+- [RFC 9000, QUIC](https://www.rfc-editor.org/rfc/rfc9000) (2021) — streams, connection IDs, anti-amplification, NAT keep-alive advice.
+- [RFC 8835, transports for WebRTC](https://www.rfc-editor.org/rfc/rfc8835) (2021) — why calls use UDP, and TCP only as a fallback.
+- [RFC 7413, TCP Fast Open](https://www.rfc-editor.org/rfc/rfc7413) (2014, still in force) and [RFC 4787, NAT behaviour for UDP](https://www.rfc-editor.org/rfc/rfc4787) (2007, still the best current practice) — ossification in practice, and why NATs forget UDP flows.
 - [RFC 9113, HTTP/2](https://www.rfc-editor.org/rfc/rfc9113) (2022) — length-prefixed frames and streams over one TCP connection.
-- [Linux kernel: IP sysctls](https://docs.kernel.org/networking/ip-sysctl.html) and [conntrack sysctls](https://docs.kernel.org/networking/nf_conntrack-sysctl.html) (read October 2026) — ephemeral ports, SYN retries, RTO floor, slow start after idle, TIME-WAIT reuse, conntrack timeouts.
+- [Linux kernel: IP sysctls](https://docs.kernel.org/networking/ip-sysctl.html) and [conntrack sysctls](https://docs.kernel.org/networking/nf_conntrack-sysctl.html) (read December 2026) — ephemeral ports, SYN retries, the RTO floor, keep-alive, TIME-WAIT reuse, conntrack timeouts.
 - [AWS NAT gateway troubleshooting](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-troubleshooting.html), [AWS NLB idle timeout](https://aws.amazon.com/blogs/networking-and-content-delivery/introducing-nlb-tcp-configurable-idle-timeout/), [Azure Load Balancer TCP reset](https://learn.microsoft.com/azure/load-balancer/load-balancer-tcp-reset) and [Google Cloud NAT tuning](https://cloud.google.com/nat/docs/tune-nat-configuration) (read October 2026) — the idle timeouts in the table.
 - [Node.js http module](https://nodejs.org/api/http.html) (read October 2026) — the `noDelay` default.
 - [ITU-T G.114](https://www.itu.int/rec/T-REC-G.114) (2003, still in force) — the 150 ms guideline for conversation.
 - [WireGuard: known limitations](https://www.wireguard.com/known-limitations/) (read October 2026) — why it does not tunnel over TCP.
+- [Mirror networking: snapshot interpolation](https://mirror-networking.gitbook.io/docs/manual/components/network-transform/snapshot-interpolation) (read December 2026) — how a game library sends state over an unreliable channel.
 
-**Papers & engineering blogs**
+**Engineering blogs & papers**
 
-- [Jacobson and Karels: Congestion Avoidance and Control](https://ee.lbl.gov/papers/congavoid.pdf) (1988) — the 1986 congestion collapse and the ideas in every TCP since.
-- [Mathis, Semke, Mahdavi and Ott: The Macroscopic Behavior of the TCP Congestion Avoidance Algorithm](https://courses.cs.duke.edu/fall24/compsci514/readings/mathis-tcpmodel-ccr97.pdf) (1997) — why loss, not bandwidth, caps a long transfer.
-- [Cardwell et al.: BBR](https://queue.acm.org/detail.cfm?id=3022184) (ACM Queue, 2016) and [the BBR draft](https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/) — measuring the path instead of reacting to loss.
-- [Validation and evaluation of HyStart for Linux](https://netdevconf.info/0x1A/sessions/talk/validation-and-evaluation-of-hystart-for-linux.html) (netdev 0x1A, 2026) — leaving slow start before the first loss.
-- [Google: The QUIC transport protocol](https://research.google/pubs/the-quic-transport-protocol-design-and-internet-scale-deployment/) (SIGCOMM 2017) — why QUIC exists, what it improved and what it cost.
-- [Uber: Employing QUIC](https://www.uber.com/blog/employing-quic-protocol/) (2019) — tail latency on lossy mobile networks.
-- [Discord: 2.5 million concurrent voice users](https://discord.com/blog/how-discord-handles-two-and-half-million-concurrent-voice-users-using-webrtc) (2018) — voice over UDP at scale.
-- [GitHub: February 28th DDoS incident report](https://github.blog/news-insights/company-news/ddos-incident-report/) (2018) — UDP amplification at 1.35 Tbps.
+- [Facebook: How Facebook is bringing QUIC to billions](https://engineering.fb.com/2020/10/21/networking-traffic/how-facebook-is-bringing-quic-to-billions/) (2020) — what QUIC changed for API calls and video at scale.
 - [Cloudflare: How to stop running out of ephemeral ports](https://blog.cloudflare.com/how-to-stop-running-out-of-ephemeral-ports-and-start-to-love-long-lived-connections/) (2022) — port exhaustion and the socket options around it.
-- [kubernetes/kubernetes#56903](https://github.com/kubernetes/kubernetes/issues/56903) (2017–2019) — the 5-second DNS delays from a conntrack race.
-- [Red Hat: TCP SACK Panic](https://access.redhat.com/security/vulnerabilities/tcpsack) (2019) — CVE-2019-11477, the crash and its mitigations.
-- [Cloudflare Radar Year in Review 2025](https://radar.cloudflare.com/year-in-review/2025) — how much traffic uses HTTP/3.
-
-**Explainers**
-
-- [Ilya Grigorik: High Performance Browser Networking, TCP](https://hpbn.co/building-blocks-of-tcp/) and [UDP](https://hpbn.co/building-blocks-of-udp/) — the classic treatment of handshakes, slow start and NAT traversal; written in 2013, before QUIC and BBR.
-- [Glenn Fiedler: UDP vs. TCP](https://gafferongames.com/post/udp_vs_tcp/) (2008) — the game developer's case against TCP for real-time data.
+- [Cloudflare Radar Year in Review 2025](https://radar.cloudflare.com/year-in-review/2025) (2025) — how much traffic uses HTTP/3.
+- [Google: The QUIC transport protocol](https://research.google/pubs/the-quic-transport-protocol-design-and-internet-scale-deployment/) (SIGCOMM 2017, kept as history) — why QUIC exists and what it cost in CPU at the time.
+- [GitHub: February 28th DDoS incident report](https://github.blog/news-insights/company-news/ddos-incident-report/) (2018, kept as history) — UDP amplification at 1.35 Tbps.
+- [kubernetes/kubernetes#56903](https://github.com/kubernetes/kubernetes/issues/56903) (2017–2019, kept as history) — the 5-second DNS delays from a conntrack race.
