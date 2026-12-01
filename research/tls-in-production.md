@@ -58,3 +58,14 @@ defined it; new terms (leaf, chain, AIA, wildcard, ACME, challenge, revoke, CRL,
 stapling, Must-Staple, ARI, pinning, workload, sidecar, SPIFFE, pod, termination, edge) each get a
 plain sentence before use; every renewal number shows its working; one banned word removed.
 Open items: none.
+
+### Reviewer fixes (2026-12-01, second commit)
+
+Mesh paragraph slowed down: SPIFFE ID shape (trust domain plus a path the issuer chooses),
+Kubernetes, pod, namespace and service account each get a line, and the shorter IDs in the example
+are explained. Domain-validated (DV) defined in the building blocks. "Few sites used either" names
+stapling and Must-Staple. Check yourself Q2 now uses day numbers, like the scenario table (alert by
+day 42; 14-days-left alert on day 33, fix day 38, 9 days spare; 6-day certificate fix lands day 9).
+Q1 replaced with a revocation question. "Eight chores a year" and "human response time" each kept
+once or twice. Chain building opens with a letters-of-introduction picture and mapping table.
+Open items: none.

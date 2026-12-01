@@ -412,3 +412,14 @@ Read top to bottom as a final-year student. Fixed: the replay-copy count used a 
 a refresher (added, with the count in five numbered steps); a "never reached" cell in the record
 table was unclear (now says the connection is already closed); HAProxy named without saying what
 it is; two banned words. Open items: none.
+
+### Reviewer fixes (2026-12-01, second commit)
+
+Dates aligned (payment recorded Monday 2 November 2026, inside the certificate's 1 October to
+17 November validity); downgrade row says why the marker cannot be stripped (the server random is
+in the signed transcript); the unexplained reflection clause in key derivation replaced; 0-RTT now
+pointed to plainly before its section, `psk_dhe_ke` dropped; padding ratio fixed (16,401 ÷ 1,217 ≈
+13.5); interview answer reworded ("No, she can win if…"); step 5 explains fingerprint and signing in
+plain words; "What a trusted CA can still do" and "Harvest now, decrypt later" each got a picture,
+a mapping table, one setup and a scenario table; the "certificate is public, the signature is the
+proof" point trimmed to Part 1 and the Recap. Open items: none.
