@@ -32,29 +32,32 @@ function-calling-and-tools → eval-driven-development
 
 | # | Topic | Slug | Post # | Status |
 |---|---|---|---|---|
-| 1 | What happens when you type a URL | how-the-web-works | new | published (2026-10-18) |
-| 2 | Back-of-the-envelope estimation | back-of-the-envelope-estimation | new | planned |
-| 3 | Latency vs throughput | latency-vs-throughput | 89, 90 | published (2026-10-25) |
-| 4 | Percentiles, P99 and tail latency | percentiles-and-tail-latency | 91, 92 | planned |
-| 5 | Monolith vs microservices | monolith-vs-microservices | new | planned |
+| 1 | What happens when you type a URL | how-the-web-works | new | published (2026-12-01) |
+| 2 | Slow start, connection reuse and head-of-line blocking | how-the-web-works-connections | new | published (2026-12-01) |
+| 3 | Back-of-the-envelope estimation | back-of-the-envelope-estimation | new | published (2026-11-23) |
+| 4 | Latency vs throughput | latency-vs-throughput | 89, 90 | published (2026-10-25) |
+| 5 | Percentiles, P99 and tail latency | percentiles-and-tail-latency | 91, 92 | published (2026-11-23) |
+| 6 | Monolith vs microservices | monolith-vs-microservices | new | planned |
 
 ## 2. Networking & APIs — `networking`
 
 | # | Topic | Slug | Post # | Status |
 |---|---|---|---|---|
-| 1 | DNS | dns | 60 | published (2026-10-18) |
-| 2 | TCP vs UDP | tcp-vs-udp | 59 | published (2026-10-18) |
-| 3 | TLS and encryption in transit | tls | 49, 51 | published (2026-10-18) |
-| 4 | HTTP/1.1 → HTTP/2 → HTTP/3 | http-evolution | 58 | planned |
-| 5 | REST API design | rest-api-design | new | published (2026-10-23) |
-| 6 | API versioning | api-versioning | 77 | planned |
-| 7 | Pagination | pagination | new | planned |
-| 8 | gRPC | grpc | 57 | planned |
-| 9 | Long polling | long-polling | 56 | planned |
-| 10 | Server-Sent Events | server-sent-events | 55 | planned |
-| 11 | WebSockets | websockets | 54 | planned |
-| 12 | Webhooks | webhooks | 17 | planned |
-| 13 | CORS | cors | 18 | planned |
+| 1 | DNS | dns | 60 | published (2026-12-01) |
+| 2 | DNSSEC and big DNS answers | dns-dnssec | new | published (2026-12-01) |
+| 3 | TCP vs UDP | tcp-vs-udp | 59 | published (2026-10-18) |
+| 4 | TLS and encryption in transit | tls | 49, 51 | published (2026-12-01) |
+| 5 | TLS in production | tls-in-production | new | published (2026-12-01) |
+| 6 | HTTP/1.1 → HTTP/2 → HTTP/3 | http-evolution | 58 | planned |
+| 7 | REST API design | rest-api-design | new | published (2026-10-23) |
+| 8 | API versioning | api-versioning | 77 | planned |
+| 9 | Pagination | pagination | new | planned |
+| 10 | gRPC | grpc | 57 | planned |
+| 11 | Long polling | long-polling | 56 | planned |
+| 12 | Server-Sent Events | server-sent-events | 55 | planned |
+| 13 | WebSockets | websockets | 54 | planned |
+| 14 | Webhooks | webhooks | 17 | planned |
+| 15 | CORS | cors | 18 | planned |
 
 ## 3. Traffic & edge — `traffic`
 
@@ -204,11 +207,11 @@ function-calling-and-tools → eval-driven-development
 | # | Topic | Slug | Post # | Status |
 |---|---|---|---|---|
 | 1 | Observability: the big picture | observability-overview | 105 | planned |
-| 2 | Logging | logging | 100 | planned |
+| 2 | Logging | logging | 100 | published (2026-11-21) |
 | 3 | Metrics and monitoring | metrics-and-monitoring | 101, 103 | planned |
 | 4 | Distributed tracing | distributed-tracing | 102 | planned |
 | 5 | Alerting | alerting | 104 | planned |
-| 6 | SLIs, SLOs and error budgets | slis-slos-error-budgets | 106, 107, 108 | planned |
+| 6 | SLIs, SLOs and error budgets | slis-slos-error-budgets | 106, 107, 108 | published (2026-11-23) |
 | 7 | Incident response and on-call | incident-response-and-on-call | 109, 110 | planned |
 | 8 | Postmortems | postmortems | 111 | planned |
 

@@ -1,12 +1,12 @@
 ---
 title: DNS
-description: How a name becomes an address, explained from zero with one lookup and one cache, then in depth. Why every DNS answer is a lease nobody can recall, what each layer does to a TTL, how to move a record safely, how negative and failure caching work, how outages spread as caches expire, why DNS load balancing is lumpy, and what UDP size limits and DNSSEC cost.
+description: How your computer turns a name like example.com into an address, why every answer is saved for a set number of seconds, and how to change records, survive DNS outages and balance traffic when those saved copies work against you.
 tagline: How your computer turns a name like example.com into an address, and why changing that address can take hours to reach everyone.
 difficulty: intermediate
 track: networking
 prerequisites: [how-the-web-works]
-next: [tcp-vs-udp, tls, cdn-and-edge-caching, load-balancing, service-discovery, caching-strategies]
-lastReviewed: 2026-11-07
+next: [dns-dnssec, tcp-vs-udp, tls, cdn-and-edge-caching, load-balancing, service-discovery, caching-strategies]
+lastReviewed: 2026-12-01
 sidebar:
   order: 1
 ---
@@ -18,8 +18,6 @@ import MentalModel from '../../../components/diagrams/dns/MentalModel.astro';
 import TtlLayers from '../../../components/diagrams/dns/TtlLayers.astro';
 import Delegation from '../../../components/diagrams/dns/Delegation.astro';
 import GeoDns from '../../../components/diagrams/dns/GeoDns.astro';
-import SizeBudget from '../../../components/diagrams/dns/SizeBudget.astro';
-import DnssecChain from '../../../components/diagrams/dns/DnssecChain.astro';
 import MigrationSim from '../../../components/sims/dns/MigrationSim.astro';
 import OutageSim from '../../../components/sims/dns/OutageSim.astro';
 import RoundRobinSim from '../../../components/sims/dns/RoundRobinSim.astro';
@@ -42,9 +40,37 @@ there, each expiring on its own clock, and nobody can recall them.
 
 ## The idea in plain words
 
-Follow one name through one lookup and one change. You run a small online shop at
-`shop.example.in`. Its server has the address 192.0.2.10, and you have told DNS that anyone may
-keep this answer for 300 seconds, five minutes. Ravi, in Bengaluru, opens the shop.
+Start with a picture from an office building. You want to phone a shop, but you do not have its
+number, so you ask the receptionist at your building's front desk.
+
+She does not know it either. She phones the city's main directory office, which says: "I don't
+list shops myself, but every name ending in `.in` is listed by the `.in` office; here is its
+number." The `.in` office says: "That shop has its own front desk; here is its number." The shop's
+front desk gives her the number and adds one condition: "This is good for five minutes. After
+that, check again."
+
+The receptionist writes the number in her notebook, with the time it runs out, and reads it to
+you. Two minutes later a colleague asks for the same shop. She reads it from her notebook without
+phoning anyone. That is the whole of DNS. Here is what each part of the picture is called:
+
+| In the picture | In DNS |
+|---|---|
+| you, wanting a phone number | your browser, wanting the address of `shop.example.in` |
+| the receptionist | the **resolver**: the server your computer sends its questions to |
+| her notebook | the resolver's **cache**: the answers it has saved |
+| the main directory office | the **root servers**, the top of the name tree |
+| the `.in` office | the `.in` servers, run by the organisation in charge of all names ending in `.in` |
+| the shop's front desk | the shop's **name server**, the server that holds the shop's records |
+| "good for five minutes" | the **TTL** (time to live), a number of seconds sent with every answer |
+| receptionists in other buildings | the many other resolvers on the internet, each with its own notebook |
+
+The picture breaks in one place, and it is the place that matters. If the shop changes its number,
+its front desk has no list of the receptionists who wrote the old one down, and no way to phone
+them. Each receptionist keeps reading out the old number until her five minutes run out.
+
+Now the same thing with a real lookup. You run a small online shop at `shop.example.in`. Its server
+has the address 192.0.2.10, and you have told DNS that anyone may keep this answer for 300
+seconds, which is five minutes. Ravi, in Bengaluru, opens the shop.
 
 1. **Ravi's browser needs a number.** Computers on the internet find each other by numeric
    addresses, not names. Before it can send its first HTTP request, the browser must turn
@@ -57,28 +83,14 @@ keep this answer for 300 seconds, five minutes. Ravi, in Bengaluru, opens the sh
    from the right: `in` sits under the root of the tree, `example.in` under `in`, and
    `shop.example.in` under that. The resolver ships with the addresses of the root servers. It
    asks one, and the root replies: "not mine; the `.in` servers know. Here they are."
-4. **It asks a `.in` server**, run by the registry, the organisation in charge of all names ending
-   in `.in`. Reply: "not mine;
-   `example.in` is served by `ns1.example.in`, at 192.0.2.53."
-5. **It asks `ns1.example.in`**, the server you run, or a **DNS provider** (a company that runs
-   such servers for you) runs on your behalf. This server holds your
-   records, so it answers: "`shop.example.in` is 192.0.2.10; keep this for 300 seconds."
-6. **The resolver saves the answer and hands it to Ravi's laptop.** It stores the address in its
-   memory with an expiry time five minutes away. The whole walk took about 120 ms: on our test
-   network, lookups that had to make this walk took 105–141 ms. The browser now connects to
-   192.0.2.10.
-7. **Two minutes later, Ravi's flatmate opens the shop** through the same resolver. The resolver
-   finds the saved copy, sees 180 of its 300 seconds left, and answers at once, in about 15 ms
-   (12–20 ms on our network). It hands on the time left, 180 seconds, not the full 300.
-   `ns1.example.in` never hears about the flatmate, or about the next ten thousand people who ask
-   that resolver within those five minutes.
-8. **At 300 seconds the copy expires.** The next person who asks sends the resolver back to
-   `ns1.example.in` for a fresh answer. It skips the root and `.in` this time, because their
-   replies came with much longer keep-times of their own and are still saved.
-9. **Now you move the shop.** 200 seconds after the first lookup, you point `shop.example.in` at a
-   new server, 198.51.100.20. Your `ns1` hands out the new address from that moment. But Ravi's
-   resolver still holds its copy of the old one, with 100 seconds left, and keeps giving it out
-   until it expires. You have no way to tell it to throw the copy away.
+4. **It asks a `.in` server.** Reply: "not mine; `example.in` is served by `ns1.example.in`, at
+   192.0.2.53."
+5. **It asks `ns1.example.in`**, the name server you run, or that a **DNS provider** (a company
+   that runs name servers for you) runs on your behalf. This server holds your records, so it
+   answers: "`shop.example.in` is 192.0.2.10; keep this for 300 seconds."
+6. **The resolver saves the answer and hands it to Ravi's laptop.** The whole walk took about
+   120 ms: on our test network, lookups that had to make this walk took 105–141 ms. The browser
+   now connects to 192.0.2.10.
 
 The picture below is that lookup. Look at where the questions stop: the first one walks down the
 tree, and every question in the next 300 seconds stops at the resolver.
@@ -87,32 +99,55 @@ tree, and every question in the next 300 seconds stops at the resolver.
   <MentalModel />
 </Figure>
 
-So the first lookup is the expensive one, and everything after it is a copy. Now multiply that by
-the internet. There is not one resolver but a great many: every internet provider runs some,
-and so does every company network and every public DNS service. Each one fetched its copy of your
-record at a different moment, so each copy expires at a different moment.
+### One resolver, five moments
 
-When you change the record, nothing is sent to those resolvers. Each one carries on with its old
-copy until that copy's time runs out, and then fetches the new one the next time someone asks.
-People call this "DNS propagation", but nothing travels: it is many separate countdowns reaching
-zero.
+Keep that setup fixed: one resolver, one name, a TTL of 300 seconds, and Ravi's first lookup at
+10:00:00. Then let things happen, one at a time. The third column is what the resolver's notebook
+holds after each moment.
 
-So the keep-time is a trade-off you choose for each name. A long one, say a day, means few
-questions reach your server, and users keep working even if your DNS server is down for an hour,
-but a change takes up to a day to reach everyone. A short one, say a minute, means a change
-reaches everyone within a minute, at the price of many more questions and much less protection
-when your DNS servers fail.
+| Time | What happens | The resolver's saved copy | Who answers, how fast |
+|---|---|---|---|
+| 10:00:00 | Ravi asks; the notebook is empty | 192.0.2.10, runs out at 10:05:00 | root, then `.in`, then `ns1`: about 120 ms |
+| 10:02:00 | Ravi's flatmate asks | the same copy, 180 s left | the resolver, from its copy: about 15 ms |
+| 10:03:20 | you move the shop to 198.51.100.20 on `ns1` | unchanged: old address, 100 s left | nobody tells the resolver |
+| 10:04:00 | a third person asks | old address, 60 s left | the resolver hands out the **old** address |
+| 10:05:30 | a fourth person asks; the copy ran out at 10:05:00 | 198.51.100.20, runs out at 10:10:30 | only `ns1`, since the root's and `.in`'s replies are still saved |
 
-An everyday picture: you change your phone number and tell your friends. Friends who saved the old
-number keep calling it until they next check with you, and you cannot reach into their phones to
-fix it. DNS adds one rule: every saved number comes with a time after which it must be checked
-again. The picture stops working in one place: a friend checks whenever they remember, while a
-resolver checks only when its copy has run out and someone asks it for the name again.
+Read the rows in order and the whole idea is there. The first lookup is the slow one, and
+everything after it is a copy. When the flatmate asks, the resolver hands on the time left, 180
+seconds, not a fresh 300. At 10:04 the copy is wrong, and nothing can fix it early. At 10:05:30
+the resolver asks again only because someone asked it and its copy had run out. And it skips the
+root and `.in` because their replies came with much longer keep-times of their own.
+
+Now multiply that by the internet. There is not one resolver but a great many: every internet
+provider runs some, and so does every company network and every public DNS service. Each one
+fetched its copy of your record at a different moment, so each copy runs out at a different
+moment.
+
+:::caution[One thing beginners often confuse]
+People say a change is "propagating", as if the new address were travelling across the internet.
+It is not. Nothing is sent anywhere. "Propagation" is thousands of separate countdowns, each
+reaching zero on its own, and each resolver fetching the new answer the next time someone asks.
+:::
+
+### Same name, two keep-times
+
+So the TTL is a choice you make for each name, and it pulls in two directions. Here is one busy
+resolver, asked about your shop all day, under two settings:
+
+| | TTL 60 s (one minute) | TTL 86,400 s (one day) |
+|---|---|---|
+| Questions this resolver sends to your `ns1` per day | 86,400 ÷ 60 = 1,440 | 86,400 ÷ 86,400 = 1 |
+| A change reaches this resolver's users within | 1 minute | 1 day |
+| Your `ns1` is down for one hour | its users start failing within a minute | its users keep working, unless its one copy happens to run out during that hour |
+
+What to notice: the short TTL wins only on change speed, and pays for it in questions and in
+protection. No setting wins every row, which is why each name gets its own.
 
 ## The building blocks
 
-Seven ideas carry the rest of the page. Each gets a plain sentence, the reason it exists, a small
-example, and then its precise version.
+The story used six ideas. Each gets a plain sentence, the reason it exists, a small example, and
+then its precise version.
 
 ### Names and addresses
 
@@ -134,7 +169,7 @@ which matters in Kubernetes (Part 2).
 
 ### DNS records
 
-**What it is.** A **record** is one fact about a name, stored on a DNS server: "`shop.example.in`
+**What it is.** A **record** is one fact about a name, stored on a name server: "`shop.example.in`
 has the address 192.0.2.10".
 
 **Why it exists.** DNS stores more than addresses: where to deliver email for a domain, which
@@ -163,9 +198,8 @@ the next identical question is answered without asking the source again.
 **Why it exists.** Asking the source is slow and puts load on it, and most questions repeat:
 thousands of people ask for the same popular names every minute.
 
-**Example.** The resolver's walk down the tree took about 120 ms; answering from its saved copy
-took about 15 ms. If 10,000 people ask that resolver for `shop.example.in` within five minutes,
-your server answers once, not 10,000 times.
+**Example.** If 10,000 people ask one resolver for `shop.example.in` within five minutes, your
+name server answers once, not 10,000 times.
 
 **The technical version.** A DNS cache stores each record set under its name and type, with an
 expiry time: the moment it was fetched plus the record's keep-time. A cache may drop an entry
@@ -181,9 +215,9 @@ record may keep using it without asking again.
 **Why it exists.** Every cache needs to know when its copy is too old. Only the owner knows how
 often a record changes, so the owner sets the TTL, record by record.
 
-**Example.** A resolver fetches `shop.example.in` with TTL 300 at 10:00:00, so its copy expires
-at 10:05:00. At 10:02:00 it hands the copy to a laptop with TTL 180, so the laptop's own cache
-also expires at 10:05:00, not at 10:07:00.
+**Example.** A resolver fetches a record with TTL 300 at 10:00:00, so its copy runs out at
+10:05:00. At 10:02:00 it hands the copy to a laptop with TTL 180, the time left. So the laptop's
+own cache also runs out at 10:05:00, not at 10:07:00.
 
 **The technical version.** The TTL travels with every record as a whole number of seconds.
 Caches count it down and hand on only the time left. It is an upper limit for a cache that
@@ -194,8 +228,8 @@ And because nobody can cancel a copy before its time runs out, Part 2 calls each
 ### Resolvers and authoritative servers
 
 **What it is.** An **authoritative server** holds the records for a part of the name tree and
-answers only about them. A **recursive resolver** holds no records of its own: it finds answers by
-asking authoritative servers, and caches what it learns.
+answers only about them; "name server" is another word for it. A **recursive resolver** holds no
+records of its own: it finds answers by asking authoritative servers, and caches what it learns.
 
 **Why it exists.** Splitting the two jobs lets each owner run servers only for their own names,
 and lets one resolver near the users serve millions of people from its cache.
@@ -227,21 +261,20 @@ finds `shop.example.in` in three questions:
 | 3 | `ns1.example.in` | the answer: `192.0.2.10`, TTL 300 |
 
 **The technical version.** The `.in` zone does not hold your records. For `example.in` it holds
-only `NS` records naming your servers, the zone's **name servers** (another word for its
-authoritative servers). This hand-over is called a **delegation**. Referrals are
-cached for their own TTLs. The root hands out its referrals with a TTL of 172,800 seconds, two
-days, so for two days the resolver's next lookup for any `.in` name starts at step 2. Part 2
-opens delegations up.
+only `NS` records naming your name servers. This hand-over is called a **delegation**. Referrals
+are cached for their own TTLs. The root hands out its referrals with a TTL of 172,800 seconds,
+which is 172,800 ÷ 3,600 = 48 hours, two days. So for two days the resolver's next lookup for any
+`.in` name starts at step 2. Part 2 opens delegations up.
 
 :::tip[If you stop here]
 - DNS turns a name into an address. Your computer asks a **resolver**; on a cache miss the
-  resolver asks a root server, then the `.in` (or `.com`) servers, then the owner's server.
+  resolver asks a root server, then the `.in` (or `.com`) servers, then the owner's name server.
 - Every answer carries a **TTL**: how many seconds anyone may keep it. Resolvers keep answers for
   that long, so most lookups take about 15 ms and the owner's server sees only the misses.
 - A change is not sent anywhere. Each saved copy keeps the old answer until its TTL runs out, and
   nobody can recall it early.
 - So a short TTL means fast changes and many queries; a long TTL means few queries, slow changes
-  and survival when your DNS servers are down.
+  and survival when your name servers are down.
 :::
 
 ## Going deeper
@@ -258,38 +291,21 @@ The answer is in the lease from Part 1, once you add one more fact: every layer 
 the user may shorten, stretch or ignore it. The rest of the page follows those leases through
 migrations, outages and load balancing.
 
-First, the load. Each cache asks at most once per TTL, so a popular name costs about *number of
-caches ÷ TTL* queries at your authoritative servers. Take 5,000 resolver caches asking for your
-API's name (an illustrative number):
+First, the load the TTL puts on your name servers. Start with one resolver cache. With a TTL of
+300 s it asks you at most once every 300 seconds, and an hour has 3,600 seconds, so that is at
+most 3,600 ÷ 300 = 12 questions an hour. Now take 5,000 resolver caches asking for your API's
+name (an illustrative number). Each asks at most once per TTL, so the total is the number of
+caches divided by the TTL:
 
 | TTL | Queries reaching your name servers |
 |---|---|
-| 86,400 s (1 day) | 5,000 ÷ 86,400 × 60 ≈ 3.5 per minute |
-| 300 s | 5,000 ÷ 300 ≈ 17 per second, 1,000 per minute |
-| 60 s | 5,000 ÷ 60 ≈ 83 per second |
+| 86,400 s (1 day) | 5,000 ÷ 86,400 = 0.058 per second; × 60 = about 3.5 per minute |
+| 300 s | 5,000 ÷ 300 = about 17 per second, which is 1,000 per minute |
+| 60 s | 5,000 ÷ 60 = about 83 per second |
 
-The same number sets two other things. It is the upper limit on how long a change takes to reach
-caches that follow the rules. And it is how long users survive when your name servers are
-unreachable, because cached copies are then all that keeps the name alive. A short TTL buys fast
-changes and pays in query volume (DNS providers often bill per million queries) and in a
-shorter survival time. No TTL is good at all three, so you pick one per record.
-
-"5,000 caches" also hides something, which shows up as soon as you look at real resolvers.
-
-**What anycast is.** **Anycast** means announcing one IP address from many places at once, so
-each user's questions reach the nearest machine that answers to it.
-
-**Why it exists.** A public resolver wants one address that everyone can type into their settings,
-served from many cities, both for speed and so that one city failing does not take it down.
-
-**Example.** A user in Mumbai and a user in Frankfurt both send questions to `1.1.1.1`, and two
-different machines, thousands of kilometres apart, answer them.
-
-**The technical version.** Behind each city there are many independent cache machines, and they
-fetch at different moments, so the same name shows a different remaining TTL depending on which
-one you reach. When we asked three public resolvers for `example.com` at the same moment in
-October 2026, they reported 264, 81 and 300 seconds left. So "one resolver" is really many
-caches, each with its own countdown.
+What to notice: the load follows one over the TTL, so every time you divide the TTL by ten, your
+name servers get ten times the queries. DNS providers often bill per million queries, so the TTL
+is also a line on an invoice.
 
 ## The obvious model, and why it breaks
 
@@ -299,8 +315,9 @@ resolves the name once at startup or resolves it on every request.
 
 To see both fail, we wrote a small authoritative server for this page. It runs on your own
 machine, serves a made-up zone, `shop.example.test`, and lets a script play the operator who
-changes records while clients run. In the code below, `resolve(API)` sends one question straight
-to that server and returns the first address and its TTL:
+changes records while clients run. In the code below, `API` is the name the clients need,
+`api.shop.example.test.`, and `resolve(API)` sends one question straight to that server and returns
+the first address and its TTL:
 
 <Tabs syncKey="lang">
   <TabItem label="Python">
@@ -373,26 +390,40 @@ resolve-every-time made 10 DNS lookups for 10 requests; the server answered 11 q
 Resolve-once fails for ever. Its error, "connection refused", is what the operating system reports
 when nothing is listening at an address, so it sends people off to debug the network instead of
 DNS. Resolve-every-time is correct, and puts a DNS round trip (a question out, its answer back) in
-front of every request. But the
-model behind both is wrong in four more ways, and the rest of the page is about them:
+front of every request.
 
-1. **The TTL that matters is the one already cached.** Lowering it in the same edit as the change
-   does nothing for copies fetched before the edit.
-2. **Layers rewrite the TTL.** Resolvers cap it, and language runtimes replace it with their own
-   number.
-3. **Connections outlive DNS.** A connection that is already open never asks DNS again until it
-   closes.
-4. **"No" is cached too, and so are failures.** A name looked up before it existed, or during a
-   bad publish, stays broken after the fix.
+But the model behind both is wrong in more ways than these two clients show. Here is the map of
+the rest of Part 2: each way the model breaks, and the section that explains it.
+
+| The model says | What really happens | Section |
+|---|---|---|
+| "the TTL I set is how long copies live" | resolvers cap it, runtimes replace it, open connections ignore it | What each layer does to a TTL |
+| "lower the TTL and the change arrives fast" | copies already out there carry the **old** TTL | Changing a record |
+| "only answers are cached" | "no such name" and failures are cached too | Negative caching |
+| "if DNS is down, users fail" | users fail one by one as copies run out, or never, if resolvers hand out expired copies | When the authoritative side fails |
+| "any listed name server will do" | resolvers spread queries over all of them by speed | How resolvers choose a name server |
+| "several addresses spread the load evenly" | DNS decides per resolver, so the load is lumpy | DNS as a load balancer |
 
 ## How it works, piece by piece
 
 ### What each layer does to a TTL
 
-Part 1 had one cache, the resolver. In a real request there can be four more holders of the answer
-between the authoritative server and your code, and each has its own rule. So the useful question
-is never "what is my TTL?" but **"what is the longest any holder of this answer might keep it?"**
-Plan migrations, failovers and outages around that number.
+Picture a note that reads "good until 10:05", copied from desk to desk down a corridor on its way
+to you. A careful desk copies the time as written. Some desks have a house rule: "we never keep
+anything longer than a day", or "we always keep things at least five minutes". Some ignore the
+time and write their own: "keep 30 seconds". And the last desk dials the number once and then
+stays on the line for hours, without looking at the note again.
+
+| In the picture | In a real request |
+|---|---|
+| the note's time | the TTL the authoritative server published |
+| a careful desk | a cache that hands on the time left |
+| a house rule | a resolver's minimum or maximum TTL setting |
+| a desk that writes its own time | a language runtime with its own DNS cache |
+| the call that stays open | an open connection, which never asks DNS again until it closes |
+
+So the useful question is never "what is my TTL?" but **"what is the longest any holder of this
+answer might keep it?"** Plan migrations, failovers and outages around that number.
 
 Two of those holders need a word first. A **language runtime** is the part of Java, Node or a
 browser that runs your code and gives it network functions; several of them keep a DNS cache of
@@ -408,29 +439,66 @@ The authoritative server's TTL is only the first row. The rows below it are set 
 may not control, and the bottom row is not DNS at all. That is why "we lowered the TTL to 60
 seconds" so often ends with traffic on the old server an hour later. Here is each row in turn.
 
+**One resolver address, many caches.** Even the first row below the authoritative server is not
+one cache, because public resolvers run on anycast.
+
+**What anycast is.** **Anycast** means announcing one IP address from many places at once, so
+each user's questions reach the nearest machine that answers to it.
+
+**Why it exists.** A public resolver wants one address that everyone can type into their settings,
+served from many cities, both for speed and so that one city failing does not take it down.
+
+**Example.** A user in Mumbai and a user in Frankfurt both send questions to `1.1.1.1`, and two
+different machines, thousands of kilometres apart, answer them.
+
+**The technical version.** Behind each city there are many independent cache machines, and they
+fetch at different moments, so the same name shows a different remaining TTL depending on which
+one you reach. When we asked three public resolvers for `example.com` at the same moment in
+October 2026, they reported 264, 81 and 300 seconds left. So "one resolver" is really many
+caches, each with its own countdown.
+
 **Resolvers cap TTLs, in both directions.** Resolver software clamps the TTLs it receives to
-configured limits. Two of those limits belong to features with their own sections below: a
-*negative* TTL is how long a resolver keeps a "no such name" answer, and *serve-stale* means
-answering from an expired copy when the authoritative servers cannot be reached. BIND and Unbound
-are two widely run open-source resolvers. Their defaults, as of October 2026:
+limits set in its configuration file. BIND and Unbound are two widely run open-source resolvers.
+Here are Unbound's settings for this, written out with their default values (as of October
+2026), and what each line means:
 
-| Resolver | Longest positive TTL kept | Longest negative TTL kept | Serve-stale |
-|---|---|---|---|
-| BIND 9 | 604,800 s (7 days), `max-cache-ttl` | 10,800 s (3 h), `max-ncache-ttl` | off (`stale-answer-enable no`) |
-| Unbound | 86,400 s (1 day), `cache-max-ttl` | 3,600 s (1 h), `cache-max-negative-ttl` | off (`serve-expired no`) |
+```text title="unbound.conf (the TTL settings, at their defaults)"
+server:
+    cache-max-ttl: 86400
+    cache-min-ttl: 0
+    cache-max-negative-ttl: 3600
+    serve-expired: no
+```
 
-Sources: the [BIND 9 reference](https://bind9.readthedocs.io/en/stable/reference.html) and the
-[`unbound.conf` manual](https://unbound.docs.nlnetlabs.nl/en/latest/manpages/unbound.conf.html).
-Both also have a *minimum* TTL option (`min-cache-ttl`, `cache-min-ttl`), off by default, which
-some operators turn on to cut load. A resolver with a 300-second minimum turns your careful
-60-second TTL into 300 seconds, and you will never see it in your own tests.
+| Line | What it does | BIND's setting and default |
+|---|---|---|
+| `cache-max-ttl: 86400` | keeps no answer longer than 86,400 s (one day), whatever its TTL says | `max-cache-ttl`, 604,800 s (7 days) |
+| `cache-min-ttl: 0` | keeps every answer at least this long; 0 means "no minimum" | `min-cache-ttl`, off |
+| `cache-max-negative-ttl: 3600` | keeps a "no such name" answer at most one hour (negative caching, below) | `max-ncache-ttl`, 10,800 s (3 hours) |
+| `serve-expired: no` | does not hand out expired copies when your servers are down (serve-stale, below) | `stale-answer-enable no` |
+
+Sources: the [`unbound.conf` manual](https://unbound.docs.nlnetlabs.nl/en/latest/manpages/unbound.conf.html)
+and the [BIND 9 reference](https://bind9.readthedocs.io/en/stable/reference.html). The line that
+surprises people is the minimum. Some operators raise it to cut their load. Run the same input
+through two settings to see what it does. You publish a TTL of 60 s and change the address at
+12:00:00. A resolver fetched its copy at 11:59:50:
+
+| | Resolver with `cache-min-ttl: 0` | Resolver with `cache-min-ttl: 300` |
+|---|---|---|
+| TTL it keeps | 60 s, as published | raised to 300 s |
+| Its copy runs out at | 11:59:50 + 60 s = 12:00:50 | 11:59:50 + 300 s = 12:04:50 |
+| Its users see the change after | 50 s | 4 min 50 s |
+
+Your own tests go through your own resolver, which probably has no minimum, so you never see the
+second column.
 
 **Runtimes replace the TTL with their own number.** The standard `getaddrinfo()` call returns
 addresses and no TTL at all, so anything built on it has to invent a keep-time:
 
 - **Java** keeps successful lookups for 30 seconds and failed ones for 10, whatever the record
-  says (`networkaddress.cache.ttl` and `networkaddress.cache.negative.ttl`); older versions, with
-  some security settings turned on, kept them for ever
+  says. The settings are `networkaddress.cache.ttl` and `networkaddress.cache.negative.ttl`,
+  which you can change in Java's `java.security` file. Older versions,
+  with some security settings turned on, kept lookups for ever
   ([OpenJDK `InetAddressCachePolicy`](https://github.com/openjdk/jdk/blob/master/src/java.base/share/classes/sun/net/InetAddressCachePolicy.java)).
 - **Chrome** keeps an answer from the operating system for 60 seconds, because the operating
   system never told it the TTL. Chrome can also send DNS questions itself, with its built-in
@@ -449,8 +517,8 @@ addresses and no TTL at all, so anything built on it has to invent a keep-time:
 connections open and reuse them. A **connection pool** is a set of open connections that a
 program, typically to a database, hands out request by request. HTTP keep-alive does the same for
 HTTP/1.1, and an HTTP/2 connection, or a gRPC channel (gRPC is a common way for services to call
-each other), carries many requests over one connection. All of them look
-the name up once, when they connect, and never again.
+each other), carries many requests over one connection. All of them look the name up once, when
+they connect, and never again.
 
 So a service with a pool of 20 connections that live for hours keeps talking to the old address
 for hours, even if every cache above it switched within a minute. In a migration, the old server
@@ -459,36 +527,74 @@ HTTP/2 `GOAWAY` message (the server telling the client "finish what you are doin
 reconnect"), with a maximum lifetime on the client's pool, or with a restart. Watch the old
 server's open connections, not the clock.
 
+**The whole chain, on one change.** Now put every row together. You publish a TTL of 60 s and
+change the address at 12:00:00. Between you and one Java service sit a resolver with
+`cache-min-ttl: 300`, Java's own 30-second cache, and a connection pool whose connections live for
+up to 30 minutes. Each holder took its copy of the old address at a different moment:
+
+| Holder | Took the old address at | Keeps it for | Lets go of it at |
+|---|---|---|---|
+| Authoritative server | — | — | 12:00:00, the moment you change it |
+| Resolver | 11:59:50 | 300 s, its minimum, not your 60 | 11:59:50 + 5 min = 12:04:50 |
+| Java's cache | 12:04:40, from the resolver | 30 s, whatever the TTL says | 12:04:40 + 30 s = 12:05:10 |
+| A pooled connection | opened 12:05:00, using Java's copy | its lifetime, 30 min | 12:05:00 + 30 min = 12:35:00 |
+
+What to notice: you published one minute, and this service sends requests to the old server until
+12:35, 35 minutes after the change. Each row started its countdown from the old copy the row above
+still held, so the delays add up instead of overlapping.
+
+:::note[One sentence to remember]
+The TTL you publish is only the first row: the old address lives as long as the slowest holder
+below it, and an open connection is the slowest of all.
+:::
+
 ### Changing a record: the old TTL decides
 
-Part 1 showed that a change is not sent anywhere; each copy runs out on its own. One more fact
-turns that into arithmetic: the copies were fetched at random moments within the last TTL, so their
-expiries are spread evenly over the next full TTL.
+Picture cartons of milk with a "use by" date printed on each. If the dairy starts printing a
+shorter date today, the cartons already sitting in fridges keep the date they were printed with.
+Only cartons bought from now on carry the new one.
 
-Take a TTL of 3,600 s, one hour, and switch the old server off 10
-minutes after the change. The copies expire evenly over the hour after the change, so by minute
-10 only 10 of the 60 minutes' worth have expired, and 60 − 10 = 50 of 60 have not: roughly five
-caches in six still point at the old server. Lowering the TTL in the same edit changes nothing, because the copies already out there
-carry the old TTL. The only thing that helps is lowering it **at least one old TTL before** the
-change, so that by the moment of the change every copy in the world is a short one.
+| In the picture | In DNS |
+|---|---|
+| a carton in someone's fridge | a copy of your record in one resolver's cache |
+| the date printed on it | the TTL that came with the copy when it was fetched |
+| printing a new date today | editing the TTL on your name server |
 
-The simulation below is 200 resolver caches holding one record. You choose the TTL before the move,
-how early the TTL was lowered to 60 seconds (the **lead time**), when the old server goes off, and
-the share of clients that, like the resolve-once client above, never look the name up again
-(**pinned** clients). The defaults lower the TTL in the same edit as the address change; then slide the lead time up.
+**Why this matters.** The cartons in fridges are the problem. Fix one small setup: your record has
+a TTL of 3,600 s (one hour), and four resolvers fetched copies at 13:05, 13:20, 13:35 and 13:50.
+At 14:00 you change the address, and at 14:10 you switch the old server off. Here are three
+plans, side by side. Each cell is the time that resolver's users move to the new address.
+
+| Resolver (copy fetched at) | A: lower the TTL to 60 s in the same edit, at 14:00 | B: lower it to 60 s at 13:30, half an hour early | C: lower it to 60 s at 13:00, one old TTL early |
+|---|---|---|---|
+| 1 (13:05) | 13:05 + 60 min = 14:05 | 14:05 (fetched before 13:30, so a one-hour copy) | by 14:01 |
+| 2 (13:20) | 14:20 | 14:20 | by 14:01 |
+| 3 (13:35) | 14:35 | by 14:01 (a 60 s copy) | by 14:01 |
+| 4 (13:50) | 14:50 | by 14:01 | by 14:01 |
+| Still on the old server when it goes off at 14:10 | 3 of 4 | 1 of 4 | 0 of 4 |
+
+What to notice: in plan A the TTL edit changed nothing for these four, because every copy in a
+fridge was printed with one hour. In plan C, by 14:00 every copy anywhere was fetched in the last
+minute with a 60-second TTL, so every cache switches within a minute of the change. Plan B is half
+a fix.
+
+:::caution[One thing beginners often confuse]
+Lowering the TTL does not speed up the change you are making now. It speeds up the next change,
+one old TTL later. So the rule is: lower it **at least one old TTL before** the change.
+:::
+
+The simulation below runs the same idea with 200 resolver caches instead of four. You choose the
+TTL before the move, how early the TTL was lowered to 60 seconds (the **lead time**), when the old
+server goes off, and the share of clients that, like the resolve-once client above, never look
+the name up again (**pinned** clients). The defaults are plan A; then slide the lead time up.
 
 <MigrationSim />
 
-The lead time is the whole trick. At zero, the sim switches the old server off with 176 of 200
-caches still pointing at it, and 28% of all lookups in the next 80 minutes fail; the last cache
-switches an hour after the change. With a lead of 60 minutes, which is one old TTL, every cache
-holds a 60-second copy by the time of the change, the last one switches within about two minutes,
-and the only failures come from the 2% of clients that never resolve again. A lead of 30 minutes
-is half a fix: 68 caches still on the old address, 6% of lookups failing.
-
-The price is in the query counter. With 60-second copies instead of one-hour ones, each cache asks
-up to 3,600 ÷ 60 = 60 times as often, and the sim counts about fifty times as many queries. That is why the TTL
-goes back up once the move is done.
+The sim is the four-resolver table at a larger size: plan A leaves most caches on the old server
+when it goes off, and a lead of one old TTL leaves only the pinned clients failing. The price is
+in the query counter. With 60-second copies instead of one-hour ones, each cache may ask up to
+3,600 ÷ 60 = 60 times as often; the sim counts a little less than that, because not every cache is
+asked every minute. That is why the TTL goes back up once the move is done.
 
 The full plan uses **`dig`**, a command-line tool that sends one DNS question to the server you
 name after `@` and prints the whole reply:
@@ -516,32 +622,71 @@ box is your zone:
   <Delegation />
 </Figure>
 
-The `.com` servers hand out delegations with a TTL of 172,800 seconds, two days. 172,800 seconds is 172,800 ÷ 3,600 = 48 hours, so a resolver that learned the old delegation an
-hour before your switch can keep asking the old provider for 48 − 1 = 47 more hours. The DNS standards are published as numbered documents called **RFCs** (requests for comments),
-and one of them, [RFC 2181](https://www.rfc-editor.org/rfc/rfc2181) (section 5.4.1), ranks the
-child zone's own answer above the parent's referral. So a resolver that has asked
-your old provider may keep the old provider's copy of your `NS` records instead. Keep the old
-provider serving an identical zone for at least two days, and update the `NS` records in both
-zones.
+Picture moving house. The post office (the parent zone) has a forwarding card saying where your
+letters go, and your own letterhead (your zone) prints your address too. If you update only the
+post office, people who copied your address from your old letterhead keep writing to the old
+house, and the old house, still handing out the old letterhead, keeps telling them the old address.
+
+**Why the old copy can win.** The DNS standards are published as numbered documents called
+**RFCs** (requests for comments). One of them, [RFC 2181](https://www.rfc-editor.org/rfc/rfc2181)
+(section 5.4.1), tells resolvers to trust data that comes from a zone's own servers above a
+referral from the parent, because the zone's owner should know best. So once a resolver has
+asked your servers for your `NS` records, it believes *their* list, not the parent's.
+
+**Scenarios on one setup.** You move `example.in` from provider A to provider B on Monday at
+10:00, by changing the `NS` records at the parent through your registrar (the company you bought
+the domain from). Say the parent hands out delegations with a TTL of 172,800 s, which is
+172,800 ÷ 3,600 = 48 hours, as the `.com` servers do, and your zone's own `NS` records also have a
+48-hour TTL. Three resolvers, and two choices for what provider A's copy of your zone says
+afterwards:
+
+| Resolver, and what it holds at Monday 10:00 | If A's copy still lists A's servers | If A's copy is changed to list B's servers |
+|---|---|---|
+| R1: the parent's referral, learned Sunday 11:00 | asks A until Sunday 11:00 + 48 h = Tuesday 11:00, then asks the parent and gets B | the same at the latest; it may move sooner, the first time A's answers tell it "B" |
+| R2: nothing cached | asks the parent, gets B at once | the same |
+| R3: A's own `NS` list, fetched from A on Monday 09:00 | keeps it until Wednesday 09:00, refreshes it **from A**, is told "A" again, and can stay on A for as long as A answers | refreshes from A by Wednesday 09:00 at the latest, is told "B", and moves |
+
+What to notice: R3 is the trap. Changing only the parent leaves resolvers that trust the child's
+own list going round in a loop with the old provider. So the change touches three copies of your
+`NS` records: the parent's (at your registrar), the new provider's copy of your zone, and the old
+provider's copy, which must also list B's servers. Then keep the old provider serving identical
+records for at least 48 hours, so that R1 and R3 get correct answers while they still ask it.
+
+:::note[One sentence to remember]
+The TTL that matters on the day of a change is the one you set one old TTL earlier.
+:::
 
 ### Negative caching: "no" is cached, and so is "I could not find out"
 
-To see where a "no" gets its keep-time, we need to look inside a DNS reply. Every reply starts with
-a header carrying a **result code**, the way an HTTP response carries a status. After the header
-come sections: the *answer* (records for the question) and the *authority* (records about who is
+Back to the receptionist. When the shop's front desk says "we have no shop by that name", she
+writes that in her notebook too, with a time limit, so she does not phone again every time someone
+mistypes the name. And if nobody picks up the phone at all, she writes "could not get through"
+and waits a little before trying again.
+
+| In the picture | In DNS |
+|---|---|
+| "no shop by that name" | **NXDOMAIN**: the name does not exist |
+| "we exist, but have no email address" | **NODATA**: the name exists, with no record of the type asked for |
+| "could not get through" | **SERVFAIL** or a timeout: the resolver could not get an answer |
+| the time limit on a "no" | the **negative TTL**, taken from the zone's SOA record |
+
+To see where those words come from, look inside a DNS reply. Every reply starts with a header
+carrying a **result code**, the way an HTTP response carries a status. After the header come
+sections: the *answer* (records for the question) and the *authority* (records about who is
 responsible for the zone), among others. Three result codes matter here: NOERROR (0), SERVFAIL (2,
-"I could not get an answer") and NXDOMAIN (3, "no such name").
+"I could not get an answer") and NXDOMAIN (3, "no such name"). NODATA has no code of its own: it
+is NOERROR with an empty answer section.
 
-A resolver that asks about a name that has no records gets one of two negative answers:
+:::caution[One thing beginners often confuse]
+NXDOMAIN does not mean something is broken. It is a confident, valid answer: "this name does not
+exist". SERVFAIL is the broken one: "I tried and could not find out". They are cached by different
+rules, below.
+:::
 
-- **NXDOMAIN** (result code 3): the name does not exist, for any type.
-- **NODATA**: the name exists but has no records of the type asked for. There is no code for it:
-  the answer is NOERROR with an empty answer section.
-
-Caching "no" exists because most of these questions repeat: typos, scanners, retries, and the
-extra lookups Kubernetes adds (covered under "How real systems do it") would otherwise all reach
-the authoritative servers. But a "no" has no record to carry a TTL, so it borrows one from the
-zone's SOA record.
+**Why "no" is cached.** Without it, every repeated question about a missing name reaches your name
+servers: typos, scanners, retries, and the extra lookups Kubernetes adds (covered under "How real
+systems do it"). With it, each resolver asks once and answers the rest from its notebook. But a
+"no" has no record to carry a TTL, so it borrows one from the zone's SOA record.
 
 **What the SOA is.** The **SOA** (start of authority) record holds a zone's own settings. Every
 zone has exactly one, at its top.
@@ -556,19 +701,39 @@ negative answer, and its last field says how long the "no" may be kept.
 ;; ANSWER SECTION: (empty)
 ;; AUTHORITY SECTION:
 example.in.  3600  IN  SOA  ns1.example.in. hostmaster.example.in. 2026102301 7200 900 1209600 300
-; SOA TTL 3600, then: primary server, contact, serial, refresh, retry, expire, minimum (300)
 ```
 
-**The technical version.** Serial, refresh, retry and expire are for **secondary servers**: extra
-authoritative servers that hold copies of the zone and use these numbers to decide when to fetch
-updates from the primary. The last field is the *minimum*. A resolver caches the "no" for the
-smaller of the SOA record's own TTL and that minimum
-([RFC 2308](https://www.rfc-editor.org/rfc/rfc2308)): here min(3,600, 300) = 300 seconds, further
-capped by the resolver's own limit from the table above.
+**The technical version.** Read the SOA line field by field:
+
+| Field | Value here | What it is for |
+|---|---|---|
+| TTL of the SOA record | 3600 | how long the SOA record itself may be cached |
+| primary server | `ns1.example.in.` | the main server for the zone |
+| contact | `hostmaster.example.in.` | the admin's email address, with the first dot meaning `@` |
+| serial | 2026102301 | a version number, raised on every change |
+| refresh, retry, expire | 7200, 900, 1209600 | timers for **secondary servers**: extra authoritative servers that hold copies of the zone and use these to decide when to fetch updates |
+| minimum | 300 | the negative TTL, in seconds |
+
+A resolver caches the "no" for the smaller of the SOA record's own TTL and that minimum
+([RFC 2308](https://www.rfc-editor.org/rfc/rfc2308)). Here that is the smaller of 3,600 and 300,
+so 300 seconds, further capped by the resolver's own limit from the `unbound.conf` table above.
 
 Many real zones use far longer values: in October 2026, `example.com` allowed a negative answer to
-be cached for 1,800 s and `wikipedia.org` for 3,600 s. Our toy zone uses 5 seconds. The demo asks
-for a name a moment before the operator creates it:
+be cached for 1,800 s and `wikipedia.org` for 3,600 s.
+
+**Scenarios on one setup.** Fix the negative TTL at 300 s and follow one resolver. A deploy
+pipeline checks `beta.example.in` at 09:58:00, two minutes before you create it at 10:00:00:
+
+| Time | What happens | The resolver's saved answer | A user asking now gets |
+|---|---|---|---|
+| 09:58:00 | the pipeline asks; the name does not exist yet | NXDOMAIN, until 09:58:00 + 300 s = 10:03:00 | NXDOMAIN |
+| 10:00:00 | you create the record | unchanged: NXDOMAIN until 10:03:00 | NXDOMAIN, though the name exists |
+| 10:02:00 | a user asks | NXDOMAIN, 60 s left | NXDOMAIN |
+| 10:03:10 | a user asks; the "no" ran out at 10:03:00 | the new address | the new address |
+
+A resolver that nobody asked before 10:00 would have fetched the new record at once. Only the
+resolvers that were asked too early are stuck. Our toy zone uses a 5-second negative TTL, and the
+demo asks for a name a moment before the operator creates it:
 
 ```text title="python ttl_cache.py (output, part 2)"
 t=4.1s  lookup beta.shop.example.test.: NXDOMAIN, cached for 5.0 s more
@@ -584,12 +749,11 @@ The name existed from 4.1 s, and the cache kept saying "no such name" until its 
 One less known rule makes a negative answer reach further than the name you asked about. **An
 NXDOMAIN covers everything below it**: if `beta.example.in` does not exist, nothing under it can,
 so a resolver may answer NXDOMAIN for `api.beta.example.in` from that one cached answer
-([RFC 8020](https://www.rfc-editor.org/rfc/rfc8020)). Signed zones have a second rule of this
-kind, which the DNSSEC section covers.
+([RFC 8020](https://www.rfc-editor.org/rfc/rfc8020)).
 
 **Failures are cached as well.** When a resolver cannot get an answer at all (the servers time
-out, return SERVFAIL, or send data that fails a DNSSEC check), it now has to remember the failure
-for at least 1 second and at most 5 minutes, and not ask again meanwhile
+out, or return SERVFAIL), it now has to remember the
+failure for at least 1 second and at most 5 minutes, and not ask again meanwhile
 ([RFC 9520](https://www.rfc-editor.org/rfc/rfc9520.html), December 2023). The reason is load:
 without it, every user lookup turns into fresh queries to servers that are already struggling.
 When Facebook's name servers disappeared from the internet in October 2021, Cloudflare saw about 30
@@ -597,164 +761,240 @@ times the usual queries for Facebook's names on its 1.1.1.1 resolver, as clients
 retried ([Cloudflare, 2021](https://blog.cloudflare.com/october-2021-facebook-outage/)).
 
 :::caution[Never test a name before it exists]
-Opening a link, pointing a monitoring probe at it or letting a deploy pipeline poll a hostname before you
-create the record caches a "no" for the negative TTL, in every resolver that was asked. Create the
-record first, then test it. Keep the SOA minimum at 60–300 s so a mistake heals quickly.
+Opening a link, pointing a monitoring probe at it or letting a deploy pipeline poll a hostname
+before you create the record caches a "no" for the negative TTL, in every resolver that was asked.
+Create the record first, then test it. Keep the SOA minimum at 60–300 s so a mistake heals quickly.
+:::
+
+:::note[One sentence to remember]
+A "no" is a lease too: it lasts the smaller of the SOA's TTL and its minimum, and it outlives the
+moment you create the name.
 :::
 
 ### When the authoritative side fails
 
-When your name servers stop answering, nothing breaks at first. Each cache keeps answering from
-its copy, and fails only when that copy expires and it cannot fetch a new one. The copies expire
-evenly over one TTL, so without help the share of users failing grows roughly as *time since the
-outage ÷ TTL*: all of them after one TTL.
+In the picture, the shop's front desk stops picking up the phone. Nothing goes wrong at once:
+every receptionist with a fresh note keeps reading it out. Each one gets stuck only when her note
+runs out and her call to check goes unanswered.
+
+**Scenarios on one setup.** Four resolvers hold copies of `api.example.in` (TTL 300 s, five
+minutes), fetched at 10:00, 10:01, 10:02 and 10:03. Your name servers stop answering at 10:03:30.
+Each copy runs out five minutes after it was fetched:
+
+| Time | Resolver 1 (copy runs out 10:05) | Resolver 2 (10:06) | Resolver 3 (10:07) | Resolver 4 (10:08) | Users failing |
+|---|---|---|---|---|---|
+| 10:04 | copy | copy | copy | copy | 0 of 4 |
+| 10:05 | **fails** | copy | copy | copy | 1 of 4 |
+| 10:07 | fails | fails | fails | copy | 3 of 4 |
+| 10:08 | fails | fails | fails | fails | 4 of 4 |
+
+The copies run out spread over one TTL, so the share of users failing grows with *the time since
+the outage began, divided by the TTL*: all of them after one TTL. With a TTL of a day, after one
+hour only about 1 in 24 resolvers would have run out.
+
+That table assumes the resolver gives up when its copy runs out. Many do not.
 
 **What serve-stale is.** **Serve-stale** means that when the authoritative servers cannot be
 reached, the resolver hands out its expired copy instead of an error.
 
-**Why it exists.** When the DNS servers are down, the web servers behind the name are usually
+**Why it exists.** When the name servers are down, the web servers behind the name are usually
 fine, and the old address is almost always still right. An old answer beats no answer.
 
-**Example.** A resolver fetched `api.example.in` (TTL 300) at 10:00:00, and your name servers went
-down at 10:03. At 10:06 a user asks. The copy expired at 10:05 and the refresh times out. Without
-serve-stale the user gets SERVFAIL. With it, the user gets the old address with a TTL of 30
-seconds, so the client asks again at 10:06:30, and the same thing repeats until a refresh succeeds
-or the resolver's stale window runs out.
+**Example.** Resolver 1 above fetched its copy at 10:00, and it ran out at 10:05. At 10:06 a user
+asks, and the refresh times out. Without serve-stale the user gets SERVFAIL. With it, the user
+gets the old address with a TTL of 30 seconds, so the client asks again at 10:06:30, and the same
+thing repeats until a refresh succeeds or the resolver's stale window runs out.
 
 **The technical version.** [RFC 8767](https://www.rfc-editor.org/rfc/rfc8767) (2020) defines it:
 the resolver keeps trying to refresh in the background, hands out stale answers with a 30-second
 TTL, and keeps expired data for one to three days. It is off by default in BIND and Unbound (the
-table above); large public resolvers use some form of it, which is part of why outages look
-different from different networks.
+`serve-expired: no` line above); large public resolvers use some form of it, which is part of why
+outages look different from different networks. Rerun the table with serve-stale switched on, and
+the last column reads 0 of 4 on every row.
 
 The simulation runs 200 resolver caches for one popular name through an outage of your name
 servers. You set the record's TTL, the outage length and the share of resolvers that serve stale:
 
 <OutageSim kind="unreachable" />
 
-The TTL sets how fast the failure spreads; serve-stale sets how much of it users see. With a
-300-second TTL and no serve-stale, every cache in the sim is failing by minute five. At 3,600 s,
-58% of lookups fail after half an hour and almost all by the end of the hour. Serve-stale on half
-the resolvers halves the failure, and on all of them hides it completely. And the moment the
-servers come back, every failing cache recovers on its next lookup.
+The sim is the four-resolver table with 200 resolvers. The TTL sets how fast the failure spreads;
+the serve-stale share sets how much of it users see. And the moment the servers come back, every
+failing cache recovers on its next lookup.
 
-**Now publish bad data instead.** AWS keeps the DNS records for its DynamoDB database service up to
-date with automation: one program writes plans (the list of addresses each name should have), and
-several worker programs apply them. On 19–20 October 2025, a **race** between two of those workers (two programs
-working at the same time, where the result depends on which finishes first) left the record for `dynamodb.us-east-1.amazonaws.com` with no addresses: a slow worker applied an
-old plan at the moment a faster one's clean-up deleted that plan. From 11:48 PM PDT nothing could
-resolve the endpoint, including AWS services that depend on DynamoDB. The record was restored by
-2:25 AM, and clients recovered as their cached answers expired, by 2:40 AM
+**So what if the servers stay up and answer wrong?** On 19–20 October 2025, AWS published an empty
+record for its DynamoDB database service. AWS keeps those DNS records up to date with automation:
+one program writes plans (the list of addresses each name should have), and several worker
+programs apply them. A **race** between two of those workers (two programs working at the same
+time, where the result depends on which finishes first) left the record for
+`dynamodb.us-east-1.amazonaws.com` with no addresses: a slow worker applied an old plan at the
+moment a faster one's clean-up deleted that plan. From 11:48 PM PDT nothing could resolve the
+endpoint, including AWS services that depend on DynamoDB. The record was restored by 2:25 AM, and
+clients recovered as their cached answers expired, by 2:40 AM
 ([AWS post-event summary](https://aws.amazon.com/message/101925/)).
 
-An empty answer is a valid answer. Serve-stale applies only when the authoritative servers cannot
-be reached, so it never kicks in. The "no addresses" answer is cached as a negative answer for the
-negative TTL, which outlives the fix. The second sim keeps the servers up and publishes the empty
-record instead; the slider sets the negative TTL:
+Put the two kinds of outage side by side:
+
+| | Name servers unreachable | Name servers answer "no addresses" |
+|---|---|---|
+| What resolvers get | a timeout | a valid answer: NOERROR with nothing in it |
+| Does serve-stale help? | yes: the old copy is handed out | no: an answer arrived, so nothing is "stale" |
+| What gets cached | the failure, for 1 s to 5 minutes | the empty answer, for the **negative TTL** |
+| When users recover after the fix | on their resolver's next lookup | when each cached "no" runs out, up to one negative TTL later |
+
+The second sim keeps the servers up and publishes the empty record instead; the slider sets the
+negative TTL:
 
 <OutageSim kind="empty" />
 
-The spread during the outage is the same as before. The difference is after the fix at +50 min: 83%
-of lookups are still failing ten minutes later, and the last failure comes about 15 minutes after
-the fix, one negative TTL. A dead name server is better than a wrong one. The lesson for the code
-that *writes* DNS: check that a plan is still the newest one at the moment you apply it, refuse to
-publish an empty set for a name that has always had addresses, and have a tested way to put a
-known-good record back by hand.
+Compare the two sims after the moment of the fix: the first recovers at once, the second keeps
+failing for up to one negative TTL, the last row of the table above. A dead name server is better
+than a wrong one. The lesson for the
+code that *writes* DNS: check that a plan is still the newest one at the moment you apply it,
+refuse to publish an empty set for a name that has always had addresses, and have a tested way to
+put a known-good record back by hand.
+
+:::note[One sentence to remember]
+Unreachable name servers fail users one TTL at a time and serve-stale can hide it; a wrong answer
+spreads as fast, nothing hides it, and it lingers one negative TTL after the fix.
+:::
 
 ### How resolvers choose a name server
 
-Every zone lists several name servers, and the resolver picks one for each query. How it picks
-decides what a slow or dead name server costs you.
+Every zone lists several name servers, and the resolver picks one for each query. Picture a
+supermarket with several checkout lanes. You remember roughly how fast each lane was last time,
+pick at random among the ones that seemed about as fast as the best, and avoid a lane you saw
+crawling until you have forgotten about it.
 
-Resolvers keep a running **round-trip time** (RTT) for each server address: how long a question to
-that server took to get its reply, averaged over recent queries. They mostly prefer fast servers,
-but not only fast ones, because a server measured as slow once may have recovered.
-
-Unbound's rule shows how this works. It picks at random among all servers within 400 ms of the
-fastest, assumes 376 ms for a server it knows nothing about, and remembers what it learned for 15
-minutes
+Resolvers do the same with a **round-trip time** (RTT) for each server address: how long a
+question to that server took to get its reply, averaged over recent queries. Unbound's rule is a
+good example. It picks at random among all servers within 400 ms of the fastest, assumes 376 ms
+for a server it knows nothing about, and remembers what it learned for 15 minutes
 ([Unbound docs](https://unbound.docs.nlnetlabs.nl/en/latest/reference/history/info-timeout-server-selection.html)).
-With three name servers measured at 20, 90 and 600 ms, the band runs from 20 to 20 + 400 = 420
-ms. Queries are spread at random over the first two, and the 600 ms server gets none until Unbound
-forgets its measurement and tries it again.
 
-Three consequences:
+**Scenarios on one setup.** Your zone lists three name servers, measured by one Unbound resolver
+at 20, 90 and 600 ms. Change one thing at a time:
+
+| Scenario | Fastest | Band (fastest + 400 ms) | Servers that get queries |
+|---|---|---|---|
+| Normal day | 20 ms | 20 to 420 ms | the 20 ms and 90 ms servers, at random; the 600 ms one gets none until its measurement is forgotten |
+| You add a small "backup" server that answers in 300 ms | 20 ms | 20 to 420 ms | the 20, 90 and 300 ms servers, so the backup takes a real share of production queries. Even before it is measured, Unbound assumes 376 ms for it, inside the band, so it is tried from the start |
+| The 20 ms server dies | 90 ms | 90 to 490 ms | the 90 ms one and the backup; queries sent to the dead one first wait for a timeout |
+
+Three consequences follow:
 
 - **Every name server must be equally strong.** A far-away or small server you added "as a backup"
-  is inside the band whenever it is within 400 ms of the fastest, so it gets a real share of
-  production queries. Put anycast behind every listed name server address.
+  is inside the band whenever it is within 400 ms of the fastest, as the second row shows. Put
+  anycast behind every listed name server address.
 - **A dead name server costs latency, not answers.** A resolver that tries it waits for a timeout
   (a few hundred milliseconds) and then tries another. Until its RTT data marks the server bad, a
   share of lookups that find nothing cached pay that wait. Our resilient resolver below shows the
   same cost: a dead first server added about 400 ms.
 - **Two providers survive what one cannot.** When your DNS provider has a bad day (a flood of
-  attack traffic, a broken release), every name it serves goes down with it. Because resolvers already spread queries
-  across all listed name servers and fail over between them, listing name servers from two
-  independent providers, both serving identical records, turns a provider outage into extra
-  latency. The cost is keeping two providers in sync, which gets harder with DNSSEC, covered below:
-  both must sign with keys the parent vouches for
-  ([RFC 8901](https://www.rfc-editor.org/rfc/rfc8901)). The classic example is from 2016, kept here
-  as history: on 21 October that year, a flood of traffic from the Mirai **botnet** (hundreds of
-  thousands of hijacked home devices such as cameras and routers) took down Dyn, a large DNS
-  provider, in waves over several hours. Sites that used only Dyn, including Twitter, GitHub and
-  Reddit, could not be reached from much of the world, while sites that also listed a second
-  provider stayed up ([APNIC, 2016](https://blog.apnic.net/2016/10/26/quick-look-attack-dyn/)).
+  attack traffic, a broken release), every name it serves goes down with it. Because resolvers
+  already spread queries across all listed name servers and fail over between them, listing name
+  servers from two independent providers, both serving identical records, turns a provider outage
+  into extra latency. The cost is keeping two providers in sync, which is harder for signed zones
+  ([RFC 8901](https://www.rfc-editor.org/rfc/rfc8901); the [DNSSEC page](/networking/dns-dnssec/)
+  explains signing). The classic example is from 2016, kept here as history: on 21 October that
+  year, a flood of traffic from the Mirai **botnet** (hundreds of thousands of hijacked home
+  devices such as cameras and routers) took down Dyn, a large DNS provider, in waves over several
+  hours. Sites that used only Dyn, including Twitter, GitHub and Reddit, could not be reached from
+  much of the world, while sites that also listed a second provider stayed up
+  ([APNIC, 2016](https://blog.apnic.net/2016/10/26/quick-look-attack-dyn/)).
+
+:::note[One sentence to remember]
+Every name server you list is a production server, because resolvers will use it.
+:::
 
 ### DNS as a load balancer, and why it is lumpy
 
-**What it is.** **DNS load balancing** spreads users over several servers by returning several
-addresses for one name (rotating their order each time, called **round robin**) or different
-addresses to different askers.
+**What it is.** **DNS load balancing** spreads users over several servers by changing which
+addresses the authoritative server hands out.
 
-**Why it exists.** It is the cheapest global load balancing there is. A **load balancer** is a
-machine that sits in front of servers and spreads requests over them; DNS load balancing needs no
-such machine in the path of the traffic, and it works for users anywhere.
+**Why it exists.** A **load balancer** is a machine that sits in front of servers and spreads
+requests over them. DNS load balancing needs no such machine in the path of the traffic, it costs
+almost nothing, and it works for users anywhere in the world.
 
-**Example.** `shop.example.in` returns four addresses. If every user picked one at random, each
-server would get a quarter of the traffic.
+There are several ways to do it. Here is the whole map first; we take them from the simplest to
+the cleverest.
 
-**The technical version.** Its unit of balancing is the problem. The authoritative server decides
-once per **resolver cache** per TTL, and every user behind that cache gets the same answer until it
-expires.
+| Method | What the authoritative server hands out |
+|---|---|
+| **Round robin** | all the addresses, in a different order each time |
+| **Weighted** | one address chosen by a share you set, for example 10% to a new version |
+| **Failover** | the main address while a regular probe of the server (a **health check**) says it is up, a backup otherwise |
+| **Geographic** (GeoDNS) or **latency-based** | the address of the site nearest to, or fastest for, whoever asked |
 
-Two facts make that worse than it sounds. Resolver populations are lopsided: a few large
-internet-provider and public resolvers carry most users. And clients often do not choose at random from the list.
-glibc's `getaddrinfo()` re-sorts the addresses by a set of preference rules
+**Round robin, and the unit of balancing.** Picture a school where students arrive by bus, and
+the office assigns a classroom to each *bus*, not to each student, then rotates the list for the
+next bus. If one bus carries 60 students and another carries 5, the classrooms end up very
+uneven, however fair the rotation is.
+
+| In the picture | In DNS |
+|---|---|
+| a classroom | one of your servers |
+| a bus | a resolver cache |
+| the students on a bus | the users behind that resolver |
+| the office's rotating list | round robin at the authoritative server |
+| the bus keeps its room until the next morning | the resolver keeps its answer for one TTL |
+
+**Example.** Fix the setup: four servers, and three resolvers with 600, 300 and 100 active users.
+Every client connects to the first address in its list, and the TTL is 300 s. The authoritative
+server rotates which address comes first, and hands each resolver the next one in turn:
+
+| Five-minute period | Resolver of 600 users gets first | Resolver of 300 gets | Resolver of 100 gets | Load on servers 1 / 2 / 3 / 4 |
+|---|---|---|---|---|
+| 1 | server 1 | server 2 | server 3 | 600 / 300 / 100 / 0 |
+| 2 | server 4 | server 1 | server 2 | 300 / 100 / 0 / 600 |
+| 3 | server 3 | server 4 | server 1 | 100 / 0 / 600 / 300 |
+
+A fair share is 1,000 users ÷ 4 servers = 250 each. In every period one server carries 600, which
+is 600 ÷ 250 = 2.4 times its share, and another carries nothing. Over the three periods server 1
+averages (600 + 300 + 100) ÷ 3 ≈ 333, which looks only a little busy.
+
+**The technical version.** The authoritative server decides once per resolver cache per TTL, and
+every user behind that cache gets the same answer until it expires. Two facts make that worse than
+it sounds. Resolver populations are lopsided: a few large internet-provider and public resolvers
+carry most users. And clients often do not choose at random from the list. glibc's
+`getaddrinfo()` re-sorts the addresses by a set of preference rules
 ([RFC 6724](https://www.rfc-editor.org/rfc/rfc6724), configurable in
 [`gai.conf`](https://man7.org/linux/man-pages/man5/gai.conf.5.html)), so the order DNS sent is not
 always the order clients see, and many clients connect only to the first address.
 
-The sim below puts four servers behind one name. Users sit behind resolvers whose sizes fall off
-the way real ones do: one large, a few medium, many small. You set the number of resolvers, the
-share of clients that take the first address, and the TTL:
+The sim below is the bus picture at real size: four servers behind one name, and resolvers whose
+sizes fall off the way real ones do, one large, a few medium, many small. You set the number of
+resolvers, the share of clients that take the first address, and the TTL:
 
 <RoundRobinSim />
 
-Three things to take away. First, the imbalance at any moment is set by how big the largest
-resolvers are and how many clients take the first address, not by the TTL: with ten resolvers the
-busiest server peaks at about 3.5 times its share, and some server is always above 1.5 times.
-Second, the TTL sets only how long one server stays hot: up to 10 minutes at 300 s, under 2
-minutes at 30 s, most of an hour at 1,800 s. Third, averages lie: over two hours the busiest
-server looks only 1.19 times busier than fair, so dashboards built on averages miss the overload
-that matters. Size servers behind DNS balancing for the peak, and put a real load balancer behind
+Three things to take away. First, how uneven the load is at any moment depends on how big the
+largest resolvers are and how many clients take the first address, not on the TTL. Second, the
+TTL sets only how long one server stays hot: try 30 s and then 1,800 s. Third, averages lie, as in
+the three-period table: dashboards built on averages miss the overload that matters. Size servers behind DNS balancing for the peak, and put a real load balancer behind
 each address.
 
 **Failover through DNS is slow by construction.** A **health check** is a probe that a DNS
 provider sends to your server every few seconds; when enough probes fail, the provider stops
-handing out that server's address. Its speed is the sum of a chain. Route 53, Amazon's managed
-DNS, checks every 30 seconds by default (10 seconds is an option) and needs 3 failures in a row,
-so 3 × 30 = about 90 seconds to notice
+handing out that server's address. How fast failover works is the sum of a chain. Route 53,
+Amazon's managed DNS, checks every 30 seconds by default (10 seconds is an option) and needs 3
+failures in a row, so 3 × 30 s = 90 seconds to notice
 ([Route 53 docs](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-determining-health-of-endpoints.html)).
 AWS recommends a TTL of 60 seconds or less on records tied to a health check
 ([Route 53 docs](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resource-record-sets-values-latency.html),
-as of November 2026). Add it up: 90 seconds to notice, plus the 60-second TTL, plus Java's 30 seconds (90 + 60 + 30 =
-180 s, three minutes) or Chrome's 60 (90 + 60 + 60 = 210 s, three and a half minutes). With the
-10-second checks, detection drops to 3 × 10 = 30 s and the total to about two minutes. And open
-connections never move at all. So two to three and a half minutes is the realistic best case.
+as of November 2026). Add the links of the chain:
+
+| Client | Notice | + TTL | + runtime cache | Total |
+|---|---|---|---|---|
+| Java service, 30 s checks | 90 s | 60 s | 30 s | 180 s, three minutes |
+| Chrome, 30 s checks | 90 s | 60 s | 60 s | 210 s, three and a half minutes |
+| Java service, 10 s checks | 3 × 10 = 30 s | 60 s | 30 s | 120 s, two minutes |
+
+And open connections never move at all. So two to three and a half minutes is the realistic best
+case.
 
 **Geographic answers see the resolver, not the user.** An authoritative server that answers by
-location (often called **GeoDNS**) sees where the *question* came from, and the question comes from
-the resolver. In the figure, two users in different cities ask through two different resolvers:
+location sees where the *question* came from, and the question comes from the resolver. In the
+figure, two users in different cities ask through two different resolvers:
 
 <Figure caption="Two resolvers ask for the same name and get the site nearest to each of them. The authoritative server sees the resolver's address, which is close to the user only when the user's resolver is.">
   <GeoDns />
@@ -771,202 +1011,45 @@ with the question, so the authoritative server can answer for the user's locatio
 **Example.** For a user at 198.51.100.86, the resolver sends `198.51.100.0/24`: the first three of
 the four numbers, with the last one hidden. That names a **subnet**, a block of 256 neighbouring
 addresses (198.51.100.0 to 198.51.100.255). A **bit** is a single 0 or 1, and each of the four
-numbers is 8 bits, so "/24" means "the first 24 bits", the first three numbers.
+numbers is 8 bits, so "/24" means "the first 3 × 8 = 24 bits", the first three numbers.
 
-**The technical version.** ECS is one of the optional extras a query can carry, through a
-mechanism called EDNS that the next section explains
+**The technical version.** ECS travels as an optional extra attached to the question
 ([RFC 7871](https://www.rfc-editor.org/rfc/rfc7871)). It splits the cache: each answer is now
 valid only for one subnet, so a resolver serving users from 1,000 subnets may hold 1,000 copies of
 one name, each fetched separately, and its **hit rate** for that name (the share of questions
-answered from the cache) falls accordingly. Use DNS to pick a region; let a load balancer pick the
-server.
+answered from the cache) falls accordingly.
 
-### Size limits: UDP, truncation and TCP
+**DNS balancing and a load balancer, side by side.** Now that both are clear, compare them:
 
-This section is about how big a DNS message may be, so first the units and the two ways DNS
-messages travel.
+| | DNS load balancing | A load balancer |
+|---|---|---|
+| Decides for | a whole resolver's users at once | each connection or request |
+| Reacts to a dead server in | minutes: checks, plus TTL, plus runtime caches | seconds |
+| Sees | the resolver's address, sometimes a subnet | the client, the request, each server's health and load |
+| Costs | almost nothing, and works worldwide | a machine (or service) in the path of every request |
 
-A **byte** is the unit computers measure data in: enough to hold one letter of plain text, so a
-512-byte message is about as big as 512 characters. A **packet** is one chunk of data sent across
-the network on its own, with a small header in front saying where it goes.
+One line to remember each: DNS balancing picks a **region** for a crowd; a load balancer picks a
+**server** for a request. Use both, in that order.
 
-DNS can travel over two protocols. **UDP** sends one packet and does nothing more: no connection,
-no confirmation, no resending. **TCP** first sets up a connection with a handshake (at least one
-extra round trip), then delivers any amount of data reliably and in order. DNS starts with UDP
-because one question and one answer usually fit in one packet each, so it costs a single round
-trip. Both use **port** 53: the number that tells the receiving machine which program a packet is
-for. (The [TCP vs UDP](/networking/tcp-vs-udp/) page goes deeper.)
+### Big answers and DNSSEC, in brief
 
-The original standard capped UDP answers at 512 bytes, which is plenty for addresses: an answer
-with one A record measured 72 bytes in our tests. But signed answers and long text records need
-more, so an extension was added.
+Two more parts of DNS matter to application teams, and they are big enough for
+[their own page](/networking/dns-dnssec/). Here is the summary.
 
-**What EDNS(0) is.** **EDNS(0)** ([RFC 6891](https://www.rfc-editor.org/rfc/rfc6891)) is the
-mechanism that lets a DNS query carry extra options, the most important being "I can accept a
-bigger UDP answer".
+- **Most DNS answers are tiny and travel as one UDP packet**, a single message with no
+  connection. An answer bigger than 1,232 bytes is not sent that way: the server replies "too big"
+  and the client asks again over TCP, a way of sending that first sets up a connection, which costs
+  another round trip. A firewall that blocks DNS
+  over TCP breaks only the big answers.
+- **Plain DNS cannot prove an answer is genuine.** An attacker who guesses a few numbers can slip
+  a forged answer into a resolver's cache. **DNSSEC** adds signatures to records, so a checking
+  resolver throws forged answers away.
+- **Signatures cost.** Answers get bigger, sometimes past the 1,232-byte line; cold caches make
+  more lookups; and a signing mistake makes every name in the zone vanish for checking resolvers.
+  That happened to the whole `.de` domain for about three hours in May 2026.
 
-**Why it exists.** The 512-byte limit was fixed in the original message format, and there was no
-field to change it.
-
-**Example.** `dig` prints a query's options as `; EDNS: version: 0, flags: do; udp: 1232`. Here
-`udp: 1232` says the client accepts UDP answers up to 1,232 bytes, and `do` asks for DNSSEC
-signatures (next section).
-
-**The technical version.** The client appends a small pseudo-record, called OPT, to its query.
-It is not a real record and is never cached; it carries the buffer size, the flags and options
-such as ECS from the previous section.
-
-A bigger buffer has a catch. Every network link has a largest packet it can carry: 1,500 bytes on
-Ethernet, less over tunnels and VPNs. A larger packet is split into IP **fragments** that travel
-separately and are put back together at the end. Lose one fragment and the whole answer is lost.
-Only the first fragment carries the UDP port numbers, so many firewalls drop the rest, and an
-attacker who times it right can slip in a forged later fragment.
-
-Since [DNS Flag Day 2020](https://www.dnsflagday.net/2020/), a change that the makers of the major
-DNS software agreed to ship together, resolvers advertise 1,232 bytes, a size that never needs fragmenting. The number comes from IPv6: every IPv6 link must carry
-packets of 1,280 bytes, and 1,280 minus 40 bytes of IPv6 header minus 8 bytes of UDP header is
-1,232.
-
-An answer that does not fit is not sent in part. The server replies with only the header and the
-**TC** (truncated) flag set, and the client asks again over TCP, which costs at least one more
-round trip for the TCP handshake. What pushes answers past the line is mostly DNSSEC, the next
-section, which adds signatures and keys to answers. Its key records (called DNSKEY) are large when
-they use RSA keys rather than the smaller ECDSA kind, and while a key is being replaced the old
-and new keys are published together.
-
-The figure is a ruler of answer sizes in bytes, with the two UDP limits drawn on it. For now, read
-only the sizes; the next section explains the key names:
-
-<Figure caption="Answer sizes against the two UDP limits. Plain address records are tiny; signed key sets with RSA keys cross 1,232 bytes, especially during a key rollover when two keys are published; long TXT records cross it by far. Everything right of the red line needs TCP.">
-  <SizeBudget />
-</Figure>
-
-The A record and the toy TXT record are our own measurements; the key-set sizes are from APNIC,
-the internet address registry for the Asia-Pacific region
-([Huston, 2021](https://labs.apnic.net/presentations/store/2021-11-25-rsa4096.pdf)). Our resilient
-resolver, built later on this page, hits the TXT case against the toy server:
-
-```text title="python resilient_resolver.py (output, step 2)"
-t=0.4s  2. an answer too big for UDP
-    UDP answer from 127.0.0.1:8053 was truncated (39 bytes, TC=1); retrying over TCP
-    TCP answer: 2835 bytes, 12 records
-         got 12 TXT strings, 2388 characters
-```
-
-The UDP reply was 39 bytes of header and question with TC set; the same answer over TCP was 2,835
-bytes. TCP is not optional: [RFC 9210](https://www.rfc-editor.org/rfc/rfc9210) (2022) requires
-every resolver and server to support it and every network to allow it. A firewall that blocks TCP
-port 53 breaks only the big answers, typically DNSSEC-signed ones and domains with many long TXT
-records, which makes it one of the more confusing partial outages. Keep hot names small: a handful of addresses, no long TXT records on the name your API clients look up.
-
-### DNSSEC: what it buys and what it costs
-
-Start with the attack DNSSEC exists for. A resolver accepts a reply if it matches its question in
-three ways: the same question, sent back to the same **source port** the resolver asked from, and
-the same **query ID**, a random number from 0 to 65,535 (16 bits give 2<sup>16</sup> = 65,536
-values) that the resolver put in the question. Nothing else in a plain reply proves where it came
-from.
-
-So an attacker who knows a resolver is about to ask can flood it with forged replies, each
-guessing a different ID and port. With about 60,000 possible ports, that is 65,536 × 60,000, about
-4 billion combinations. That is a lot of guesses, but each is one small packet, cheap to send, and
-the attacker needs only one to land. One hit **poisons** that cache: every user of the resolver
-gets the attacker's address for the whole TTL.
-
-**What DNSSEC is.** **DNSSEC** ([RFC 4033](https://www.rfc-editor.org/rfc/rfc4033)) adds
-signatures to DNS records, so a resolver can check that a record came from the zone's owner,
-unchanged.
-
-**Why it exists.** Guessing the ID and port is the only protection plain DNS has. A signature
-cannot be guessed.
-
-**Example.** The idea uses a **key pair**: two linked keys. The **private key** stays with the
-zone's owner and is used to make a signature over some data; the **public key** is published, and
-anyone holding it can check the signature. Say the owner signs `shop.example.in A 192.0.2.10` and
-gets a 64-byte signature. An attacker who swaps the address for 203.0.113.66 keeps the signature,
-but the check with the public key now fails, so the resolver throws the answer away. Making a new
-signature that passes needs the private key, which the attacker does not have.
-
-**The technical version.** The zone's public key is published in the zone as a **DNSKEY** record.
-Each record set gets a signature, an **RRSIG** record, computed over the set with the private key.
-A signed answer arrives as the set plus its signature. Here is one, printed by `dig`, with the
-fields of the signature labelled underneath:
-
-```text title="a signed answer (illustrative, in dig's format, signature shortened)"
-shop.example.in.  300  IN  A      192.0.2.10
-shop.example.in.  300  IN  RRSIG  A 13 3 300 20261106000000 20261023000000 41520 example.in. Mg5r...
-;                                 ^ covers the A set, algorithm 13 (ECDSA P-256),
-;                                   valid 23 Oct to 6 Nov 2026, made with key 41520 of example.in
-```
-
-That leaves one question: why trust the DNSKEY? Whoever can forge the A record can forge a key
-too. So the parent vouches for it, using a **hash**: a short fingerprint of some data, which
-changes completely if the data changes by a single bit and cannot be turned back into the data.
-The `.in` zone publishes a **DS** record holding a hash of `example.in`'s key, and signs that DS
-with its own key. `.in`'s key is vouched for by a DS in the root, and the root's key is built into
-every resolver that checks signatures (a **validating** resolver). Checking a name means walking
-that chain from the top:
-
-<Figure caption="Each parent publishes a hash of its child's key, and each zone signs its own records. A validating resolver checks every link from the root down; if any link fails, it answers SERVFAIL rather than an answer it cannot verify.">
-  <DnssecChain />
-</Figure>
-
-Keys are replaced from time to time, a **key rollover**: publish the new DNSKEY next to the old
-one, wait at least one DNSKEY TTL so every cache holds both, sign with the new key, and remove the
-old one later. Most zones run two keys. The key-signing key (**KSK**) signs only the zone's DNSKEY
-set and is the one the parent's DS points to, so replacing it means changing the DS at the parent.
-The zone-signing key signs everything else and can be replaced without the parent.
-
-**Signing a "no" makes one answer cover a range of names.** A signature can only cover data that
-exists, and a name that does not exist has no data. So a signed zone sorts its names and signs the
-gaps between them, as **NSEC** records. A zone holding `alpha`, `gamma` and `zulu` publishes
-`alpha NSEC gamma` ("there is nothing between `alpha` and `gamma`") and `gamma NSEC zulu`, and a
-question about `beta` gets the first one as its proof of NXDOMAIN.
-
-A resolver may reuse a cached proof for any name it covers
-([RFC 8198](https://www.rfc-editor.org/rfc/rfc8198); BIND and Unbound both support it). It then
-answers NXDOMAIN for `beta`, `delta` and `fox` from that one cached `alpha NSEC gamma` record,
-without asking. Create `beta`, and a resolver holding that proof can deny it, until the proof
-expires, even to users who never asked for it before.
-
-DNSSEC protects only users whose resolver validates: in 2025 about 36% of users sat behind
-validating resolvers, while only about 7% of domains were signed, with a DS record at their parent
-([CircleID, citing APNIC, February 2026](https://circleid.com/posts/dnssec-doesnt-need-a-better-story-it-needs-a-better-tuesday)).
-What it costs:
-
-- **Bigger answers.** Every answer carries signatures. RSA and ECDSA are two families of signature
-  maths; ECDSA's signatures are much smaller for the same strength. An RSA-2048 signature is
-  2,048 bits, which is 2,048 ÷ 8 = 256 bytes; an ECDSA P-256 signature is 64 bytes. With RSA keys, key-set answers
-  cross the 1,232-byte line above and need TCP.
-- **More lookups on a cold cache** (one that has nothing saved yet). The resolver must also fetch
-  DNSKEY and DS records for every zone on the way down. They cache well, so the cost lands on cold caches and rarely used zones.
-- **It fails closed.** A wrong signature anywhere in the chain makes the name disappear for every
-  validating resolver's users, while every server is up. On 5 May 2026 DENIC, the `.de` registry,
-  rolled its signing key with a new system. That system generated a different key on each of three
-  **hardware security modules** (locked devices that hold private keys and sign without letting
-  them out) but published only one of the keys. Validating resolvers returned SERVFAIL for `.de`
-  names, including unsigned domains: for those, `.de` serves a signed proof that no DS record
-  exists, an NSEC-style "no" like the one above, and those signatures failed too. The failure grew
-  for about three hours as cached answers expired, until operators such as Cloudflare switched
-  validation off for `.de` ([DENIC](https://blog.denic.de/en/analysis-of-the-dns-outage-on-5-may-2026/),
-  [Cloudflare](https://blog.cloudflare.com/de-tld-outage-dnssec/)).
-- **Validation itself can be attacked.** KeyTrap (CVE-2023-50387; a CVE number is the public ID of
-  a security flaw) was a flaw in the specification, patched in February 2024. A zone with many keys
-  and signatures made the validator try every combination of key and signature, and one crafted
-  packet could stall BIND for up to 16 hours
-  ([ISC advisory](https://kb.isc.org/docs/cve-2023-50387),
-  [research paper](https://arxiv.org/pdf/2406.03133)).
-
-The root's own KSK was replaced in October 2026: KSK-2024 signs the root's key set from 11 October
-2026 ([ICANN](https://www.icann.org/resources/pages/ksk-rollover-en)).
-
-:::note[From the trenches]
-If you sign, sign through a DNS provider that automates key rollovers, use ECDSA P-256 (algorithm
-13) to keep answers small, and treat every DS change at the registrar (the company you bought the domain from, which
-passes it on to the registry) as a migration with a TTL: the parent's DS TTL, often a day, is how
-long a mistake lives. A half-managed DNSSEC setup is
-worse than none.
-:::
+The [DNSSEC and big answers](/networking/dns-dnssec/) page explains each of these from the ground
+up.
 
 ## Choosing TTLs
 
@@ -976,8 +1059,6 @@ yet:
 - the **apex** is the zone's own name, `example.in` itself;
 - a **CDN** is a network of servers near users that serves your content (its own page is linked
   at the end);
-- **weighted** records send a chosen share of users to each address, for example 10% to a new
-  version;
 - `MX` records say where email for the domain goes;
 - `CAA` records say which certificate authorities (the companies that issue the certificates
   browsers trust for HTTPS) may issue certificates for the name;
@@ -995,8 +1076,7 @@ Where I would start:
 | SOA minimum (negative TTL) | 60–300 s | A name tested too early heals within minutes |
 
 **How to choose.** Long TTLs for what rarely changes, because they protect you in a DNS outage and
-cost nothing. Short TTLs only where change speed is the point. And the TTL that matters on the day
-of a change is the one you set one old TTL earlier.
+cost nothing. Short TTLs only where change speed is the point.
 
 ## Build it yourself
 
@@ -1056,7 +1136,7 @@ Read it like this. The method sends one question and notes the time on a **monot
 clock that only moves forward, so a change to the system time cannot make entries expire early or
 late. If the answer holds addresses, the entry expires after the shortest TTL among the records
 used, including any CNAME aliases followed on the way. Otherwise it is a "no", and the entry
-expires after the smaller of the SOA's TTL and its minimum field, exactly the rule from the
+expires after the smaller of the SOA's TTL and its minimum field, the rule from the
 negative-caching section. The rest of the class (not shown) checks the cache before calling this
 method.
 
@@ -1077,8 +1157,8 @@ negative-caching output shown earlier.
 
 **A resolver that survives bad days.** The production-shaped version forwards questions to several
 **upstreams** (the resolvers or servers it asks) with a short timeout each, checks that the reply
-matches the question, retries over TCP on truncation, clamps silly TTLs between a floor and a
-ceiling, and serves stale when everything is down:
+matches the question, retries over TCP when an answer is too big for UDP, clamps silly TTLs between
+a floor and a ceiling, and serves stale when everything is down:
 
 <Tabs syncKey="lang">
   <TabItem label="Python">
@@ -1130,18 +1210,18 @@ ceiling, and serves stale when everything is down:
 </Tabs>
 
 Read it like this. A fresh cache entry is returned at once. Otherwise the resolver asks its
-upstreams (the full file tries each in turn with a 400 ms timeout and retries over TCP on TC). If
-every upstream fails and the expired entry is younger than `MAX_STALE` (3,600 s in the example),
-it hands that entry out again for `STALE_TTL` (30 s, the RFC 8767 value) before trying again. A
-successful answer has its TTL clamped between `MIN_TTL` and `MAX_TTL` (1 and 300 s) and is stored
-with both its expiry and its stale limit.
+upstreams (the full file tries each in turn with a 400 ms timeout). If every upstream fails and
+the expired entry is younger than `MAX_STALE` (3,600 s in the example), it hands that entry out
+again for `STALE_TTL` (30 s, the RFC 8767 value) before trying again. A successful answer has its
+TTL clamped between `MIN_TTL` and `MAX_TTL` (1 and 300 s) and is stored with both its expiry and
+its stale limit.
 
 The demo's first upstream is a port where nothing listens, and later the toy server stops
 answering altogether:
 
 ```text title="node resilient-resolver.mjs (output, trimmed)"
 t=0.0s  1. the first upstream is down; the second answers
-         api.shop.example.test. -> ["203.0.113.10"]  in 406 ms
+         api.shop.example.test. -> ["203.0.113.10"]  in 403 ms
 t=0.8s  3. the authoritative server goes down; the cached answer expires
     ! every upstream failed (127.0.0.1:5399 ETIMEDOUT; 127.0.0.1:8053 ETIMEDOUT); serving the expired answer for 30 s
 t=3.8s  4. a name we never cached, while everything is down
@@ -1150,47 +1230,63 @@ t=3.8s  4. a name we never cached, while everything is down
 
 The dead upstream cost a full 400 ms timeout before the healthy one answered, which is why the
 timeout per attempt must be short. Step 3 is serve-stale doing its job; step 4 is its limit: it
-can only replay answers it has already seen. Full code, the toy server and run instructions:
+can only replay answers it has already seen. (Step 2, an answer too big for UDP, is explained on
+the [DNSSEC and big answers](/networking/dns-dnssec/) page.) Full code, the toy server and run
+instructions:
 [`examples/dns/`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/dns).
 
 ## How real systems do it
 
 **Kubernetes multiplies every external lookup.** Kubernetes, a widely used system for running
 programs across a cluster of machines, runs each program in a **pod** (one or more processes
-sharing a network address). The cluster's own resolver is usually CoreDNS. To let a pod reach a
-service by a short name such as `payments`, each pod's `/etc/resolv.conf` lists **search
-suffixes**, endings the stub resolver tries adding to a name, such as
-`my-namespace.svc.cluster.local`. It also sets `options ndots:5`
-([Kubernetes docs](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/)): a
-name with fewer than five dots is first tried with every suffix.
+sharing a network address). The cluster's own resolver is usually CoreDNS. Every pod gets a
+`/etc/resolv.conf` like this one
+([Kubernetes docs](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/)):
 
-So a lookup of `api.stripe.com` (two dots) is tried as
-`api.stripe.com.my-namespace.svc.cluster.local` and with two more suffixes, each an NXDOMAIN,
-before the real name. That is 3 + 1 = 4 names, and with A and AAAA asked separately, one lookup
-becomes 8 queries to CoreDNS. Write external names with a trailing dot (`api.stripe.com.`), which
-marks them complete, or lower `ndots` in the pod's DNS settings (`dnsConfig`).
+```text title="/etc/resolv.conf inside a pod in the namespace my-namespace (the address varies by cluster)"
+nameserver 10.96.0.10
+search my-namespace.svc.cluster.local svc.cluster.local cluster.local
+options ndots:5
+```
+
+| Line | What it means |
+|---|---|
+| `nameserver 10.96.0.10` | send every DNS question to CoreDNS, at this address inside the cluster |
+| `search ...` | three **search suffixes**: endings the stub resolver tries adding to a name, so a pod can reach a service by a short name such as `payments` |
+| `options ndots:5` | a name with fewer than five dots is first tried with every suffix, and only then as written |
+
+So a lookup of `api.stripe.com` (two dots, fewer than five) is first tried as
+`api.stripe.com.my-namespace.svc.cluster.local` and with the two other suffixes, each an NXDOMAIN,
+before the real name. That is 3 + 1 = 4 names. A and AAAA are asked separately, so that is
+4 × 2 = 8 queries to CoreDNS for one lookup. Write external names with a trailing dot
+(`api.stripe.com.`), which marks them complete, or lower `ndots` in the pod's DNS settings
+(`dnsConfig`).
 
 **nginx resolves upstream names once, unless told otherwise.** nginx is a web server often placed
 in front of applications to forward requests to them; those applications are its **upstreams**.
-A hostname written directly in its
-`proxy_pass` setting (where to forward) is resolved at startup and kept: resolve-once, in a config
-file. As of October 2026, open-source nginx can re-resolve upstream servers since version 1.27.3
+A hostname written directly in its `proxy_pass` setting (where to forward) is resolved at startup
+and kept: resolve-once, in a config file. As of October 2026, open-source nginx can re-resolve
+upstream servers since version 1.27.3
 ([nginx docs](https://nginx.org/en/docs/http/ngx_http_upstream_module.html)):
 
 ```nginx title="nginx: follow DNS changes for an upstream"
-resolver 10.0.0.2 valid=30s;          # re-resolve at most every 30 s, whatever the TTL says
+resolver 10.0.0.2 valid=30s;
 upstream payments {
-    zone payments 64k;                # resolved addresses live in shared memory
+    zone payments 64k;
     server api.partner-bank.example resolve;
 }
 ```
 
-nginx runs several worker processes, copies of itself that share the incoming work. The `zone`
-line gives the addresses a place in memory that all of them share, so one lookup updates them all.
+| Line | What it means |
+|---|---|
+| `resolver 10.0.0.2 valid=30s;` | ask this resolver, and look names up again every 30 s, whatever the TTL says |
+| `upstream payments { ... }` | a named group of servers to forward requests to |
+| `zone payments 64k;` | keep the looked-up addresses in 64 KB of memory shared by all of nginx's **worker processes** (copies of nginx that share the incoming work), so one lookup updates them all |
+| `server ... resolve;` | this server's name is to be looked up again while nginx runs, not only at startup |
 
 **Managed DNS sells the lease as a product.** Route 53's routing policies (weighted, latency,
-geolocation, failover, multivalue with up to eight healthy addresses) are all ways of choosing
-which lease to hand to which resolver
+geolocation, failover, multivalue with up to eight healthy addresses) are the methods from the map
+in the load-balancing section, sold as settings
 ([Route 53 docs](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/routing-policy.html)).
 Every one of them inherits the limits above: decisions per resolver, delivered one TTL late.
 
@@ -1214,10 +1310,10 @@ Put "remove the DNS record" on every decommissioning checklist, and audit CNAMEs
 your own zones.
 :::
 
-**Every name sits under zones you do not run.** The `.de` failure took down domains whose owners
-did nothing wrong, and the October 2025 DynamoDB failure took down services that only depended on
-an endpoint. Know which zones and which DNS-backed endpoints your critical path depends on, and
-what their TTLs give you when they fail.
+**Every name sits under zones you do not run.** The May 2026 `.de` failure took down domains whose
+owners did nothing wrong, and the October 2025 DynamoDB failure took down services that only
+depended on an endpoint. Know which zones and which DNS-backed endpoints your critical path
+depends on, and what their TTLs give you when they fail.
 
 ## Trade-offs and when not to use it
 
@@ -1225,15 +1321,14 @@ what their TTLs give you when they fail.
   bill and less time to survive a provider outage. You choose per record.
 - **DNS steering is coarse.** It decides per resolver and reacts in TTLs; a load balancer decides
   per connection or request and reacts in seconds. Use DNS to choose a region.
-- **DNSSEC trades availability for authenticity.** It stops forged answers for validating users and
-  turns any signing mistake into a total outage for them.
-- **Encrypted DNS moves trust.** DNS over HTTPS or over TLS encrypts the questions between you and
-  the resolver. That hides your lookups from the network and shows them all to one resolver
-  operator. It does not prove the answer is genuine; DNSSEC does that.
+- **DNSSEC trades availability for authenticity.** It stops forged answers for checking resolvers
+  and turns any signing mistake into a total outage for them
+  ([details](/networking/dns-dnssec/)).
 
 When should you not lean on DNS? Where endpoints change every few seconds, such as autoscaling
 pods, every layer's caching works against you: use a service registry (a live list of which
-servers are up, which clients query directly) or a load balancer with health checks. And DNS cannot make per-request decisions; it never sees requests.
+servers are up, which clients query directly) or a load balancer with health checks. And DNS
+cannot make per-request decisions; it never sees requests.
 
 ## Interview corner
 
@@ -1247,11 +1342,9 @@ servers are up, which clients query directly) or a load balancer with health che
 3. **"How would you do global failover with DNS?"** Health-checked short-TTL records, and the honest
    numbers: about 90 s detection plus a TTL plus runtime caches, with pinned clients never moving.
    Pair it with load balancers in each region.
-4. **"Is DNS UDP or TCP?"** Both: UDP first, TCP for truncated answers above 1,232 bytes and for
-   copying whole zones to secondary servers, and TCP support is mandatory.
-5. **"Should we turn on DNSSEC?"** What it protects (forged answers, for validating users), what it
-   costs (size, cold-cache lookups, fail-closed outages), and how to do it safely (automated
-   rollovers, ECDSA).
+4. **"Round-robin DNS gives each of four servers a quarter of the addresses. Why is the load still
+   uneven?"** Decisions are per resolver, resolvers differ hugely in size, and many clients take
+   the first address. Strong answers mention that averages hide the peaks.
 
 ## Check yourself
 
@@ -1259,18 +1352,18 @@ servers are up, which clients query directly) or a load balancer with health che
 <summary>1. A record has a TTL of 3,600 s. At 14:00 you change the address and set the TTL to 60 s in the same edit. When can you safely switch off the old server?</summary>
 
 Not before about 15:00, and only once its traffic and open connections have dropped to near zero.
-Caches that fetched the record shortly before 14:00 got it with the old 3,600-second TTL. To cut over
-quickly you had to lower the TTL at 13:00 or earlier.
+Caches that fetched the record shortly before 14:00 got it with the old 3,600-second TTL, which is
+one hour. To cut over quickly you had to lower the TTL at 13:00 or earlier.
 
 </details>
 
 <details>
 <summary>2. A deploy pipeline polled report.example.in for 10 minutes before the record was created at 09:30. The zone's SOA has TTL 3600 and minimum 900. At 09:40 some users still get NXDOMAIN. Why, and when does it end?</summary>
 
-Every resolver the pipeline's checks went through cached the NXDOMAIN for min(3600, 900) = 900 s,
-and 900 s is 15 minutes. So the last one, cached shortly before 09:30, can last until about
-09:30 + 15 minutes = 09:45, plus any runtime cache.
-Resolvers that were never asked fetched the new record at once.
+Every resolver the pipeline's checks went through cached the NXDOMAIN for the smaller of 3,600
+and 900, which is 900 s, or 15 minutes. So the last one, cached shortly before 09:30, can last
+until about 09:30 + 15 minutes = 09:45, plus any runtime cache. Resolvers that were never asked
+fetched the new record at once.
 
 </details>
 
@@ -1278,8 +1371,9 @@ Resolvers that were never asked fetched the new record at once.
 <summary>3. Your name servers are unreachable for 40 minutes. Record A has a TTL of 300 s, record B a TTL of 86,400 s. What happens to each, and what does serve-stale change?</summary>
 
 Users of A start failing as copies expire and nearly all fail within five minutes; users of B
-almost never notice, since few copies expire in 40 minutes. Serve-stale keeps A working for users
-whose resolver had a copy, but cannot help a cache that never had one.
+almost never notice, since 40 minutes is a small part of one day and few copies run out in that
+time. Serve-stale keeps A working for users whose resolver had a copy, but cannot help a cache
+that never had one.
 
 </details>
 
@@ -1305,21 +1399,23 @@ behind each address.
 
 ## Recap
 
-- A DNS answer is a **lease** you cannot recall. Plan for the longest time *any* holder might keep
-  it: resolver caps, runtime caches (Java 30 s, Chrome 60 s) and open connections.
-- After a change, copies live for up to the **old** TTL. Lower it one old TTL ahead, change, drain
-  the old server's connections, then switch it off.
-- **"No" is cached**: NXDOMAIN and NODATA for min(SOA TTL, SOA minimum), and resolution failures for
-  1 s to 5 min. NXDOMAIN covers the subtree, and NSEC proofs cover ranges.
+- Plan for the longest time *any* holder keeps an answer: resolver caps, runtime caches (Java
+  30 s, Chrome 60 s) and open connections, whose delays add up.
+- Lower the TTL one **old** TTL ahead, change, drain the old server's connections, then switch it
+  off. Moving name servers means changing the parent's and both providers' `NS` records.
+- **"No" is cached**: NXDOMAIN and NODATA for the smaller of the SOA's TTL and its minimum, and
+  resolution failures for 1 s to 5 min. An NXDOMAIN also covers every name below it.
 - In an outage, failures grow with **time ÷ TTL**; serve-stale hides an unreachable server but never
   an empty record, which also lingers for the negative TTL after the fix.
 - Resolvers spread queries over the name servers they list: make each equally strong, and use two
-  providers for critical names. DNS balancing is per resolver and lumpy; failover takes minutes.
-- Answers above **1,232 bytes** go to TCP; DNSSEC adds size, lookups and a fail-closed mode.
+  providers for critical names.
+- DNS balancing decides per resolver, so it is lumpy, and failover takes minutes. It picks a
+  region; a load balancer picks a server.
 
 ## Where to go next
 
 <NextTopics items={[
+  { slug: 'dns-dnssec', why: 'The rest of DNS: why big answers move to TCP, how signatures stop forged answers, and what signing costs.' },
   { slug: 'tcp-vs-udp', why: 'Why DNS uses UDP first and TCP for big answers, and what each costs.' },
   { slug: 'tls', why: 'Certificates are issued for names: how CAs check that you control a domain, often with a DNS record, and what CAA records restrict.' },
   { slug: 'cdn-and-edge-caching', why: 'The biggest user of DNS steering: GeoDNS, anycast and short TTLs to reach a nearby edge.' },
@@ -1331,22 +1427,21 @@ behind each address.
 ## Further reading
 
 Standards are listed with the year of the version still in force; documentation pages are living
-documents, read in October and November 2026.
+documents, read in October to December 2026. Sources for big answers and DNSSEC are on
+[that page](/networking/dns-dnssec/).
 
 **Specs & official docs**
 
 - [RFC 1034](https://www.rfc-editor.org/rfc/rfc1034) and [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035) (1987, still the core standard) — the original design and message format.
 - [RFC 2181, clarifications to the DNS specification](https://www.rfc-editor.org/rfc/rfc2181) (1997) — section 5.4.1 ranks the child zone's own data above the parent's referral.
 - [RFC 2308, negative caching](https://www.rfc-editor.org/rfc/rfc2308) (1998) and [RFC 9520, caching resolution failures](https://www.rfc-editor.org/rfc/rfc9520.html) (2023) — how "no" and "could not find out" are cached.
-- [RFC 8020, NXDOMAIN cut](https://www.rfc-editor.org/rfc/rfc8020) (2016) and [RFC 8198, aggressive use of the validated cache](https://www.rfc-editor.org/rfc/rfc8198) (2017) — why one negative answer covers more names.
+- [RFC 8020, NXDOMAIN cut](https://www.rfc-editor.org/rfc/rfc8020) (2016) — why one NXDOMAIN covers every name below it.
 - [RFC 8767, serve-stale](https://www.rfc-editor.org/rfc/rfc8767) (2020) — answering from an expired cache.
-- [RFC 6891, EDNS(0)](https://www.rfc-editor.org/rfc/rfc6891) (2013), [DNS Flag Day 2020](https://www.dnsflagday.net/2020/) (2020) and [RFC 9210, DNS over TCP](https://www.rfc-editor.org/rfc/rfc9210) (2022) — size limits, 1,232 bytes and mandatory TCP.
-- [RFC 4033, DNSSEC](https://www.rfc-editor.org/rfc/rfc4033) (2005) and [RFC 8901, multi-signer DNSSEC](https://www.rfc-editor.org/rfc/rfc8901) (2020) — the chain of trust, and signing with two providers.
+- [RFC 8901, multi-signer DNSSEC](https://www.rfc-editor.org/rfc/rfc8901) (2020) — running a signed zone on two providers.
 - [RFC 7871, EDNS Client Subnet](https://www.rfc-editor.org/rfc/rfc7871) (2016) — passing part of the user's address for location-based answers.
 - [RFC 6724, default address selection](https://www.rfc-editor.org/rfc/rfc6724) (2012) and [`gai.conf(5)`](https://man7.org/linux/man-pages/man5/gai.conf.5.html) (current man page) — the rules `getaddrinfo()` uses to re-sort addresses.
 - [BIND 9 configuration reference](https://bind9.readthedocs.io/en/stable/reference.html) and [`unbound.conf`](https://unbound.docs.nlnetlabs.nl/en/latest/manpages/unbound.conf.html) (current docs) — TTL caps and serve-stale defaults.
 - [Unbound: timeout and server selection](https://unbound.docs.nlnetlabs.nl/en/latest/reference/history/info-timeout-server-selection.html) (current docs) — the 400 ms band.
-- [ICANN: root KSK rollover](https://www.icann.org/resources/pages/ksk-rollover-en) (2026) — the October 2026 change of the root key.
 - [Kubernetes: DNS for Services and Pods](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/), [Node.js `dns`](https://nodejs.org/api/dns.html), [OpenJDK `InetAddressCachePolicy`](https://github.com/openjdk/jdk/blob/master/src/java.base/share/classes/sun/net/InetAddressCachePolicy.java) and [nginx upstream module](https://nginx.org/en/docs/http/ngx_http_upstream_module.html) (current docs and source) — what platforms do with names and TTLs.
 - [Route 53 routing policies](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/routing-policy.html), [how health checks decide](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-determining-health-of-endpoints.html) and [TTLs on health-checked records](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resource-record-sets-values-latency.html) (current docs) — managed DNS steering and failover timing.
 - [Microsoft: prevent dangling DNS and subdomain takeover](https://learn.microsoft.com/en-us/azure/security/fundamentals/subdomain-takeover) (current docs) — the attack and the checklist.
@@ -1354,10 +1449,7 @@ documents, read in October and November 2026.
 **Research & engineering**
 
 - [Eric Lawrence: Chromium's DNS cache (2022)](https://textslashplain.com/2022/03/31/chromiums-dns-cache/) — the browser's own TTL rules.
-- [APNIC: RSA-4096 and DNSSEC response sizes (2021)](https://labs.apnic.net/presentations/store/2021-11-25-rsa4096.pdf) and [CircleID on DNSSEC deployment (2026)](https://circleid.com/posts/dnssec-doesnt-need-a-better-story-it-needs-a-better-tuesday) — what DNSSEC costs and who uses it.
-- [ISC: KeyTrap, CVE-2023-50387 (2024)](https://kb.isc.org/docs/cve-2023-50387) and [the KeyTrap paper (2024)](https://arxiv.org/pdf/2406.03133) — validation as an attack surface.
 - [AWS: DynamoDB disruption in us-east-1 (October 2025)](https://aws.amazon.com/message/101925/) — an empty record published by DNS automation.
-- [DENIC: the .de outage of 5 May 2026](https://blog.denic.de/en/analysis-of-the-dns-outage-on-5-may-2026/) and [Cloudflare's view of it (2026)](https://blog.cloudflare.com/de-tld-outage-dnssec/) — a DNSSEC signing failure at a top-level domain.
 - [APNIC: a quick look at the attack on Dyn (2016, kept as history)](https://blog.apnic.net/2016/10/26/quick-look-attack-dyn/) — the outage that made two DNS providers standard advice.
 - [Cloudflare: the October 2021 Facebook outage (2021)](https://blog.cloudflare.com/october-2021-facebook-outage/) — how a withdrawn route became a DNS failure, and the resolver load that followed.
 
