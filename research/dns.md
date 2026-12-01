@@ -318,3 +318,48 @@ root, then the .in servers, then the owner's server. The owner's answer comes wi
 number of seconds anyone may keep it, so resolvers cache it and answer the next people in
 milliseconds. That's why a change takes up to one TTL to reach everyone: each saved copy keeps the
 old answer until its own time runs out, and nobody can recall it."
+
+## Update 2026-12-01: reframed to standing feedback 17-19, split into a sub-page
+
+Owner's complaint (rate limiting page): mechanisms taught before the reader had the picture, and
+explained through ideas not yet met. Applied here to every mechanism:
+
+- Part 1 now opens with one picture (a receptionist who phones the directory offices and keeps a
+  notebook), mapped part by part to DNS in a table, before the numbered lookup. New "One resolver,
+  five moments" state table (first lookup, cache hit, change, stale answer, refetch), a named
+  confusion ("propagation" is countdowns, not travel), and a same-input-two-settings table (TTL 60 s
+  vs 1 day). The phone-number analogy at the end of Part 1 was replaced by the picture at the start.
+- Part 2: worked one-cache example before the load formula; the "four ways the model breaks" list
+  became a map table of the rest of Part 2. Each mechanism now opens with a picture and a mapping
+  table, runs one small setup through harder scenarios with state tables, names the common
+  confusion, and ends with one sentence to remember:
+  TTL layers (note passed between desks; `unbound.conf` decoded line by line with BIND's
+  equivalents; `cache-min-ttl` 0 vs 300 side by side), changing a record (milk use-by dates; four
+  resolvers under three plans: same edit, half a TTL early, one TTL early), negative caching
+  (receptionist writes "no"; map of NXDOMAIN / NODATA / SERVFAIL; SOA decoded field by field;
+  09:58 probe timeline), outages (four resolvers' copies running out minute by minute; serve-stale
+  on/off; unreachable vs empty record side by side), name server selection (checkout lanes; three
+  scenarios on the 20/90/600 ms setup), DNS load balancing (map of round robin / weighted /
+  failover / geo first; buses to classrooms; three-period rotation table; failover chain as a
+  table; DNS balancing vs a load balancer compared last, one line each).
+- Real configs decoded: `unbound.conf` TTL lines, a pod's `/etc/resolv.conf`, the nginx
+  `resolver`/`upstream` block. Java's settings reworded: `networkaddress.cache.ttl` is commented
+  out in `java.security`, the 30 s default comes from code, so the page no longer says "the line
+  networkaddress.cache.ttl=30".
+- Split (standing feedback 19): "Size limits" and "DNSSEC" moved to the new sub-page
+  `networking/dns-dnssec` (research in `research/dns-dnssec.md`). The parent keeps a short
+  plain-words summary and links there. SizeBudget and DnssecChain moved to
+  `src/components/diagrams/dns-dnssec/`. Interview question 4 (UDP or TCP) and 5 (DNSSEC) moved;
+  a new question 4 on round-robin imbalance replaces them.
+- Min read 63 → 63 for the parent (12,169 words, 158 code lines) after the move; the sub-page reads
+  in 29 min. No sim or example numbers changed; examples re-run 2026-12-01 on Python 3.13.18 and
+  Node 22.23.5 with the same output (the resilient resolver's first step now prints 403 ms).
+
+## Fresher read (2026-12-01)
+
+Read top to bottom as a final-year student. Stumbles found and fixed: "serve-stale" in the Part 2
+map table before its section (reworded in plain words); "health check" in the load-balancing map
+before its definition (glossed in place); "TCP" in the big-answers summary (glossed); "fax number"
+in the negative-caching picture (now "email address"); outage scenario had a resolver fetching
+after the outage began (fetch times moved to 10:00-10:03, outage at 10:03:30); banned word "just"
+removed twice. Remaining list: empty.

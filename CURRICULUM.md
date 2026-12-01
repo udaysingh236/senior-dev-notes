@@ -42,7 +42,8 @@ function-calling-and-tools → eval-driven-development
 
 | # | Topic | Slug | Post # | Status |
 |---|---|---|---|---|
-| 1 | DNS | dns | 60 | published (2026-10-18) |
+| 1 | DNS | dns | 60 | published (2026-12-01) |
+| 1 | DNSSEC and big DNS answers | dns-dnssec | new | published (2026-12-01) |
 | 2 | TCP vs UDP | tcp-vs-udp | 59 | published (2026-10-18) |
 | 3 | TLS and encryption in transit | tls | 49, 51 | published (2026-10-18) |
 | 4 | HTTP/1.1 → HTTP/2 → HTTP/3 | http-evolution | 58 | planned |
