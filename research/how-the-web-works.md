@@ -327,3 +327,51 @@ those round trips, plus the few more needed because a new connection sends data 
 pieces, add up to most of a second, while the line's speed only affects the tiny time to push the
 bytes. So pages get faster by having fewer round trips or shorter ones: servers closer to users,
 reused connections, caches, and fewer files that wait on each other."
+
+## Reframe and split, 2026-12-01 (standing feedback 17-19)
+
+The page was 65 min and taught slow start, connection pools and head-of-line blocking in Part 2
+through ideas a fresher had not met yet. It is now two pages:
+
+- `how-the-web-works` (this page, 58 min): Part 1 opens with the post-office picture and a mapping
+  table, then the five steps; Part 2 has a map of where round trips come from, the set-up section
+  with a map of all handshake options taught from TCP + TLS 1.2 to 0-RTT (phone-call picture for
+  the TCP handshake, the key exchange as numbered steps, TLS 1.2 vs 1.3 side by side, three
+  confusions named), DNS cost as three cases, a short plain-words summary of the sub-page, the
+  waterfall with a decode table for preconnect / dns-prefetch / preload / 103, caches with a map,
+  a fresh/stale/changed timeline and `immutable` vs `no-cache` side by side, and the CDN with a
+  branch-office picture, a mapping table and a step-by-step direct vs edge table.
+- `how-the-web-works-connections` (new sub-page, 38 min): slow start, BDP, loss (CUBIC vs Reno),
+  TLS records, idle reset, connection pools and partitioning, HTTP/1.1 vs 2 vs 3 and head-of-line
+  blocking. Research notes in `research/how-the-web-works-connections.md`. `SlowStartSim`,
+  `HolSim`, `CongestionWindow` and `ConnectionPools` moved with it; `waterfall-model.ts` now
+  defines its own `MSS` instead of importing it.
+
+No new facts on this page. The 690 / 320 ms CDN table is the same sum as before, now one row per
+step; `latency_budget.py` prints 692 / 322 ms because it adds size ÷ bandwidth (said on the page).
+
+### Fresher read (2026-12-01)
+
+Read top to bottom as a final-year student. Fixed: `preconnect` used in the Going-deeper question
+before it was explained (now a parenthetical); "window" used in the Part 2 map and the sub-page
+summary before it was defined on this page (now defined there in plain words); `crossorigin` in the
+hints table without a reason (now says fonts use a separate kind of connection); "content hash"
+without a definition; the handshake map naming QUIC and 0-RTT before they are taught (the map now
+says each name is explained below, in order); `by_hand` output explained as a paragraph (now a
+line-by-line table). Second read: list empty.
+
+### Reviewer fixes (2026-12-01, second pass)
+
+Waterfall numbers re-run headlessly from `waterfall-model.ts` (Node 22, type stripping): default
+first byte 540, render 990 (HTML + CSS; the model's `firstRender`), font 1,152 (font host 30 ms
+away: 990 + 40 DNS + 60 set-up + 32 request = 1,122 first byte, + 30 second round), API 1,760
+(1,190 + 40 + 300 + 150 + 80), all 1,782 (img8, the tail). HTTP/1.1: render 1,142, font 1,304,
+API 2,062, 11 connections (3 www + 6 img + 1 font + 1 api). HTTP/3: 840 / 972 / 1,460 / 1,482.
+Preconnect: 990 / 1,052 / 1,420 / 1,782. CDN: 360 / 522 / 760 / 760. Repeat: 650 / 650 / 1,082.
+The sim's HTML is 30 KB (Part 1's is 100 KB); the page now says so. Fixed: first render defined as
+HTML + CSS with the font swapping in; images named as the tail; the "75 ms costs 375 ms" line (rows
+are 55 ms apart) replaced by "1 ms of RTT costs 5 ms" shown on the 20 and 150 ms rows; "congestion"
+explained; a kitchen picture for caches; the critical path built up from one file, two files and a
+font host before the full page; repeated "beginners confuse" phrasing varied; resumption and the
+`crossorigin` trap each said once; DNS cases, the `immutable` vs `no-cache` table and the `by_hand`
+table turned into prose.

@@ -16,7 +16,7 @@
 // The model is deterministic: a 1 ms time step, no randomness.
 import { clear, layer, svg, text, token, formatMs } from '../../sim/svg';
 import type { SimFactory } from '../../sim/types';
-import { MSS } from './slowstart-model';
+const MSS = 1460; // bytes of payload per TCP packet
 
 type Host = 'www' | 'img' | 'fonts' | 'api';
 type Kind = 'html' | 'css' | 'js' | 'img' | 'font' | 'api';
