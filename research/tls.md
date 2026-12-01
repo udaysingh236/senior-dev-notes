@@ -356,3 +356,59 @@ Not changed, flagged for the owner: several sources and incidents on the page pr
 2013, Equifax/GAO 2018). They were kept because this rewrite was told to keep the existing
 incidents and sources; they conflict with the "no information older than 2020" rule and need a
 decision.
+
+## Reframe and split, 2026-12-01 (standing feedback 17-19)
+
+Split: certificate operations moved to a sub-page, `tls-in-production` (chain building, revocation,
+lifetimes and renewal, mTLS in a mesh, where TLS ends). Its notes are in
+`research/tls-in-production.md`. This page keeps Part 1, the handshake, the trusted-CA limit,
+forward secrecy and tickets, post-quantum, what an observer sees, 0-RTT, and the `verify=False`
+example. Min read 62 → 57; the sub-page reads in 34.
+
+Reframed per feedback 17:
+
+- Part 1 opens with a picture (a courier who opens every parcel) and a mapping table before the
+  eight steps; Mallory's three moves became a table; two confusions named out loud (the certificate
+  is not secret; the padlock does not mean honest).
+- Building blocks: each starts from a picture (lockbox, seal, rubber stamp, paint mixing, passport)
+  and names its confusion (encrypted is not tamper-proof; a hash is not encryption; signing is not
+  encrypting). Key exchange: paint picture with mapping table, then a "who knows what" state table
+  for the toy numbers (19^6 = 47,045,881 = 23 × 2,045,473 + 2, checked in Python).
+- Going deeper: the promise sentence now has a map table of where each qualifier breaks and where
+  it is covered. Record nonces: a state table for two swapped records.
+- Signature fix: Mallory's options as a scenario table from laziest to strongest; the old attack
+  table keeps only the two rows not covered there (replay, downgrade).
+- Forward secrecy: a map of the four keys first, then one setup (recording on Monday 7 December
+  2026, a leak in 2027) and three scenarios; tickets taught with a hotel-envelope picture and
+  mapping table; same theft under TLS 1.2 and TLS 1.3 side by side; nginx ticket config decoded.
+- Observer: padding shown on the two clinic pages with and without 16 KB buckets.
+- 0-RTT: tea-stall picture and mapping table; a two-server setup with four scenarios and cache
+  state; probability refresher before the counting; three defences in one table with a one-line
+  way to remember each; nginx early-data config decoded.
+- Build it yourself: the `verify=False` lines decoded in a table (Python defaults checked locally:
+  `create_default_context()` gives CERT_REQUIRED, check_hostname True, minimum TLS 1.2).
+
+New facts and sources (WebFetch, 2026-12-01):
+
+- nginx SSL module (https://nginx.org/en/docs/http/ngx_http_ssl_module.html): defaults
+  `ssl_session_tickets on`, `ssl_early_data off`, `ssl_protocols TLSv1.2 TLSv1.3` (since 1.23.4),
+  `ssl_verify_client off`, `ssl_stapling off`. `ssl_session_ticket_key`: file of 80 or 48 random
+  bytes (`openssl rand 80`); only the first key encrypts, others decrypt; needed to share keys
+  between servers; without it a random key is used (rotated automatically with a shared session
+  cache). Early data: "subject to replay attacks"; pass `$ssl_early_data` to the backend; OpenSSL's
+  anti-replay is disabled because it interferes with session resumption. `ssl_certificate`: primary
+  certificate first, then intermediates.
+- Dropped Valsorda's session-ticket post (2017, not famous history); RFC 8446 and Langley 2013
+  cover the point. Langley 2010 (Gmail CPU cost), Langley 2013, Miller 2014, BREACH 2013 and
+  DigiNotar 2011 are now labelled "kept as history" and are not used for current numbers.
+
+Broken link found, not fixed (another page): `traffic/proxy-lb-gateway.mdx` links to
+`/networking/tls/#where-tls-ends-inside-your-system`, a heading that no longer exists; the section
+is now "Choosing where TLS ends" on `/networking/tls-in-production/#choosing-where-tls-ends`.
+
+### Fresher read (2026-12-01)
+
+Read top to bottom as a final-year student. Fixed: the replay-copy count used a probability without
+a refresher (added, with the count in five numbered steps); a "never reached" cell in the record
+table was unclear (now says the connection is already closed); HAProxy named without saying what
+it is; two banned words. Open items: none.
