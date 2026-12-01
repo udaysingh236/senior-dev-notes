@@ -58,3 +58,14 @@ in the Going-deeper question before it was explained; "gets in the way of HTTP/2
 the `sysctl` decode without a definition; an unsourced claim in the `net.ipv4` row (removed); the
 Python snippet used `math` without importing it; the sim's 455 ms explained without the 5 ms of
 wire time worked out. Second read: list empty.
+
+### Reviewer fixes (2026-12-01, second pass)
+
+Fixed: the 151 / 17 ms measurement is now credited to the handshakes (the 577-byte response fit in
+one window); the HOL sim is described as set up but cold (window 10), with its defaults (12 x 30 KB,
+100 ms, 2% loss) and the 600 ms vs 2.1 s gap worked out (252 packets; 5 vs 3 rounds with no loss;
+one window that stops doubling after the first loss); `HolSim.astro` text no longer mentions
+handshakes; the slow-start sim's 100 Mbit/s line and request-start clock are stated before the sim;
+a sealed-envelope picture for TLS records; `crossorigin` kept once (pools section), 151 / 17 ms once,
+"first 14 KB" once in the body; partitioning now links to the main page's explanation instead of
+repeating it. The second check-yourself question was replaced by an initial-window question.

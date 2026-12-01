@@ -359,3 +359,19 @@ hints table without a reason (now says fonts use a separate kind of connection);
 without a definition; the handshake map naming QUIC and 0-RTT before they are taught (the map now
 says each name is explained below, in order); `by_hand` output explained as a paragraph (now a
 line-by-line table). Second read: list empty.
+
+### Reviewer fixes (2026-12-01, second pass)
+
+Waterfall numbers re-run headlessly from `waterfall-model.ts` (Node 22, type stripping): default
+first byte 540, render 990 (HTML + CSS; the model's `firstRender`), font 1,152 (font host 30 ms
+away: 990 + 40 DNS + 60 set-up + 32 request = 1,122 first byte, + 30 second round), API 1,760
+(1,190 + 40 + 300 + 150 + 80), all 1,782 (img8, the tail). HTTP/1.1: render 1,142, font 1,304,
+API 2,062, 11 connections (3 www + 6 img + 1 font + 1 api). HTTP/3: 840 / 972 / 1,460 / 1,482.
+Preconnect: 990 / 1,052 / 1,420 / 1,782. CDN: 360 / 522 / 760 / 760. Repeat: 650 / 650 / 1,082.
+The sim's HTML is 30 KB (Part 1's is 100 KB); the page now says so. Fixed: first render defined as
+HTML + CSS with the font swapping in; images named as the tail; the "75 ms costs 375 ms" line (rows
+are 55 ms apart) replaced by "1 ms of RTT costs 5 ms" shown on the 20 and 150 ms rows; "congestion"
+explained; a kitchen picture for caches; the critical path built up from one file, two files and a
+font host before the full page; repeated "beginners confuse" phrasing varied; resumption and the
+`crossorigin` trap each said once; DNS cases, the `immutable` vs `no-cache` table and the `by_hand`
+table turned into prose.
