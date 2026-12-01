@@ -1,0 +1,758 @@
+---
+title: DNSSEC and Big DNS Answers
+description: How a resolver can tell a real DNS answer from a forged one with DNSSEC signatures, why signed answers can grow too big for one UDP packet and move to TCP, and what signing costs when something goes wrong.
+tagline: How a resolver can tell a real DNS answer from a forged one, and why the proof makes some answers too big for one packet.
+difficulty: intermediate
+track: networking
+prerequisites: [dns]
+next: [tls, tcp-vs-udp, cdn-and-edge-caching]
+lastReviewed: 2026-12-01
+sidebar:
+  order: 1.5
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Figure from '../../../components/Figure.astro';
+import NextTopics from '../../../components/NextTopics.astro';
+import SignedAnswer from '../../../components/diagrams/dns-dnssec/SignedAnswer.astro';
+import SizeBudget from '../../../components/diagrams/dns-dnssec/SizeBudget.astro';
+import DnssecChain from '../../../components/diagrams/dns-dnssec/DnssecChain.astro';
+
+## The question
+
+Your laptop asks a resolver for the address of `shop.example.in` and gets back 192.0.2.10. The
+reply is a single small message that arrived over the internet. Nothing in it proves that it came
+from the shop's name server and not from someone who sent a fake reply faster. How does a resolver
+tell a real answer from a forged one?
+
+The short answer: with plain DNS, it mostly cannot. It only checks that the reply matches the
+question it asked, and an attacker can guess that. **DNSSEC** (DNS Security Extensions) adds a
+signature to every answer, made with a secret key that only the zone's owner holds. A resolver
+that checks signatures throws away any answer whose signature does not match. The price: signed
+answers are bigger, sometimes too big for the single packet DNS normally uses, and a mistake in
+signing makes the whole zone disappear for those resolvers.
+
+This page builds on [DNS](/networking/dns/): it assumes you know what a resolver, a record, a zone
+and a TTL are.
+
+## The idea in plain words
+
+Start with a picture. A letter arrives that says it is from your bank. Anyone can print a bank's
+logo, so the logo proves nothing. But this bank stamps every letter with a seal that only the bank
+owns. You check the seal against a sample the bank published in a booklet, and the booklet itself
+was issued by a government office whose stamp you already trust. A forger can copy the logo and
+even trace an old seal, but cannot make a fresh seal that matches what the letter now says.
+
+| In the picture | In DNSSEC |
+|---|---|
+| the letter | a DNS answer, such as "`shop.example.in` is 192.0.2.10" |
+| the bank's seal on it | a **signature** attached to the answer |
+| the bank's private seal | the zone owner's **private key**, which never leaves the owner |
+| the sample seal in the booklet | the zone's **public key**, published in DNS |
+| the government office vouching for the booklet | the parent zone (`.in`) vouching for the owner's public key |
+| you, checking the seal | a **validating resolver**: one that checks signatures |
+
+The picture breaks in one place. A real seal can be traced and copied onto a new letter. A DNSSEC
+signature cannot: it is worked out from the exact words of the answer, so a signature copied from
+one answer does not match any other answer.
+
+Now the same thing with Ravi's lookup from the [DNS page](/networking/dns/):
+
+1. **Ravi's resolver asks `ns1.example.in` for `shop.example.in`.** The question goes out as one
+   small packet.
+2. **An attacker is watching for this.** They know the resolver is about to ask, so they send a
+   flood of fake replies saying "`shop.example.in` is 203.0.113.66", their own server.
+3. **With plain DNS, a lucky fake wins.** If one fake reply matches the question closely enough
+   (the next section shows how) and arrives before the real one, the resolver believes it and
+   caches it. Every user of that resolver is sent to the attacker for the whole TTL.
+4. **With DNSSEC, every real answer carries a signature.** The owner's name server sends
+   "192.0.2.10" plus a signature made with the owner's private key.
+5. **A validating resolver checks the signature with the owner's public key.** The real answer's
+   signature matches. The fake answer either has no signature, or one copied from a real answer,
+   which does not match the address 203.0.113.66. The resolver throws it away.
+6. **To trust the public key, the resolver asks the parent.** The `.in` zone publishes a short
+   fingerprint of `example.in`'s key, signed with `.in`'s own key; the root does the same for
+   `.in`; and the root's key is built into the resolver. That chain is what makes a key
+   trustworthy.
+
+The figure shows step 5: two replies arrive, and only one survives the check.
+
+<Figure caption="A validating resolver checks every signature with the zone's public key. The genuine reply matches and is used; the forged reply, carrying a signature copied from a real one, does not match its address and is thrown away.">
+  <SignedAnswer />
+</Figure>
+
+### One lookup, three situations
+
+Fix the setup: Ravi's resolver asks for `shop.example.in`. Run three situations through two kinds
+of resolver, one that checks signatures and one that does not:
+
+| Situation | Plain resolver | Validating resolver |
+|---|---|---|
+| Only the genuine reply arrives, correctly signed | uses 192.0.2.10 | checks the signature, uses 192.0.2.10 |
+| A forged reply arrives first | believes it and caches 203.0.113.66 | the signature does not match: throws it away and waits for the real one |
+| The owner signs badly by mistake: the signature does not match the real address | uses 192.0.2.10 | cannot trust any answer: returns SERVFAIL, so the name stops working |
+
+What to notice: DNSSEC protects you in the second row and hurts you in the third. A plain resolver
+never notices a signing mistake; a validating one turns it into an outage.
+
+:::caution[One thing beginners often confuse]
+DNSSEC does not encrypt anything. Anyone on the network can still read which names you look up.
+It proves that an answer is genuine and unchanged. Hiding your lookups is a different job, done by
+encrypted DNS (DNS over HTTPS or over TLS), which Part 2 compares at the end.
+:::
+
+### Why signatures make answers big
+
+A signature is extra data, dozens to hundreds of bytes, and the keys are published as records too.
+Most DNS answers travel as one small packet with a size limit, so a signed answer can grow past
+that limit. When it does, the server says "too big" and the resolver asks again over a slower
+connection-based channel, TCP. Part 2 measures exactly where that line is.
+
+## The building blocks
+
+### Matching a reply to its question
+
+**What it is.** A resolver accepts a reply only if it matches the question it sent in three ways:
+the same question, the same **query ID**, and the same **source port**.
+
+**Why it exists.** A resolver has many questions in flight at once, and stray or delayed packets
+arrive all the time. It needs a way to pair each reply with its question.
+
+**Example.** The resolver sends "`shop.example.in`, type A" with query ID 41,207 from port 53,118.
+A reply carrying ID 41,207, sent back to port 53,118, about `shop.example.in`, is accepted. A
+reply with ID 41,208 is ignored.
+
+**The technical version.** The query ID is a random 16-bit number. A **bit** is a single 0 or 1,
+and 16 bits give 2<sup>16</sup> = 2 × 2 × … (sixteen times) = 65,536 possible values, from 0 to
+65,535. A **port** is the number that tells a machine which program a packet is for; a resolver
+picks a random one from roughly 60,000 for each question. Nothing else in a plain reply proves
+where it came from.
+
+### Cache poisoning
+
+**What it is.** **Cache poisoning** is getting a forged answer into a resolver's cache.
+
+**Why it matters.** One forged answer, once cached, is handed to every user of that resolver for
+the whole TTL. The attacker fools thousands of people with one success.
+
+**Example.** To forge a reply, an attacker must guess the query ID and the port. That is
+65,536 IDs × 60,000 ports = 3,932,160,000 combinations, about 3.9 billion. One guess in 3.9 billion
+sounds hopeless. Three facts make it work:
+
+1. **The attacker can start the race whenever they like.** They ask the resolver itself for names
+   nobody has asked before, such as `x7f2.example.in`, then `q81a.example.in`. None is cached, so
+   each one makes the resolver send a fresh question to `example.in`'s name server.
+2. **Each race has a window.** Between the resolver's question and the real reply there are tens of
+   milliseconds. In that window the attacker fires a burst of forged replies, say 10,000, each with
+   a different guess.
+3. **Losing a race costs nothing.** The attacker starts the next one with the next made-up name.
+
+Work it through with those numbers. One race with 10,000 guesses wins with a chance of
+10,000 ÷ 3,932,160,000, about 1 in 393,000. Run 1,000,000 races, one made-up name each, and the
+attacker expects about 1,000,000 ÷ 393,000 ≈ 2.5 wins. A made-up name is worthless on its own, so
+the forged reply also carries extra records about the zone, for example "the name servers for
+`example.in` are at 203.0.113.66". A resolver that accepts the reply may keep that too, and then
+sends later questions for the whole zone to the attacker
+([RFC 5452](https://www.rfc-editor.org/rfc/rfc5452) describes the attack and these odds; resolvers
+now check such extra records more strictly, but the race itself remains).
+
+**The technical version.** Random IDs and random ports are the only protection plain DNS has, and
+both are guessable given enough packets. A signature is different: it cannot be guessed, because
+making one needs a secret the attacker does not have.
+
+### A key pair and a signature
+
+**What it is.** A **key pair** is two linked keys: a **private key** that its owner keeps secret,
+and a **public key** that anyone may have. A **signature** is a short block of data made from a
+message with the private key; anyone holding the public key can check that it matches the
+message.
+
+**Why it exists.** It lets the owner prove "I wrote exactly this" to people they have never met,
+without sharing the secret.
+
+**Example.** The owner signs `shop.example.in A 192.0.2.10` with the private key and gets a 64-byte
+signature. An attacker swaps the address for 203.0.113.66 and keeps the signature. The check with
+the public key now fails, because the signature was made for 192.0.2.10. Making a signature that
+passes for 203.0.113.66 needs the private key.
+
+**The technical version.** The maths comes in families. DNSSEC mostly uses **RSA** and **ECDSA**
+(elliptic curve). For the same strength, ECDSA's keys and signatures are much smaller: an ECDSA
+P-256 signature is 64 bytes, while an RSA-2048 signature is 2,048 bits, which is 2,048 ÷ 8 = 256
+bytes (a **byte** is 8 bits). The [TLS page](/networking/tls/) uses the same idea for websites.
+
+### A hash
+
+**What it is.** A **hash** is a short fingerprint of some data: the same data always gives the
+same fingerprint, and changing a single bit of the data changes the fingerprint completely.
+
+**Why it exists.** It lets you check that a large piece of data is exactly the one you expected by
+comparing a short value, and the fingerprint cannot be turned back into the data.
+
+**Example.** The root zone's main public key is 260 bytes long. Its SHA-256 hash is 32 bytes,
+written as 64 hexadecimal characters (each character stands for 4 bits): `683D2D0A…FB2B16`. Flip
+one bit of the key and the hash becomes `0CABE29B…D2DDC8`, nothing like the first. Build it
+yourself, below, reproduces both.
+
+**The technical version.** DNSSEC uses SHA-256 so that a parent zone can vouch for a child's key
+by publishing only the key's hash, in a record called **DS** (delegation signer).
+
+:::tip[If you stop here]
+- Plain DNS believes any reply that matches the question's random ID and port, and an attacker
+  can guess those: one forged reply poisons a resolver's cache for the whole TTL.
+- **DNSSEC** signs every answer with the zone owner's private key. A **validating resolver** checks
+  the signature with the public key and throws away anything that does not match.
+- The public key is trusted because the parent zone publishes its hash, signed with the parent's
+  own key, all the way up to the root, whose key is built into resolvers.
+- DNSSEC proves answers are genuine; it does not hide them.
+- It costs bigger answers, which can need TCP, and a signing mistake makes the zone vanish for
+  validating resolvers.
+:::
+
+## Going deeper
+
+Two facts from Part 1 pull against each other. Signatures make answers bigger, and DNS was built
+to send each answer as one small packet. Where exactly is the line, what happens past it, and why
+does a firewall that blocks TCP on port 53 break only some names? And the chain of trust has a
+sharp edge: on 5 May 2026 a signing mistake at the `.de` registry made `.de` names fail even for
+domains that had never signed anything. How can a zone you never signed fail its signature check?
+
+## The obvious fix, and why it breaks
+
+The first idea is usually: "encrypt DNS, then nobody can forge it." DNS over HTTPS (DoH,
+[RFC 8484](https://www.rfc-editor.org/rfc/rfc8484)) and DNS over TLS (DoT,
+[RFC 7858](https://www.rfc-editor.org/rfc/rfc7858)) do encrypt DNS, but only on one stretch: from
+your laptop to your resolver. The resolver still fetches answers from the root, `.in` and
+`ns1.example.in` over plain DNS in most of the world, and that is the stretch where cache
+poisoning happens. An encrypted channel to a poisoned resolver delivers the poisoned answer
+safely.
+
+The second idea is "make the ID longer". The message format fixes the ID at 16 bits, and every
+resolver and server in the world would have to change together. Signatures were added instead, as
+extra records that old software can ignore.
+
+## How it works, piece by piece
+
+The pieces, in the order a resolver meets them: how big an answer may be and what happens when it
+is too big; the records DNSSEC adds; walking the chain of trust; replacing keys; proving that a
+name does not exist; and what all of it costs.
+
+### How big a DNS answer may be
+
+Picture a letterbox. Letters that fit go straight through the slot. A parcel that does not fit is
+not cut into pieces: the postman leaves a note saying "too big, collect it at the counter", and
+you go and fetch it, which takes a trip.
+
+| In the picture | In DNS |
+|---|---|
+| the letterbox slot | the largest answer that may travel as one UDP packet |
+| a letter that fits | a normal answer, sent over **UDP** in one packet |
+| the note left behind | a reply with only the header and the **TC** (truncated) flag set |
+| collecting at the counter | asking the same question again over **TCP** |
+
+Two ways of sending are involved. A **packet** is one chunk of data sent across the network on its
+own, with a small header saying where it goes. **UDP** sends one packet and does nothing more: no
+connection, no confirmation, no resending. **TCP** first sets up a connection with a handshake (at
+least one extra round trip), then delivers any amount of data reliably and in order. DNS starts
+with UDP because one question and one answer usually fit in one packet each, so a lookup costs a
+single round trip. Both use port 53. (The [TCP vs UDP](/networking/tcp-vs-udp/) page goes deeper.)
+
+**Why there is a limit at all.** Every network link has a largest packet it can carry: 1,500
+bytes on Ethernet, less over tunnels and VPNs. A larger packet is split into IP **fragments** that
+travel separately and are put back together at the end. Lose one fragment and the whole answer is
+lost. Only the first fragment carries the port numbers, so many firewalls drop the rest, and an
+attacker who times it right can slip in a forged later fragment. So DNS keeps UDP answers small
+enough never to be split.
+
+**Where the line is.** The original standard ([RFC 1035](https://www.rfc-editor.org/rfc/rfc1035))
+capped UDP answers at 512 bytes. Later an extension, **EDNS(0)**
+([RFC 6891](https://www.rfc-editor.org/rfc/rfc6891)), let a question carry extra options, the main
+one being "I can accept a bigger UDP answer". `dig` prints those options as
+`; EDNS: version: 0, flags: do; udp: 1232`: here `udp: 1232` says the client accepts UDP answers
+up to 1,232 bytes, and `do` asks for DNSSEC signatures. The options travel in a small
+pseudo-record called OPT, which is never cached.
+
+Since [DNS Flag Day 2020](https://www.dnsflagday.net/2020/), a change that the makers of the major
+DNS software agreed to ship together, resolvers advertise 1,232 bytes. The number comes from IPv6:
+every IPv6 link must carry packets of at least 1,280 bytes. Take away the 40-byte IPv6 header and
+the 8-byte UDP header, and 1,280 − 40 − 8 = 1,232 bytes are left for the DNS message, so it never
+needs fragmenting.
+
+**Same answer, two limits.** Take a signed answer of 900 bytes and send it with each setting:
+
+| | Client says "512" (no EDNS) | Client says "1,232" |
+|---|---|---|
+| Does 900 bytes fit? | no | yes |
+| What the server sends | a header with TC set | the full answer over UDP |
+| Round trips for the client | one UDP, then a TCP handshake and the TCP question | one |
+
+**Scenarios on one setup.** Our toy name server from the DNS page holds a normal address record and
+a deliberately large text record of 12 long strings. The client advertises 1,232 bytes:
+
+| Question | Answer size | What happens |
+|---|---|---|
+| `api` (one A record) | 76 bytes | fits: one UDP reply, done |
+| `big` (12 TXT strings) | 2,835 bytes | too big: a 39-byte UDP reply with TC set, then the full answer over TCP |
+
+The figure is a ruler of real answer sizes, with the two UDP limits drawn on it. The key records
+in it are explained in the next section; for now, read only the sizes:
+
+<Figure caption="Answer sizes against the two UDP limits. Plain address records are tiny; signed key sets with RSA keys cross 1,232 bytes, especially during a key rollover when two keys are published; long TXT records cross it by far. Everything right of the red line needs TCP.">
+  <SizeBudget />
+</Figure>
+
+The A record and the toy TXT record are our own measurements; the key-set sizes are from APNIC,
+the internet address registry for the Asia-Pacific region
+([Huston, 2021](https://labs.apnic.net/presentations/store/2021-11-25-rsa4096.pdf)). What pushes
+real answers past the line is mostly DNSSEC: key sets with RSA keys, and above all two keys
+published together while one replaces the other.
+
+TCP is not optional. [RFC 9210](https://www.rfc-editor.org/rfc/rfc9210) (2022) requires every
+resolver and server to support it and every network to allow it. A firewall that blocks TCP
+port 53 breaks only the big answers, typically DNSSEC-signed ones and domains with many long TXT
+records, which makes it one of the more confusing partial outages.
+
+:::note[One sentence to remember]
+Up to 1,232 bytes, a DNS answer is one UDP packet; past it, the answer comes back as "too big" and
+costs a TCP round trip, so keep the names your clients look up small.
+:::
+
+### The records DNSSEC adds
+
+DNSSEC adds three record types to a zone. Each answers one question a validating resolver has:
+
+| Record | Holds | Answers the question |
+|---|---|---|
+| **DNSKEY** | the zone's public key | "which key do I check signatures with?" |
+| **RRSIG** | a signature over one record set | "was this record set signed by that key, unchanged?" |
+| **DS** (in the parent zone) | the hash of the child zone's key | "is that key really the owner's?" |
+
+Most zones keep two keys in their DNSKEY set, with different jobs. The **key-signing key** (KSK)
+signs only the zone's DNSKEY set, and it is the key the parent's DS points to. The
+**zone-signing key** (ZSK) signs every other record set in the zone. The split exists so that the
+ZSK, which is used all the time, can be replaced without involving the parent. Every DNSKEY record
+carries a flags number that says which kind it is: 257 marks a key-signing key, 256 a zone-signing
+key ([RFC 4034](https://www.rfc-editor.org/rfc/rfc4034), section 2.1).
+
+A signed answer arrives as the record set plus its RRSIG. Here is one, printed by `dig`
+(illustrative, with the signature shortened):
+
+```text title="a signed answer (illustrative, in dig's format, signature shortened)"
+shop.example.in.  300  IN  A      192.0.2.10
+shop.example.in.  300  IN  RRSIG  A 13 3 300 20261106000000 20261023000000 41520 example.in. Mg5r...
+```
+
+Read the RRSIG line field by field
+([RFC 4034](https://www.rfc-editor.org/rfc/rfc4034), section 3):
+
+| Field | Value | Meaning |
+|---|---|---|
+| type covered | `A` | this signature covers the A record set of this name |
+| algorithm | `13` | ECDSA with the P-256 curve and SHA-256 |
+| labels | `3` | the name has three labels: `shop`, `example`, `in` |
+| original TTL | `300` | the TTL when signed, so a resolver can check the TTL was not raised on the way |
+| expiration | `20261106000000` | valid until 6 November 2026, 00:00 UTC |
+| inception | `20261023000000` | valid from 23 October 2026 |
+| key tag | `41520` | a short number naming which DNSKEY made it |
+| signer | `example.in.` | the zone whose key signed it |
+| signature | `Mg5r...` | the 64 bytes themselves, written in base64 (a way of writing bytes as letters and digits) |
+
+The two dates matter in practice: a signature has a lifetime, so a zone must be signed again
+before its signatures expire, or every validating resolver starts answering SERVFAIL.
+
+### Walking the chain of trust
+
+A validating resolver that has a signed answer and the zone's DNSKEY still has one doubt: whoever
+can forge an A record could forge a DNSKEY too. So it checks the key against the parent, and the
+parent's key against its parent, up to the root:
+
+<Figure caption="Each parent publishes a hash of its child's key, and each zone signs its own records. A validating resolver checks every link from the root down; if any link fails, it answers SERVFAIL rather than an answer it cannot verify.">
+  <DnssecChain />
+</Figure>
+
+Read the figure from the top. The root's key is the **trust anchor**: built into every validating
+resolver, not looked up. The root signs a DS record for `.in`, the hash of `.in`'s key. The
+resolver fetches `.in`'s DNSKEY, hashes it, and compares. If the hashes match, `.in`'s key is
+trusted, and `.in`'s signature on the DS for `example.in` can be checked, and so on down to the
+RRSIG on `shop`'s address.
+
+The check at each link is a hash comparison, and you can run it yourself on the real root key.
+The DS digest is SHA-256 over two things joined together: the zone's name in DNS's binary form, and
+the DNSKEY record's data ([RFC 4034](https://www.rfc-editor.org/rfc/rfc4034), section 5.1.4). The
+root's own key is published with its digest in IANA's trust anchor file, so the snippet checks
+that the published root key really matches its published hash
+([IANA root anchors](https://data.iana.org/root-anchors/root-anchors.xml), read December 2026):
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="check_ds.py"
+# runnable version: examples/dns-dnssec/python/check_ds.py
+FLAGS, PROTOCOL, ALGORITHM = 257, 3, 8  # 257 = a key-signing key; protocol is always 3; 8 = RSA/SHA-256
+
+
+def dnskey_data(public_key: bytes) -> bytes:
+    """The DNSKEY record's data as it travels: flags (2 bytes), protocol (1), algorithm (1), key."""
+    return FLAGS.to_bytes(2, "big") + bytes([PROTOCOL, ALGORITHM]) + public_key
+
+
+def ds_digest(owner_wire: bytes, public_key: bytes) -> str:
+    """What the parent publishes in the DS record: SHA-256 of the owner name plus the key data."""
+    return hashlib.sha256(owner_wire + dnskey_data(public_key)).hexdigest().upper()
+
+
+def main() -> None:
+    root = b"\x00"  # the root's name on the wire: one empty label
+    print(f"key: {len(PUBLIC_KEY)} bytes, key tag {key_tag(dnskey_data(PUBLIC_KEY))}")
+    print(f"published DS : {PUBLISHED_DS}")
+    ours = ds_digest(root, PUBLIC_KEY)
+    print(f"computed     : {ours}  -> {'match: key trusted' if ours == PUBLISHED_DS else 'MISMATCH'}")
+
+    forged = bytearray(PUBLIC_KEY)
+    forged[100] ^= 0x01  # an attacker's key: change one bit of one byte
+    theirs = ds_digest(root, bytes(forged))
+    print(f"one bit off  : {theirs}  -> {'match' if theirs == PUBLISHED_DS else 'MISMATCH: key rejected'}")
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="check-ds.mjs"
+// runnable version: examples/dns-dnssec/js/check-ds.mjs
+const [FLAGS, PROTOCOL, ALGORITHM] = [257, 3, 8]; // 257 = a key-signing key; protocol is always 3; 8 = RSA/SHA-256
+
+/** The DNSKEY record's data as it travels: flags (2 bytes), protocol (1), algorithm (1), key. */
+function dnskeyData(publicKey) {
+  const head = Buffer.alloc(4);
+  head.writeUInt16BE(FLAGS, 0);
+  head[2] = PROTOCOL;
+  head[3] = ALGORITHM;
+  return Buffer.concat([head, publicKey]);
+}
+
+/** What the parent publishes in the DS record: SHA-256 of the owner name plus the key data. */
+function dsDigest(ownerWire, publicKey) {
+  return createHash('sha256').update(Buffer.concat([ownerWire, dnskeyData(publicKey)])).digest('hex').toUpperCase();
+}
+
+const root = Buffer.from([0]); // the root's name on the wire: one empty label
+console.log(`key: ${PUBLIC_KEY.length} bytes, key tag ${keyTag(dnskeyData(PUBLIC_KEY))}`);
+console.log(`published DS : ${PUBLISHED_DS}`);
+const ours = dsDigest(root, PUBLIC_KEY);
+console.log(`computed     : ${ours}  -> ${ours === PUBLISHED_DS ? 'match: key trusted' : 'MISMATCH'}`);
+
+const forged = Buffer.from(PUBLIC_KEY);
+forged[100] ^= 0x01; // an attacker's key: change one bit of one byte
+const theirs = dsDigest(root, forged);
+console.log(`one bit off  : ${theirs}  -> ${theirs === PUBLISHED_DS ? 'match' : 'MISMATCH: key rejected'}`);
+```
+  </TabItem>
+</Tabs>
+
+```text title="python check_ds.py (output)"
+key: 260 bytes, key tag 38696
+published DS : 683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16
+computed     : 683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16  -> match: key trusted
+one bit off  : 0CABE29BE1A8E8BE1FB57E88A82A7246C3CF5E012C502B1D5746B4D774D2DDC8  -> MISMATCH: key rejected
+```
+
+The computed hash equals the one IANA publishes, so the key is the root's. Change one bit of the
+key, as a forger would have to, and the hash shares nothing with the published one. The full file
+also computes the **key tag**, 38696, the short number that RRSIG and DS records use to name this
+key. It is a simple checksum of the key data, not a security check: add up the bytes, counting
+every other byte as worth 256 times more, fold the part above 16 bits back in, and keep the last
+16 bits ([RFC 4034](https://www.rfc-editor.org/rfc/rfc4034), appendix B). Two keys can share a
+tag; the tag only tells the resolver which key to try first. (The root's key uses algorithm 8,
+RSA, which is why it is 260 bytes.)
+
+**When a link breaks.** Keep the chain root → `.in` → `example.in` fixed and break one thing at a
+time. The last column is what users of a validating resolver get for `shop.example.in`:
+
+| Situation | Which check fails | Result |
+|---|---|---|
+| Every link matches | none | the address, marked as checked |
+| `example.in` is not signed, and `.in` serves a signed proof that it has no DS | none: the proof checks out, so the resolver knows the zone is unsigned | the address, unchecked, as with plain DNS |
+| You replaced `example.in`'s KSK but left the old DS at `.in` | the hash of the new key does not match the DS | SERVFAIL for every name in `example.in` |
+| `.in`'s own signatures are broken | every check below `.in`, including the "no DS" proofs | SERVFAIL for every `.in` name, signed or not |
+
+What to notice: a break hurts everything below it. The last row is the `.de` outage described
+under "What it costs".
+
+The root's key itself was replaced recently: the key above, KSK-2024, has signed the root's key
+set since 11 October 2026 ([ICANN](https://www.icann.org/resources/pages/ksk-rollover-en)).
+
+:::note[One sentence to remember]
+Each zone signs its own records, each parent publishes a hash of its child's key, and a validating
+resolver checks every link from the root down, answering SERVFAIL if one fails.
+:::
+
+### Replacing keys: the rollover
+
+Keys are replaced from time to time, a **key rollover**. The danger is caches. Two things sit in
+resolver caches for a while: the zone's DNSKEY set, for one DNSKEY TTL, and records with their
+signatures, each for its own TTL. At no moment may a cache hold a signature whose key it cannot
+find.
+
+**One setup, step by step.** `example.in` replaces its ZSK, old key A with new key B. Its DNSKEY
+set has a TTL of 3,600 s (one hour), and the longest TTL of any record in the zone is 86,400 s (one
+day, on its MX records). The steps follow [RFC 6781](https://www.rfc-editor.org/rfc/rfc6781)
+(section 4.1.1.1):
+
+| When | Step | DNSKEY set | Records signed with | Why it waits this long |
+|---|---|---|---|---|
+| Monday 09:00 | publish B next to A | A and B | A | nothing is signed with B yet, so it is safe at once |
+| Monday 10:00 | start signing with B | A and B | B | one DNSKEY TTL, 3,600 s, after 09:00: every cached key set now includes B |
+| Tuesday 10:00 | remove A | B | B | one longest record TTL, 86,400 s = 24 hours, after 10:00: no cache still holds a record signed with A |
+
+Skip the first wait and a resolver holding the old key set (A only) gets a record signed with B: it
+cannot find B and answers SERVFAIL. Skip the second and a resolver holding an MX record signed with
+A fetches a fresh key set with no A in it: SERVFAIL again. The two keys published together between
+Monday 09:00 and Tuesday 10:00 are why rollovers make answers bigger, the 1,755-byte bar in the
+size figure.
+
+Replacing the KSK adds the parent. Its DS must change too, through your **registrar** (the company
+you bought the domain from, which passes it on to the registry), and the parent's DS has its own
+TTL, often a day: that is how long a DS mistake lives in caches.
+
+### Proving that a name does not exist
+
+The [DNS page](/networking/dns/) showed that "no such name" (NXDOMAIN) is cached. A signed zone has
+to sign that "no" too, or an attacker could forge it and make any name vanish. But a signature
+covers data, and a name that does not exist has no data.
+
+**The trick: sign the gaps.** A signed zone sorts its names and publishes a record for each gap
+between neighbours, called **NSEC** (next secure). A zone holding `alpha`, `gamma` and `zulu`
+publishes `alpha NSEC gamma` ("there is nothing between `alpha` and `gamma`") and `gamma NSEC zulu`,
+each signed like any other record. A question about `beta` gets `alpha NSEC gamma` back as its
+signed proof of NXDOMAIN. (A variant, NSEC3, hashes the names first, so the proofs do not list the
+zone's names in the clear.)
+
+**One proof covers a range.** A resolver may reuse a cached proof for any name it covers
+([RFC 8198](https://www.rfc-editor.org/rfc/rfc8198); BIND and Unbound both support it). Run it on
+one setup: the resolver has cached `alpha NSEC gamma` with a 300-second lifetime.
+
+| Question | Resolver's answer | Did it ask the zone? |
+|---|---|---|
+| `beta` | NXDOMAIN, from the cached proof | no |
+| `delta` | NXDOMAIN, from the same proof | no |
+| `fox` | NXDOMAIN, from the same proof | no |
+| `beta`, a minute after you create it | still NXDOMAIN until the proof's 300 s run out | no |
+
+The last row is the surprise: create `beta`, and a resolver holding that proof can deny it to
+users who never asked for it before, until the proof expires.
+
+### What it costs
+
+DNSSEC protects only users whose resolver validates: in 2025 about 36% of users sat behind
+validating resolvers, while only about 7% of domains were signed, with a DS record at their parent
+([CircleID, citing APNIC, February 2026](https://circleid.com/posts/dnssec-doesnt-need-a-better-story-it-needs-a-better-tuesday)).
+For those it does protect, it costs four things.
+
+- **Bigger answers.** Every answer carries signatures: 256 bytes each with RSA-2048, 64 with ECDSA
+  P-256. With RSA keys, key-set answers cross the 1,232-byte line and need TCP.
+- **More lookups on a cold cache** (one that has nothing saved yet). The resolver must also fetch
+  DNSKEY and DS records for every zone on the way down. They cache well, so the cost lands on cold
+  caches and rarely used zones.
+- **It fails closed.** A wrong signature anywhere in the chain makes the name disappear for every
+  validating resolver's users, while every server is up. On 5 May 2026 DENIC, the `.de` registry,
+  rolled its signing key with a new system. That system generated a different key on each of three
+  **hardware security modules** (locked devices that hold private keys and sign without letting
+  them out) but published only one of the keys. Signatures made with the other two could not be
+  checked. Validating resolvers returned SERVFAIL for `.de` names, including unsigned domains:
+  for those, `.de` serves a signed proof that no DS record exists, an NSEC-style "no" like the
+  ones above, and those signatures failed too. That answers the question that opened Part 2. The
+  failure grew for about three hours as cached answers expired, until operators such as
+  Cloudflare switched validation off for `.de`
+  ([DENIC](https://blog.denic.de/en/analysis-of-the-dns-outage-on-5-may-2026/),
+  [Cloudflare](https://blog.cloudflare.com/de-tld-outage-dnssec/)).
+- **Validation itself can be attacked.** In the KeyTrap flaw, patched in February 2024, one
+  crafted zone with many keys and signatures made validating resolvers try every combination and
+  stall ([ISC advisory](https://kb.isc.org/docs/cve-2023-50387)).
+
+## Choosing: should you sign, and how
+
+| Choice | Pick | Why |
+|---|---|---|
+| Sign at all? | yes for names attackers would target (banking, login, mail), if your provider automates it | protects validating users from poisoning |
+| Algorithm | ECDSA P-256 (algorithm 13) | 64-byte signatures keep answers under 1,232 bytes |
+| Who signs | a DNS provider that automates signing and rollovers | most outages are missed re-signing or rollover steps |
+| Two providers | only with a multi-signer setup: each provider signs with its own ZSK, and each publishes both providers' keys in its DNSKEY set ([RFC 8901](https://www.rfc-editor.org/rfc/rfc8901)) | a resolver may get the key set from one provider and a signature from the other, so both keys must be in every copy |
+| DS changes | treat as a migration: one DS TTL of lead time | the parent's DS TTL is how long a mistake lives |
+
+**DNSSEC and its neighbours.** Three things are often lumped together. Now that DNSSEC is clear,
+here is how they differ:
+
+| | DNSSEC | DNS over HTTPS / TLS | TLS for the website |
+|---|---|---|---|
+| Protects | the answer: genuine and unchanged | the stretch from you to your resolver: nobody on it can read or change your questions | the connection to the website itself |
+| Stops cache poisoning between resolver and name server? | yes | no | no, but a forged address still fails the website's certificate check |
+| Hides which names you look up? | no | yes, from the network (not from the resolver) | no |
+
+One line to remember each: DNSSEC proves **what** the answer is; encrypted DNS hides **that** you
+asked; TLS proves **who** you ended up talking to.
+
+## Build it yourself
+
+Two small programs, standard library only. The DS check is in the chain-of-trust section above.
+The second asks the toy name server from the [DNS page's examples](/networking/dns/#build-it-yourself)
+for a small and a large answer, and falls back to TCP when the UDP reply comes back truncated:
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="big_answers.py"
+# runnable version: examples/dns-dnssec/python/big_answers.py
+def ask(name: str, rtype: str) -> tuple[w.Message, str]:
+    """UDP first; if the answer comes back truncated, the same question again over TCP."""
+    _, query = w.build_query(name, rtype, edns=1232)  # "I accept UDP answers up to 1,232 bytes"
+    reply = w.parse_message(w.ask_udp(*SERVER, query))
+    if not reply.tc:
+        return reply, "UDP"
+    print(f"  UDP reply: {reply.size} bytes, TC=1, {len(reply.answer)} records (header and question only)")
+    return w.parse_message(w.ask_tcp(*SERVER, query)), "TCP"
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="big-answers.mjs"
+// runnable version: examples/dns-dnssec/js/big-answers.mjs
+async function ask(name, type) {
+  const { query } = w.buildQuery(name, type, { edns: 1232 }); // "I accept UDP answers up to 1,232 bytes"
+  const reply = w.parseMessage(await w.askUdp(...SERVER, query));
+  if (!reply.tc) return [reply, 'UDP'];
+  console.log(`  UDP reply: ${reply.size} bytes, TC=1, ${reply.answer.length} records (header and question only)`);
+  return [w.parseMessage(await w.askTcp(...SERVER, query)), 'TCP'];
+}
+```
+  </TabItem>
+</Tabs>
+
+```text title="python big_answers.py (output)"
+A api.shop.example.test.
+  UDP answer: 76 bytes, 1 records
+TXT big.shop.example.test.
+  UDP reply: 39 bytes, TC=1, 0 records (header and question only)
+  TCP answer: 2835 bytes, 12 records
+```
+
+The small answer came back in one UDP packet. The big one came back as 39 bytes, the header and
+the question with TC set and no records, and the same question over TCP brought all 2,835 bytes.
+A real resolver does exactly this, and pays one extra round trip for the TCP handshake. Full code
+and run instructions:
+[`examples/dns-dnssec/`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/dns-dnssec).
+
+## Gotchas and war stories
+
+**Blocked TCP port 53.** The partial outage from the size section: only big answers fail. When only
+signed names break on one network, check its firewall first.
+
+**Expired signatures.** RRSIG records carry an expiration date. A zone whose signing job stopped
+keeps working until the signatures expire, then fails for every validating resolver at once.
+Monitor signature expiry, not only "does the name resolve".
+
+**A DS left behind.** Moving a signed zone to a provider that does not sign it, while the old DS
+stays at the parent, tells validating resolvers to expect signatures that never come: SERVFAIL.
+Remove or replace the DS first, and wait one DS TTL.
+
+:::danger[A half-managed DNSSEC setup is worse than none]
+Signing by hand, with rollovers on a calendar reminder, is how zones go dark: every row of the
+rollover table and every DS change is a step someone can forget. If you cannot automate them, do
+not sign.
+:::
+
+## Trade-offs and when not to use it
+
+- **Authenticity against availability.** DNSSEC stops forged answers for validating users and
+  turns any signing mistake into a total outage for them.
+- **Size against simplicity.** Signatures and keys push answers towards TCP; ECDSA keeps most of
+  them under the line, RSA often does not.
+- **Only half the path.** It protects only users whose resolver validates, about a third of them.
+
+When not to bother: names nobody would bother to forge. Signing them adds outage risk and protects
+little.
+
+## Interview corner
+
+1. **"Is DNS UDP or TCP?"** Both: UDP first, and TCP for answers above the 1,232 bytes most
+   resolvers advertise (the server sets TC). TCP support is mandatory.
+2. **"What does DNSSEC protect against, and what not?"** Forged answers and cache poisoning, for
+   validating users. Not privacy (that is DoH/DoT), not a compromised name server holding the key.
+3. **"How does a resolver trust a zone's key?"** The parent publishes its hash in a DS record and
+   signs it; the chain ends at the root key built into the resolver.
+4. **"Should we turn on DNSSEC?"** What it protects, what it costs (size, cold-cache lookups,
+   fail-closed outages), and the choices in the table above.
+
+## Check yourself
+
+<details>
+<summary>1. A signed answer is 1,100 bytes. A client advertises 1,232 bytes; another sends no EDNS option. What does each get?</summary>
+
+The first gets the full answer in one UDP packet, since 1,100 is under 1,232. The second is held to
+the original 512-byte limit, so it gets a header with TC set and must ask again over TCP.
+
+</details>
+
+<details>
+<summary>2. An attacker copies the RRSIG from a genuine answer for shop.example.in and attaches it to a forged address. Why does a validating resolver reject it?</summary>
+
+The signature was computed over the genuine record set, 192.0.2.10. Checked with the public key
+against the forged address, it does not match, and producing one that does needs the private key.
+
+</details>
+
+<details>
+<summary>3. Your zone was never signed. Its parent registry botches its own key rollover. Can your name fail?</summary>
+
+Yes, for validating resolvers. To answer for your unsigned zone, the parent serves a signed proof
+that no DS record exists for you. If the parent's signatures fail, that proof fails, and the
+resolver returns SERVFAIL. That is what happened under `.de` in May 2026.
+
+</details>
+
+<details>
+<summary>4. You create beta.example.in in a signed zone that already holds alpha and gamma. A user who never asked about beta gets NXDOMAIN. How?</summary>
+
+Their resolver had cached the signed proof `alpha NSEC gamma` from someone else's question and
+reused it for every name between `alpha` and `gamma`, including `beta`, until the proof expires.
+
+</details>
+
+## Recap
+
+- Plain DNS trusts any reply that matches a guessable 16-bit ID and port; one forged reply poisons a
+  cache for the whole TTL.
+- DNSSEC signs record sets (RRSIG) with the zone's key (DNSKEY); the parent vouches for the key with
+  a hash (DS), up to the root's built-in key.
+- Validating resolvers throw away answers that fail the check, and answer SERVFAIL when any link of
+  the chain fails, even for unsigned zones under a broken parent.
+- UDP answers stop at **1,232 bytes**; past that, TC and a retry over TCP. RSA key sets and
+  rollovers cross the line; ECDSA mostly does not.
+- Signed "no" answers (NSEC) cover ranges of names and can deny a name you have only now created.
+- Sign through a provider that automates rollovers, with ECDSA, and treat DS changes as migrations.
+
+## Where to go next
+
+<NextTopics items={[
+  { slug: 'tls', why: 'Signatures and certificates for the connection itself: how a browser knows it reached the real website.' },
+  { slug: 'tcp-vs-udp', why: 'Why DNS starts with UDP and what the TCP fallback costs in round trips.' },
+  { slug: 'cdn-and-edge-caching', why: 'Where signed, steered DNS answers send most web traffic.' },
+]} />
+
+## Further reading
+
+Standards are listed with the year of the version still in force; documentation pages are living
+documents, read in October to December 2026.
+
+**Specs & official docs**
+
+- [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035) (1987, still the core standard) — the message format and the original 512-byte UDP limit.
+- [RFC 4033, DNSSEC](https://www.rfc-editor.org/rfc/rfc4033) and [RFC 4034, DNSSEC records](https://www.rfc-editor.org/rfc/rfc4034) (2005) — the chain of trust, the RRSIG fields and the DS digest rule.
+- [RFC 5452, resilience against forged answers](https://www.rfc-editor.org/rfc/rfc5452) (2009) — how attackers trigger queries and the odds of a forged reply landing.
+- [RFC 6781, DNSSEC operational practices](https://www.rfc-editor.org/rfc/rfc6781) (2012) — the order and waiting times of a key rollover.
+- [RFC 8198, aggressive use of the validated cache](https://www.rfc-editor.org/rfc/rfc8198) (2017) — why one NSEC proof answers for a range of names.
+- [RFC 6891, EDNS(0)](https://www.rfc-editor.org/rfc/rfc6891) (2013), [DNS Flag Day 2020](https://www.dnsflagday.net/2020/) (2020) and [RFC 9210, DNS over TCP](https://www.rfc-editor.org/rfc/rfc9210) (2022) — size limits, 1,232 bytes and mandatory TCP.
+- [RFC 8901, multi-signer DNSSEC](https://www.rfc-editor.org/rfc/rfc8901) (2020) — signing one zone at two providers.
+- [RFC 8484, DNS over HTTPS](https://www.rfc-editor.org/rfc/rfc8484) (2018) and [RFC 7858, DNS over TLS](https://www.rfc-editor.org/rfc/rfc7858) (2016) — encrypting the path to the resolver.
+- [IANA root trust anchors](https://data.iana.org/root-anchors/root-anchors.xml) (current file, read December 2026) — the root key and DS digest used in the example.
+- [ICANN: root KSK rollover](https://www.icann.org/resources/pages/ksk-rollover-en) (2026) — the October 2026 change of the root key.
+
+**Research & engineering**
+
+- [APNIC: RSA-4096 and DNSSEC response sizes (2021)](https://labs.apnic.net/presentations/store/2021-11-25-rsa4096.pdf) — how big signed key sets get.
+- [CircleID on DNSSEC deployment (2026)](https://circleid.com/posts/dnssec-doesnt-need-a-better-story-it-needs-a-better-tuesday) — who validates and who signs.
+- [DENIC: the .de outage of 5 May 2026](https://blog.denic.de/en/analysis-of-the-dns-outage-on-5-may-2026/) and [Cloudflare's view of it (2026)](https://blog.cloudflare.com/de-tld-outage-dnssec/) — a signing failure at a top-level domain.
+- [ISC: KeyTrap, CVE-2023-50387 (2024)](https://kb.isc.org/docs/cve-2023-50387) — validation as an attack surface.
