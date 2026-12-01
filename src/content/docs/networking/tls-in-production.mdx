@@ -1,0 +1,834 @@
+---
+title: TLS in Production
+description: What happens to a TLS certificate after it is issued, explained with one bank certificate over its 47-day life. How clients check its chain, why cancelling it early rarely works, how to renew it every few weeks without outages, how services prove who they are to each other with mutual TLS, and where TLS ends inside your system.
+tagline: How a certificate is checked, renewed and replaced, why it so often breaks in code but not in the browser, and where your traffic is decrypted on its way in.
+difficulty: intermediate
+track: networking
+prerequisites: [tls, dns, how-the-web-works]
+next: [reverse-proxies, proxy-lb-gateway, cdn-and-edge-caching, secrets-management, encryption-at-rest]
+lastReviewed: 2026-12-01
+sidebar:
+  order: 4
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Figure from '../../../components/Figure.astro';
+import NextTopics from '../../../components/NextTopics.astro';
+import StepThrough from '../../../components/StepThrough.astro';
+import Lifecycle from '../../../components/diagrams/tls-in-production/Lifecycle.astro';
+import Chain from '../../../components/diagrams/tls-in-production/Chain.astro';
+import Lifetimes from '../../../components/diagrams/tls-in-production/Lifetimes.astro';
+import Termination from '../../../components/diagrams/tls-in-production/Termination.astro';
+import RenewalSim from '../../../components/sims/tls-in-production/RenewalSim.astro';
+
+## The question
+
+Your site opens fine in Chrome, but your Python service calling the same address fails with
+"unable to get local issuer certificate". A month later the site goes down on a Sunday because its
+certificate expired, although a renewal job runs every night. How can a certificate be fine in one
+place and broken in another, and how does a renewed certificate still expire?
+
+The short answer: a certificate is not a file you install once. It has a life. It is issued,
+copied to every machine that serves your site, checked by every client on every connection,
+replaced every few weeks, and occasionally cancelled. Each of those steps happens in a different
+place, run by different software, and most outages come from one place doing its step differently
+from the others: a browser that fills in a missing certificate your code does not, or a renewal
+that wrote a new file the web server never read.
+
+This page builds on [TLS and Encryption in Transit](/networking/tls/), which explains what a
+certificate, a certificate authority (CA), a trust store and a signature are. Here we follow a
+certificate through its working life.
+
+## The idea in plain words
+
+Start with a picture you already know: a passport. A passport is issued by a passport office, which
+the government authorised. It is valid until a date printed on it. If it is stolen, the government
+can cancel it, but that only helps if the officer at the border checks the list of cancelled
+passports. And you renew it before it runs out, not on the day it does.
+
+| In the passport picture | In TLS |
+|---|---|
+| The passport office checking who you are before issuing | The CA checking that you control the domain name |
+| The passport office, authorised by the government | An **intermediate** CA, whose certificate is signed by a **root** CA in the trust store |
+| Carrying the office's authorisation letter with your passport | The server sending the intermediate certificate along with its own |
+| The expiry date | The certificate's validity dates |
+| Reporting a stolen passport | **Revoking** a certificate |
+| The border checking the list of stolen passports | A client checking whether a certificate was revoked |
+| Renewing early | Renewing automatically, well before expiry |
+
+The picture breaks in one place that matters a lot: a passport lasts ten years, and a public TLS
+certificate will soon last 47 days. Everything a person does once a decade with a passport, a
+machine has to do eight times a year with a certificate.
+
+Now follow one certificate. The bank from the TLS page runs `bank.example.in` on two web servers,
+behind a load balancer, with a CDN (a content delivery network: servers around the world that serve
+your site close to users) in front. Its certificate is valid for 47 days.
+
+1. **Issued.** On day 0, a renewal program on the bank's server asks a CA for a certificate. The CA
+   first checks that the bank controls `bank.example.in`, by asking it to publish a random value
+   at an address only the owner of the name could change. Then it signs the certificate.
+2. **Installed with its chain.** The bank puts the certificate on its web servers, together with
+   the intermediate CA's certificate that signed it. Without the intermediate, some clients cannot
+   connect the bank's certificate to a root they trust.
+3. **Copied.** The same certificate is uploaded to the load balancer and the CDN, because each of
+   them also ends TLS connections for `bank.example.in`.
+4. **Checked, on every connection.** Every browser and every program that connects checks the
+   chain up to a root, the name, and the dates. Different clients do these checks slightly
+   differently, which is where "works in Chrome, fails in Python" comes from.
+5. **Renewed.** On day 31, two-thirds of the way through its life, with 16 days left, the renewal
+   program gets a new certificate. Every place that holds a copy must start serving the new one
+   before day 47.
+6. **Cancelled, sometimes.** If the private key leaks, the bank asks the CA to revoke the
+   certificate. Most clients never find out, so in practice the stolen key works until day 47.
+7. **Ended somewhere.** Inside the bank, the CDN and the load balancer decrypt the traffic. Whether
+   it is encrypted again on the way to the servers, and whether each hop checks the next one's
+   certificate, is a design choice. Between the bank's own services, both sides can show
+   certificates: that is **mutual TLS**.
+
+<Figure caption="A 47-day certificate is in use for 31 days; then renewal starts with 16 days left, and the new certificate must reach every copy, on the web servers, the CDN and the load balancer, before day 47.">
+  <Lifecycle />
+</Figure>
+
+The 16 days at the end are the part people misread, so here it is plainly. They are not spare time
+for the renewal program; when it works, it finishes in seconds. They are **the time a human has to
+notice and fix a renewal that broke**.
+
+## The building blocks
+
+Four ideas carry the rest of the page.
+
+### What is inside a certificate
+
+**What it is.** A certificate is a short structured record, and each field in it is one of the
+checks a client makes.
+
+**Why it exists.** A client meeting a server for the first time needs, in one small document, the
+names it may serve, the key it must sign with, the dates it is good for, and who vouches for all
+of that.
+
+**Example.** The bank's certificate, field by field:
+
+| Field | The bank's value | What a client checks |
+|---|---|---|
+| Subject Alternative Name (SAN) | `bank.example.in`, `*.bank.example.in` | The host you asked for is in this list. `*.bank.example.in` is a **wildcard**: any one name under `bank.example.in`, such as `www.bank.example.in` |
+| Public key | the bank's public key | The CertificateVerify signature from the handshake was made by its private half |
+| Issuer | the intermediate CA | Which certificate to look at next |
+| Validity | 1 October to 17 November 2026 | Today, by the client's clock, is between the two dates |
+| Serial number | a unique number from the CA | Used to revoke this one certificate |
+| Extensions | `CA:FALSE`, use: server authentication | This certificate may not sign other certificates, and may be used by a server |
+| Issuer's signature | a signature over a hash of every field above | Nobody changed any field |
+
+**The technical version.** The format is called X.509. The last field makes the certificate a
+signed statement: the issuer vouches that this key belongs to these names until that date. Add one
+name and the hash changes, so the signature fails.
+
+### A chain: leaf, intermediate, root
+
+**What it is.** A **chain** is the path of signatures from the server's own certificate, the
+**leaf**, through one or more intermediate CAs, up to a root that the client already trusts.
+
+**Why it exists.** A root's private key is the most valuable key a CA owns. If it leaked, every
+device on earth would need a software update to stop trusting it. So CAs keep root keys offline and
+use them rarely, to sign intermediates; the intermediates sign everyday certificates. A leaked
+intermediate key can be replaced without touching every device's trust store.
+
+**Example.** To check the bank's leaf, the client needs the intermediate's public key, which sits in
+the intermediate's certificate. To check *that*, it needs the root's public key, which is already in
+its trust store. Three certificates, two signatures to check. The root signs its own certificate,
+so its signature proves nothing; it is trusted only because it is already on the device.
+
+**The technical version.** The server sends the leaf and the intermediates. The root is never
+sent: a root that arrives over the network proves nothing, because anyone could send one.
+
+### Domain validation and ACME
+
+**What it is.** **Domain validation** is the CA's check that whoever asks for a certificate controls
+the name. **ACME** (Automatic Certificate Management Environment) is the protocol that lets a
+program do the asking and the proving with no human involved.
+
+**Why it exists.** Without the check, anyone could get a certificate for your name. Without
+automation, a certificate that lasts 47 days means a person renewing by hand many times a year,
+for every name, forever.
+
+**Example.** The bank's renewal program asks for `bank.example.in`. The CA answers with a random
+token, say `Xk2…`, and asks to find it at `http://bank.example.in/.well-known/acme-challenge/Xk2…`.
+The program writes the file, the CA fetches it, finds the token, and signs the certificate. That
+proof is called a **challenge**; the same proof can also be a DNS record or a special TLS response.
+
+Most certificates on the web are **domain-validated** (DV): this check of the name is the only
+check the CA made. Rarer kinds also check the company behind the name, but the browser's checks on
+the connection are the same for all of them.
+
+**The technical version.** ACME is [RFC 8555](https://www.rfc-editor.org/rfc/rfc8555); certbot, a
+popular renewal tool, and the renewal clients built into many web servers and proxies speak it to
+the CA.
+
+### Revocation
+
+**What it is.** To **revoke** a certificate is to declare it cancelled before its expiry date.
+
+**Why it exists.** If the private key leaks, whoever holds it can be the bank, for every client,
+until the certificate stops being accepted.
+
+**Example.** The bank finds out on 3 October that its key leaked. Its certificate is valid until
+17 November. That is 45 days (28 days left in October, plus 17), about six weeks, in which every
+client would have to learn that the certificate is no longer good.
+
+**The technical version.** The CA publishes the revocation, and the hard part is getting every
+client to look. Part 2 shows that most do not.
+
+:::tip[If you stop here]
+- A certificate has a life: issued after the CA checks you control the name, installed with its
+  intermediate, copied to every machine that ends TLS, checked by every client, and replaced every
+  few weeks.
+- The server must send its intermediate certificate. Browsers often fill in a missing one; your own
+  code usually does not, so "works in Chrome" proves nothing.
+- Cancelling a certificate early rarely reaches clients. The real limit on a stolen key is the
+  expiry date, which is why lifetimes are falling to 47 days.
+- Renewal must be automatic, and the time left after renewal starts is the time humans have to fix
+  it when it breaks.
+- Inside your system, every box that decrypts traffic is a choice: what it can read, and whether it
+  checks the next hop's certificate.
+:::
+
+## Going deeper
+
+Each step of that life fails in a way that looks like a different problem. A server that forgets
+one file breaks only your API clients. A key the CA has cancelled keeps working in every back-end
+program you own. A renewal job that succeeds every night can still let the site expire. And a mesh
+that "has mTLS everywhere" can accept a plain HTTP request from anything on the network. Why does
+each of these happen, and what do you check to catch it?
+
+## The obvious fix, and why it breaks
+
+The obvious way to avoid certificate trouble is to have less of it: buy the longest certificate a
+CA will sell, install it by hand, and put a reminder in the calendar a week before it expires. Many
+teams ran exactly that for years. Here is how it fails, for one certificate, as lifetimes shrink:
+
+| | 398-day certificate (allowed until March 2026) | 47-day certificate (the maximum from March 2029) |
+|---|---|---|
+| A stolen key keeps working for up to | 398 days, about 13 months (398 ÷ 30.4 days a month ≈ 13) | 47 days, under 7 weeks (47 ÷ 7 ≈ 6.7) |
+| Hand renewals a year, for each place it was copied | About 1 | About 8 (365 ÷ 47 ≈ 7.8) |
+| Time left when renewal starts at two-thirds | About 133 days (398 ÷ 3 ≈ 133) | About 16 days (47 ÷ 3 ≈ 16) |
+
+Read the table top to bottom. The long certificate makes a stolen key dangerous for a year, because,
+as the revocation section shows, cancelling it does not reach most clients. The short certificate
+fixes that, and makes hand renewal impossible, with about two weeks of slack. The calendar reminder breaks either way: it reminds one person about one copy. The answer is
+the opposite of the obvious fix: short certificates, renewed by machines, with alerts for the day
+the machines fail.
+
+## How it works, piece by piece
+
+Five mechanisms follow, in the order of the certificate's life: how a client builds the chain, how
+revocation is supposed to work and why it mostly does not, how short lifetimes and automatic renewal
+fail, mutual TLS between services, and where TLS ends inside your system.
+
+### Chain building, and why "works in my browser" proves nothing
+
+Start with a picture. A stranger comes to your door and hands you a letter from Priya saying "I
+know this person". You have never met Priya, so he also hands you a second letter, from your old
+teacher, saying "I know Priya". You trust your teacher, and you know her handwriting already, so
+you follow the letters up to her and let him in.
+
+| In the letters picture | In TLS |
+|---|---|
+| The stranger at the door | The server, with its leaf certificate |
+| Priya's letter about him | The leaf, signed by the intermediate |
+| Your teacher's letter about Priya | The intermediate's certificate, signed by the root |
+| Your teacher, whose handwriting you already know | A root already in your trust store |
+| The stranger carrying both letters | The server sending the leaf and the intermediate |
+
+The picture breaks in one place: you would recognise a forged letter only sometimes, while a forged
+signature fails every time. In TLS terms: a server sends its leaf and the intermediate CA
+certificates that signed it. The client must build a
+path from the leaf to a root already in its trust store, and then check every link.
+
+<Figure caption="The server sends the leaf and the intermediate. The root is already on the device. The client checks each signature upwards and trusts the leaf only if the path ends at a root it holds.">
+  <Chain />
+</Figure>
+
+For every certificate on the path the client checks the signature against the issuer's public key,
+the validity dates against its own clock, that issuers are marked as CAs and the leaf is allowed
+for server authentication, and finally that the leaf's Subject Alternative Names include the host
+it asked for. The trust store at the end of the path is the list of about 120 roots from the TLS
+page; Mozilla's copy is also the one curl and most Linux distributions use.
+
+The classic failure is a server that sends only its leaf: the stranger forgot Priya's letter.
+Here is the same server, missing its intermediate, met by four kinds of client. They disagree,
+because each fills the gap differently, like people who phone Priya, people who already have a copy
+of her letter, and people who shut the door:
+
+| Client | What it does about the missing intermediate | Result |
+|---|---|---|
+| Chrome | Downloads it from the web address in the leaf's **AIA** (Authority Information Access) field, which says where the issuer's certificate can be fetched | Connects |
+| Firefox | Already has it: it preloads every intermediate disclosed to the database of CAs that browsers share ([Mozilla, 2020](https://blog.mozilla.org/security/2020/11/13/preloading-intermediate-ca-certificates-into-firefox/)) | Connects |
+| Any browser that recently visited another site with the same intermediate | Often has it cached | Connects |
+| Python, Node, Go, Java, curl | Nothing | Fails: "unable to get local issuer certificate" |
+
+So the site opens in the browser, the developer's API call fails, and the bug is reported against
+the wrong side. The [Build it yourself section of the TLS page](/networking/tls/#build-it-yourself)
+reproduces it, and shows that the error for a missing intermediate is *identical* to the error for
+an impostor whose CA nobody trusts. That is why turning verification off to "fix" it is so
+dangerous: it fixes the impostor case too. To see what a server really sends, run
+`openssl s_client -connect host:443 -servername host -showcerts`, OpenSSL's command-line test
+client, and count the certificates it prints.
+
+On the server, the fix is usually one word in the configuration. Here is a typical nginx server
+block, using the files certbot writes:
+
+```nginx title="nginx.conf (serving a certificate)"
+server {
+    listen 443 ssl;
+    server_name bank.example.in;
+    ssl_certificate     /etc/letsencrypt/live/bank.example.in/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/bank.example.in/privkey.pem;
+}
+```
+
+| Line | What it means |
+|---|---|
+| `ssl_certificate …/fullchain.pem` | The certificates to send: the leaf first, then the intermediates. certbot also writes `cert.pem`, the leaf alone; pointing here at `cert.pem` is exactly the missing-intermediate bug |
+| `ssl_certificate_key …/privkey.pem` | The private key that signs CertificateVerify. It must stay secret, readable only by the server process |
+| `server_name bank.example.in` | Which site this block serves, matched against the SNI the client sent |
+
+The file names come from [certbot's documentation](https://eff-certbot.readthedocs.io/en/stable/using.html#where-are-my-certificates)
+and the order rule from the [nginx SSL module](https://nginx.org/en/docs/http/ngx_http_ssl_module.html)
+(both read December 2026).
+
+Paths can also have more than one answer. CAs **cross-sign**: an intermediate may be signed by both
+a new root and an old one, so old devices that lack the new root still find a path. When the old
+root expires, a client that picks the expired path fails even though a valid one exists. That is
+what happened to older versions of OpenSSL, the TLS library behind many Linux programs, when Let's
+Encrypt's old root expired in September 2021
+([Let's Encrypt](https://letsencrypt.org/docs/dst-root-ca-x3-expiration-september-2021/)).
+
+The sentence to remember: **check chains with the clients you actually ship, not with a browser.**
+
+### Revocation, which mostly does not work
+
+Several ways of revoking exist, each built as a fix for the one before. Here is
+the whole map first; then each one, from the oldest to the newest.
+
+| Way | In one line |
+|---|---|
+| CRL | The CA publishes a list of cancelled certificates |
+| OCSP | The client asks the CA about one certificate, while connecting |
+| OCSP stapling | The server asks the CA itself and attaches the answer |
+| Must-Staple | The certificate says "refuse me without an attached answer" |
+| CRLSets (Chrome) | The browser ships a short list of important revocations |
+| CRLite (Firefox) | The browser ships a compressed list of *every* revocation |
+| Short lifetimes | The certificate expires soon anyway |
+
+A **CRL** (certificate revocation list) is a signed list of revoked serial numbers. It is the
+obvious design, and it fails on size: lists get large, and clients download them rarely, if at all.
+
+**OCSP** (Online Certificate Status Protocol) fixes the size problem by asking the CA about one
+certificate at connection time. It adds a network round trip, tells the CA every site you visit,
+and fails often enough that browsers proceed when there is no answer. Carrying on as if the answer
+were "fine" is called **soft-fail**, and it is the fatal part:
+
+<StepThrough
+  title="OCSP soft-fail against the attacker it was meant to stop"
+  actors={[
+    { id: 'browser', label: 'Browser', kind: 'client' },
+    { id: 'attacker', label: 'Attacker', kind: 'server' },
+    { id: 'ocsp', label: 'CA (OCSP)', kind: 'server' },
+  ]}
+  steps={[
+    { from: 'attacker', to: 'browser', label: 'stolen cert', text: 'The attacker intercepts your connection and presents the bank\'s real certificate, signing with the stolen private key. The CA revoked that certificate yesterday. Every signature checks out.' },
+    { from: 'browser', to: 'ocsp', label: 'revoked?', text: 'The browser asks the CA. The request crosses the same network the attacker controls.' },
+    { from: 'attacker', to: 'attacker', label: 'drop it', text: 'The attacker drops the OCSP request.', tone: 'bad' },
+    { from: 'browser', to: 'browser', label: 'soft-fail', text: 'No answer could mean the CA is down, which happens, so the browser carries on as if the certificate were fine.', tone: 'bad' },
+  ]}
+  summary="Soft-fail revocation stops only attackers who cannot block traffic, and an attacker using a stolen key on your path can always block traffic. Hard-fail would turn every CA outage into an outage for every site it serves."
+/>
+
+**OCSP stapling** lets the server fetch a signed OCSP answer itself and attach ("staple") it to the
+handshake, so the client learns the status without asking the CA: no extra round trip, and the CA
+does not learn who visits. It does not help against a thief, though: the attacker holding a stolen
+key does not staple, and the client soft-fails as before.
+
+**Must-Staple** closes that gap: it is a mark in a certificate that says it is unusable without a
+stapled answer. Few sites turned on stapling, and fewer still asked for Must-Staple. Let's Encrypt, the largest CA, stopped accepting Must-Staple
+requests in May 2025 and shut its OCSP service down on 6 August 2025, keeping only CRLs
+([Let's Encrypt](https://letsencrypt.org/2024/12/05/ending-ocsp/)).
+
+So browsers moved the work to themselves. Chrome ships **CRLSets**, a curated list of revocations
+pushed with browser updates, aimed at emergencies rather than every revoked certificate
+([Langley, 2014, kept as history](https://www.imperialviolet.org/2014/04/29/revocationagain.html)). Firefox
+ships **CRLite**, a compressed encoding of every revocation of every certificate in the public logs
+of issued certificates, updated twice a day and checked locally. It is on for desktop users since
+Firefox 137, and Firefox 142 stopped making OCSP queries for domain-validated certificates
+([Mozilla, August 2025](https://hacks.mozilla.org/2025/08/crlite-fast-private-and-comprehensive-certificate-revocation-checking-in-firefox/)).
+
+Now run the bank's leak through all of that. The key leaked on 3 October, the CA revoked the
+certificate the same day, and on 4 October the attacker uses the stolen key against three kinds of
+client:
+
+| Client | Does it learn about the revocation? | The stolen key works until |
+|---|---|---|
+| Firefox on a desktop | Yes, from CRLite, within about half a day | 3 or 4 October |
+| Chrome | Only if this revocation was important enough to go into a CRLSet | Usually 17 November |
+| Your Python or Node service, or most HTTP client libraries | No: they check no revocation at all by default | 17 November |
+
+So for most clients, the only revocation that always works is **expiry**. That is the main reason
+lifetimes are being cut. Here is each way again, with one line to remember it:
+
+- **CRL:** a list nobody reads in time.
+- **OCSP:** a phone call the attacker can cut.
+- **Stapling:** proof the thief can leave out.
+- **Must-Staple:** the fix almost nobody adopted.
+- **CRLSets and CRLite:** the browser keeping its own list; your back-end code has nothing like it.
+- **Short lifetimes:** the only one that works for every client.
+
+### Lifetimes falling to 47 days, and what breaks
+
+In April 2025 the CA/Browser Forum, where CAs and browsers set the rules for public certificates,
+passed a schedule that cuts the maximum lifetime in steps
+([ballot SC-081v3](https://cabforum.org/2025/04/11/ballot-sc081v3-introduce-schedule-of-reducing-validity-and-data-reuse-periods/)):
+
+<Figure caption="The maximum lifetime of a public certificate falls from 398 days to 47 by March 2029. Let's Encrypt issues 90 days by default and plans 45 by 2028.">
+  <Lifetimes />
+</Figure>
+
+The same ballot shortens how long a CA may reuse a past domain validation, from the building
+blocks, to 10 days by 2029. With 10-day reuse, nearly every renewal must pass a fresh challenge, so
+the challenge path must work *every* time, not once a year.
+
+As of October 2026, Let's Encrypt issues 90-day certificates by default, moves to 64 days on
+10 February 2027 and 45 days in February 2028, and recommends renewing at about two-thirds of the
+lifetime, ideally when the CA's **ARI** (ACME Renewal Information) endpoint, an address the client
+can ask "when should I renew?", says so
+([Let's Encrypt](https://letsencrypt.org/2026/10/07/64-day-certs)). It also stopped sending expiry
+reminder emails in June 2025, so nobody outside your team will warn you.
+
+Renewal automation breaks for dull reasons: a firewall change blocks the challenge, a DNS access
+token expires, a server is rebuilt without the renewal job, the proxy is never reloaded. Here is
+one small setup, and what each kind of breakage does to it. A 47-day certificate is renewed at
+two-thirds of its life: 47 × 2 ÷ 3 ≈ 31, so on day 31, with 47 − 31 = 16 days left. An alert fires
+when a certificate has 14 days left without being renewed, which is day 33. A human needs 3 days
+to fix a broken renewal.
+
+| Scenario | What happens | Days the site serves an expired certificate |
+|---|---|---|
+| 1. Automation works | Renewed on day 31 | 0 |
+| 2. Automation breaks on day 31, alert on | Alert on day 33, fixed on day 36 (33 + 3), with 47 − 36 = 11 days to spare | 0 |
+| 3. Same break, no alert | Nobody notices until it expires on day 47 and users complain; fixed on day 50 (47 + 3) | 3 |
+| 4. Same break, a 6-day certificate | Renewal starts on day 4 (6 × 2 ÷ 3), with 2 days left. The alert fires at once, but the 3-day fix lands on day 7 (4 + 3), after expiry on day 6 | 1 |
+
+Scenario 2 is the system working: the window absorbs the break. Scenario 3 is the same break with
+nobody told. Scenario 4 shows the price of very short certificates: the window becomes shorter than
+the time a human needs.
+
+The sim runs the same rules for six certificates over two years, with breakages at random. Change
+the alert, the fix time and the lifetime, and watch amber bands (renewal overdue) turn red (expired):
+
+<RenewalSim />
+
+With the defaults, 47-day certificates, about one breakage per certificate per year, an alert at 14
+days left and three days to fix, the run issues 139 certificates, the automation breaks 9 times,
+and no certificate expires. Each break is a short amber band: renewal overdue, alert, fix, renewed
+with days to spare. Set the alert to 0 and the same 9 breaks cause 27 days with an expired
+certificate, because nothing tells a human until users do. Drag the lifetime to 6 days: the window
+is 2 days, a 3-day fix arrives after expiry, and the run has 12 days of outage with the alert on;
+it takes a 1-day fix to get back to zero.
+
+What breaks first when lifetimes fall is not ACME. It is every place a certificate was **copied by
+hand**: uploaded to a CDN or to a vendor's hardware box, pasted into a partner's allow-list,
+**pinned** in a mobile app (built into the app so it accepts only that one certificate), or imported
+into a Java keystore, the file Java programs read certificates from. Each of those is a hand
+renewal, many times a year. Find those places now, and make
+each one either automated or fetch its certificate from somewhere that is.
+
+:::caution[Monitor what is served, not what is stored]
+In 2013 (kept as history), Windows Azure Storage served expired HTTPS certificates in every region
+for about 11 and a half hours. The renewed certificates were already in the secret store, so expiry
+alerts on the store had gone quiet; the release that would deploy them had been delayed
+([InfoQ summary of Microsoft's post-mortem](https://www.infoq.com/news/2013/03/feb22_azure_outage)).
+Check certificates by connecting to every endpoint as a client would, from outside your network,
+and alert when one is past two-thirds of its lifetime.
+:::
+
+The sentence to remember: **alert on a renewal that is overdue, not only on a certificate that has
+expired.**
+
+### Mutual TLS in a service mesh
+
+In ordinary TLS, the server proves who it is and the client stays anonymous. That is right for a
+website, where the client is anyone. It is wrong between your own services, where the `payments`
+service needs to know *which* service is asking it to move money.
+
+Start with a picture: an office building. In ordinary TLS, the building has its licence on the wall
+and you walk in without showing anything. In **mutual TLS** (mTLS), the door also has a badge
+reader, and you must tap a staff badge the company issued.
+
+| In the office picture | In mutual TLS |
+|---|---|
+| The building's licence on the wall | The server's certificate |
+| Your staff badge | The client's certificate, naming the calling service |
+| The reader checking the badge was issued by the company | The server checking the client's certificate chains to your internal CA |
+| The list of floors your badge opens | Your authorization policy: which caller may do what |
+| A side door with no badge reader | A port that accepts plain HTTP, around the mTLS |
+
+The picture holds well, including its last row, which is where meshes go wrong below.
+
+**Why not a password in a header?** A password or token in a header can be copied and replayed from
+anywhere it leaks to. A client certificate cannot be replayed, because the client must also sign
+this handshake's transcript with the matching private key, exactly as the server does.
+
+**Example.** The `orders` service calls the `payments` service to charge ₹100. In ordinary TLS,
+`payments` proves itself and learns nothing about the caller. In mTLS, `payments` also asks for a
+certificate, `orders` sends one naming itself, signs the transcript with its private key, and
+`payments` now knows the charge came from `orders` and not from some other program on the network.
+
+**Technically**, the server adds a CertificateRequest message to its flight, and the client answers
+with its own Certificate and CertificateVerify. Same mechanism, both directions. Programs that call
+each other this way are often called **workloads**: a running service, or one copy of it.
+
+Running mTLS by hand means a certificate for every workload, renewed constantly. A **service mesh**,
+such as Istio or Linkerd, does that for you. It puts a small proxy, a **sidecar**, next to each
+workload; the sidecars make the mTLS connections and renew the certificates, and the workload talks
+plain HTTP to its own sidecar on the same machine.
+
+Each workload's certificate names it with a **SPIFFE ID**: a standard way of writing a workload's
+identity, shaped like a web address. It always starts `spiffe://`, then a **trust domain** (the name
+of the system that issues the certificates), then a path whose shape that system chooses.
+
+Istio, the most common mesh, runs on **Kubernetes**, so its paths use three Kubernetes words. Each
+gets one line:
+
+- **Kubernetes** is a system that runs your services on a fleet of machines: you tell it what to
+  run and how many copies, and it decides where.
+- A **pod** is the smallest thing Kubernetes runs: one copy of a service, with its sidecar beside it.
+- A **namespace** is a named group of services inside one Kubernetes cluster, such as `shop` for
+  everything the shop runs.
+- A **service account** is the identity a pod runs as, such as `orders`. It is what the certificate
+  names, so every copy of `orders` gets the same identity.
+
+So `spiffe://cluster.local/ns/shop/sa/orders` reads: trust domain `cluster.local`, namespace (`ns`)
+`shop`, service account (`sa`) `orders`. As of October 2026, Istio issues workload certificates for
+24 hours by default, from a key generated inside the pod
+([Istio security](https://istio.io/latest/docs/concepts/security/)).
+
+The example in Build it yourself runs without Kubernetes, so its IDs are shorter:
+`spiffe://shop.internal/orders` is trust domain `shop.internal` and path `/orders`. Both are valid
+SPIFFE IDs; only the path's shape differs.
+
+One thing beginners often confuse: **mTLS answers "who is calling?", not "may they do this?"** A
+valid certificate is a badge that opens the front door, not a list of floors. Here are four ways a
+mesh's mTLS is weaker than it looks, each a row from the picture:
+
+1. **Authenticated is not authorized.** "Any workload with a certificate from our CA may call
+   anything" is a policy, and usually the wrong one. The `mtls` example in Build it yourself
+   refuses a perfectly authenticated caller.
+2. **Permissive mode is a side door.** Istio's `PERMISSIVE` mode, the default, accepts both mTLS
+   and unencrypted traffic so services can migrate one at a time. Until a namespace is `STRICT`,
+   an attacker inside the network can skip mTLS entirely by speaking plain HTTP.
+3. **The application trusts a header.** The sidecar ends mTLS and talks plain HTTP to the app on
+   localhost (the same machine), passing the caller's identity in a header such as
+   `X-Forwarded-Client-Cert`. If the app's port is reachable around the sidecar, anyone can send
+   that header. Envoy, the proxy Istio uses as its sidecar, strips a client-supplied one by default
+   ([Envoy docs](https://envoyproxy.io/docs/envoy/latest/configuration/http/http_conn_man/headers));
+   make sure the app listens only on localhost.
+4. **The badge office becomes a hard dependency.** With 24-hour certificates, a mesh CA outage
+   longer than the remaining lifetime is an outage of every service that cannot renew, at once.
+   Monitor the CA like the database, not like a tool.
+
+The sentence to remember: **mTLS authenticates; your code still authorizes.**
+
+### Choosing where TLS ends
+
+A request may cross a CDN, a load balancer, an **API gateway** (a proxy that checks and routes API
+calls) and a sidecar before reaching your code, and each can decrypt it. Decrypting at a proxy is
+**TLS termination**, and where it happens decides who can read your traffic. There are four common
+choices; here is the map, then the picture:
+
+- **Edge only** ends TLS at the first box, the **edge**, and sends plain HTTP inside.
+- **Re-encrypt** ends it at the edge and opens a new TLS connection to the service.
+- **Passthrough** forwards the encrypted bytes untouched, so TLS ends at the service itself.
+- **Mesh mTLS** ends it at the edge and uses the sidecars' mutual TLS from there on.
+
+<Figure caption="TLS can end at the edge, be re-encrypted to the service, pass through untouched, or be replaced by mutual TLS between services. Only the first leaves plain text inside your network.">
+  <Termination />
+</Figure>
+
+The figure shows where the plain text is. The table compares what each choice can see and decide:
+
+| | Edge only | Re-encrypt | Passthrough | Mesh mTLS |
+|---|---|---|---|---|
+| Plain text inside the network | yes | only inside the proxy | no | no |
+| Proxy can route on path and headers | yes | yes | no, only on SNI | yes |
+| Private keys live on | the edge | edge and services | services only | edge, plus a short-lived key per workload |
+| Callers identified by certificate | no | no | no | yes |
+| Typical use | legacy | most web apps behind a managed balancer | databases, end-to-end rules | many services, zero-trust networks (no machine trusted for where it sits) |
+
+One way to remember each: **edge only** trusts the inside of your network; **re-encrypt** trusts
+the proxy; **passthrough** trusts nobody in between but gives up routing on paths; **mesh mTLS**
+trusts nobody and identifies everybody.
+
+The trap is in re-encrypt. It only helps if the proxy *verifies* the service's certificate;
+otherwise it is `verify=False` on the back half, and anyone who can answer on the service's address
+gets the traffic. Here is the re-encrypt hop in nginx, with the defaults written out
+([nginx proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html), December 2026):
+
+```nginx title="nginx.conf (re-encrypting to a service)"
+location / {
+    proxy_pass https://payments.internal:8443;
+    proxy_ssl_verify              on;   # the default is off
+    proxy_ssl_trusted_certificate /etc/nginx/internal-root.pem;
+    proxy_ssl_server_name         on;   # the default is off
+}
+```
+
+| Line | What it means |
+|---|---|
+| `proxy_pass https://…` | Open a TLS connection to the service. On its own, this encrypts but checks nothing |
+| `proxy_ssl_verify on` | Check the service's certificate chain and name. **Off by default**, which makes "https" in `proxy_pass` encryption to whoever answers |
+| `proxy_ssl_trusted_certificate` | The root to check the service's chain against: your internal CA, not the public trust store |
+| `proxy_ssl_server_name on` | Send SNI to the service, so a service hosting several names presents the right certificate. Also off by default |
+
+CDNs make the same choice explicit. Cloudflare's *Flexible* mode is HTTPS to the visitor and plain
+HTTP to your origin; *Full* encrypts to the origin without checking its certificate; only *Full
+(strict)* verifies it
+([Cloudflare SSL modes](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/)). A
+Flexible-mode site whose origin redirects HTTP to HTTPS loops until the browser gives up, and teams
+"fix" that by removing the redirect.
+
+Cloud providers encrypt some links for you; AWS encrypts traffic between its zones (separate data
+centres) and regions (geographic areas) and, on some instance types, between instances. Its
+documentation still leaves TLS to you
+([AWS EC2 data protection](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/data-protection.html)),
+because a cable that is encrypted does not stop a compromised machine on the same network, and it
+identifies nobody.
+
+:::note[From the trenches]
+"It's an internal network" is the most common reason for plain HTTP between services, and it does
+not survive how breaches unfold. Attackers rarely land on the service they want; they land on a
+forgotten build server and move sideways, reading internal traffic as they go. The 2013 leak (kept
+as history) about the private links between Google's data centres
+([MUSCULAR](https://en.wikipedia.org/wiki/MUSCULAR)) showed a slide pointing at where encryption was
+removed. I would start any new system with TLS on every hop and make plain text the exception that
+needs a written reason.
+:::
+
+## Build it yourself
+
+### Mutual TLS with authorization by identity
+
+A payments service that requires a client certificate, reads the caller's SPIFFE ID from it, and
+checks what that caller may do. It runs against a **private CA**: a root and an intermediate we
+create ourselves with `make-certs.sh`, trusted only by our own test programs, so nothing touches the
+real internet. All files are in
+[`examples/tls-in-production/`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/tls-in-production).
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="mtls.py (excerpt)"
+# runnable version: examples/tls-in-production/python/mtls.py
+ALLOWED = {
+    "spiffe://shop.internal/orders": {"POST /charge"},
+    "spiffe://shop.internal/reports": {"GET /summary"},
+}
+
+
+def caller_identity(cert: dict) -> str | None:
+    """The URI in the certificate's Subject Alternative Name, e.g. spiffe://shop.internal/orders."""
+    return next((value for kind, value in cert.get("subjectAltName", ()) if kind == "URI"), None)
+
+
+def payments_server() -> int:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(CERTS / "server-fullchain.pem", CERTS / "server.key")
+    context.verify_mode = ssl.CERT_REQUIRED  # this one line is what makes it *mutual* TLS
+    context.load_verify_locations(CERTS / "root.pem")  # client certs must chain to our root
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="mtls.mjs (excerpt)"
+// runnable version: examples/tls-in-production/js/mtls.mjs
+const ALLOWED = {
+  'spiffe://shop.internal/orders': new Set(['POST /charge']),
+  'spiffe://shop.internal/reports': new Set(['GET /summary']),
+};
+
+/** The URI in the certificate's Subject Alternative Name, e.g. spiffe://shop.internal/orders. */
+const callerIdentity = (cert) =>
+  (cert.subjectaltname ?? '').split(', ').find((s) => s.startsWith('URI:'))?.slice(4) ?? null;
+
+const server = tls.createServer({
+  cert: read('server-fullchain.pem'),
+  key: read('server.key'),
+  requestCert: true, // ask for a client certificate...
+  rejectUnauthorized: true, // ...and refuse the handshake without a valid one: *mutual* TLS
+  ca: read('root.pem'), // client certs must chain to our root
+}, (socket) => {
+  const who = callerIdentity(socket.getPeerCertificate());
+  socket.once('data', (data) => {
+    const allowed = ALLOWED[who]?.has(data.toString().trim());
+    socket.end(`${allowed ? '200 OK' : '403 Forbidden'} for ${who}`);
+  });
+});
+```
+  </TabItem>
+</Tabs>
+
+Read it in two halves. The server setup is the badge reader: `CERT_REQUIRED` in Python, or
+`requestCert` with `rejectUnauthorized` in Node, refuses any caller without a certificate from our
+root. `ALLOWED` is the list of floors: the identity from the certificate decides which operations
+the caller may run. Four callers try:
+
+```text title="python mtls.py (node mtls.mjs: the first line reads ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED)"
+  no cert  POST /charge  -> refused: TLSV13_ALERT_CERTIFICATE_REQUIRED
+  orders   POST /charge  -> 200 OK for spiffe://shop.internal/orders
+  reports  GET /summary  -> 200 OK for spiffe://shop.internal/reports
+  reports  POST /charge  -> 403 Forbidden for spiffe://shop.internal/reports
+```
+
+Without a certificate the handshake fails, and the client only learns it on its first read: in TLS
+1.3 the client finishes its side before the server has checked the client's certificate, so a
+connection that "succeeded" can still be refused one step later. The last line is the one that
+matters: `reports` holds a valid certificate and is still refused a charge.
+
+## Gotchas and war stories
+
+:::danger[The certificate nobody renewed on the security tool]
+In the 2017 Equifax breach (kept as history), a device that inspected encrypted traffic for attacks
+had a certificate that had expired about 10 months earlier, so it was not inspecting that traffic
+at all. Attackers moved data out over encrypted connections for about 76 days; once the certificate
+was replaced on 29 July 2017, the suspicious traffic was noticed almost at once
+([GAO-18-559](https://www.gao.gov/products/gao-18-559)).
+:::
+
+An expired certificate on a monitoring or security tool alerts nobody, because nothing users see
+breaks. It fails silently and **open**: traffic keeps flowing, only now unchecked. Put internal
+tooling on the same served-certificate monitor as the public site.
+
+- **Renewed on disk, old one in memory.** ACME clients write files; web servers and proxies such as
+  nginx and HAProxy, Java services and many client libraries read certificates only at startup.
+  Reload after renewal, and check what is served.
+- **Containers carry their own trust stores.** A minimal container image without CA certificates,
+  or with a stale bundle, fails every outbound call after a CA changes its chain. Treat the CA
+  bundle as a dependency you update.
+- **Identical expiry everywhere is one point of failure.** The Azure outage above hit every region
+  at once because every region held the same certificate. Stagger renewals.
+- **The mesh that is half strict.** A namespace left in `PERMISSIVE` mode after a migration accepts
+  plain HTTP indefinitely. Make `STRICT` the goal with a date, and alert on plain-text traffic.
+
+## Trade-offs and when not to use it
+
+**Short lifetimes** trade the damage of a stolen key for operational speed: the shorter the
+certificate, the faster a human must answer a broken renewal. For most teams 47 days with a 16-day
+window is comfortable; 6-day certificates suit only teams that already fix renewals within hours.
+
+**A service mesh** gives every workload an identity and mTLS without code changes, at the price of
+a sidecar per workload, a CA that every service depends on, and a new layer to debug. For a handful
+of services, TLS with verification on every hop and tokens for identity may be enough; the mesh pays
+off when there are too many services to configure by hand.
+
+**Ending TLS early** buys routing and caching at the edge, and costs plain text or a re-encryption
+hop that must verify. Passthrough keeps end-to-end encryption and gives up routing on paths.
+
+## Interview corner
+
+1. **"Where would you terminate TLS?"** Edge versus re-encrypt versus passthrough versus mesh mTLS,
+   trading the ability to route on paths against plain text inside, and who renews which
+   certificates. A strong answer adds that re-encrypt must verify the backend's certificate.
+2. **"A certificate's key leaked. What do you do?"** Replace the key and certificate everywhere,
+   revoke the old one, and say plainly that revocation reaches few clients, so the old certificate's
+   remaining lifetime is the real exposure. That is the argument for short lifetimes.
+3. **"How do you make sure certificates never expire?"** Automated renewal at about two-thirds of
+   the lifetime, reload after renewal, monitoring of what each endpoint *serves* from outside,
+   alerts on overdue renewals, and an inventory of every place a certificate was copied.
+4. **"Why mTLS instead of an API key between services?"** A key in a header can be replayed from
+   anywhere; a client certificate needs a signature over each handshake. Then add: mTLS says who is
+   calling, and authorization still has to say what they may do.
+
+## Check yourself
+
+<details>
+<summary>1. A site's private key leaked, and its CA revoked the certificate yesterday. The certificate has 30 days left. An attacker with the key now intercepts Firefox on a desktop, Chrome, and your Node service. Which of them refuse the attacker?</summary>
+
+Firefox on a desktop almost certainly does: CRLite updates twice a day and is checked locally.
+Chrome does only if this revocation went into a CRLSet, which is kept for emergencies. Your Node
+service does not: it checks no revocation by default, so the stolen key works there for all 30
+days. Revocation is not your defence; replacing the key everywhere and short lifetimes are.
+
+</details>
+
+<details>
+<summary>2. As in the scenario table, a 47-day certificate's renewal breaks on day 31. Your team needs 5 days to fix it after an alert. What is the last day the alert can fire without the certificate expiring? What changes with a 6-day certificate?</summary>
+
+The fix must land by day 47, so the alert must fire by day 47 − 5 = 42. The alert at 14 days left
+fires on day 47 − 14 = 33, the fix lands on day 33 + 5 = 38, and 47 − 38 = 9 days are to spare. With
+a 6-day certificate, renewal starts on day 4 (6 × 2 ÷ 3) and the certificate expires on day 6. The
+alert fires on day 4 at the earliest, and a 5-day fix lands on day 9, three days after expiry. That
+team would need to fix renewals within 2 days, or the lifetime is too short for them.
+
+</details>
+
+<details>
+<summary>3. Your nginx proxy has proxy_pass https://payments.internal and nothing else about TLS. An attacker on the internal network answers on payments.internal's address with a certificate from a CA they made. What happens?</summary>
+
+nginx sends the request to the attacker. `proxy_ssl_verify` is off by default, so the connection is
+encrypted but nobody checks whose certificate it is. Turn it on and point
+`proxy_ssl_trusted_certificate` at your internal root.
+
+</details>
+
+<details>
+<summary>4. Every service in your mesh has a certificate, and the namespace is in PERMISSIVE mode. A compromised build server sends plain HTTP to the payments service. Is it refused?</summary>
+
+No. Permissive mode accepts both mTLS and plain text, so the request arrives without any identity.
+Switch the namespace to STRICT, and have payments authorize by the caller's identity so that a
+request without one is refused.
+
+</details>
+
+## Recap
+
+- A certificate has a life: issued after domain validation, installed with its chain, copied to
+  every box that ends TLS, checked on every connection, renewed every few weeks.
+- **Send the full chain.** Browsers forgive a missing intermediate; your code does not, and the
+  error looks the same as an impostor's.
+- **Revocation mostly does not reach clients**; short lifetimes are the real fix, falling to 47 days
+  by 2029.
+- **The renewal window is your human response time.** Automate everything, alert on overdue
+  renewals, reload after renewal, monitor what is served.
+- **mTLS authenticates; your code still authorizes.** Permissive mode and reachable app ports are
+  side doors.
+- **Know where TLS ends,** and make every re-encrypting hop verify the next certificate.
+
+## Where to go next
+
+<NextTopics items={[
+  { slug: 'reverse-proxies', why: 'Where termination happens in practice, and how to configure re-encryption with verification.' },
+  { slug: 'proxy-lb-gateway', why: 'Which boxes in front of your services decrypt traffic, and what each can read and decide.' },
+  { slug: 'cdn-and-edge-caching', why: 'CDNs end TLS near users; how the edge-to-origin leg should be protected.' },
+  { slug: 'secrets-management', why: 'Private keys are secrets: where to keep them, who can read them, and how to rotate them.' },
+  { slug: 'encryption-at-rest', why: 'Protecting data once it arrives, and the key management behind it.' },
+]} />
+
+## Further reading
+
+**Specs & official docs**
+
+- [RFC 8555, ACME](https://www.rfc-editor.org/rfc/rfc8555) — the protocol behind automated certificates.
+- [CA/Browser Forum ballot SC-081v3](https://cabforum.org/2025/04/11/ballot-sc081v3-introduce-schedule-of-reducing-validity-and-data-reuse-periods/) (2025) — the schedule from 398 to 47 days and 10-day validation reuse.
+- [Let's Encrypt: 64-day certificates](https://letsencrypt.org/2026/10/07/64-day-certs) (2026), [ending OCSP](https://letsencrypt.org/2024/12/05/ending-ocsp/) (2024) and [certificate lifetimes](https://letsencrypt.org/docs/cert-lifetimes/) (2026) — the largest CA's current plans.
+- [certbot: where are my certificates?](https://eff-certbot.readthedocs.io/en/stable/using.html#where-are-my-certificates) (read December 2026) — `fullchain.pem` versus `cert.pem`.
+- [nginx SSL module](https://nginx.org/en/docs/http/ngx_http_ssl_module.html) and [proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) (read December 2026) — serving the chain, and `proxy_ssl_verify`, off by default.
+- [Istio security concepts](https://istio.io/latest/docs/concepts/security/) and [Envoy header handling](https://envoyproxy.io/docs/envoy/latest/configuration/http/http_conn_man/headers) (2026) — workload identity, mTLS modes, and the client certificate header.
+- [Cloudflare SSL modes](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/) (2026) — termination choices at a CDN.
+- [AWS EC2 data protection](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/data-protection.html) (2026) — what the cloud encrypts for you, and what it leaves to you.
+
+**Engineering blogs, papers & incidents**
+
+- [Mozilla: CRLite in Firefox (2025)](https://hacks.mozilla.org/2025/08/crlite-fast-private-and-comprehensive-certificate-revocation-checking-in-firefox/) and [intermediate preloading (2020)](https://blog.mozilla.org/security/2020/11/13/preloading-intermediate-ca-certificates-into-firefox/) — revocation and chain building done in the browser.
+- [Adam Langley: Revocation still doesn't work (2014, kept as history)](https://www.imperialviolet.org/2014/04/29/revocationagain.html) — soft-fail and CRLSets from Chrome's side.
+- [Let's Encrypt: DST Root CA X3 expiration (2021)](https://letsencrypt.org/docs/dst-root-ca-x3-expiration-september-2021/) — a root expiry and which clients broke.
+- [GAO-18-559, Equifax (2018, kept as history)](https://www.gao.gov/products/gao-18-559) and [InfoQ on the Azure outage (2013, kept as history)](https://www.infoq.com/news/2013/03/feb22_azure_outage) — two expired certificates, two very different failures.
+- [MUSCULAR (2013, kept as history)](https://en.wikipedia.org/wiki/MUSCULAR) — tapping private links inside a company network.
+
+**Explainers**
+
+- [crt.sh](https://crt.sh/) and [badssl.com](https://badssl.com/) — see every certificate issued for a name, and test clients against broken certificates.

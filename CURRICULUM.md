@@ -44,17 +44,18 @@ function-calling-and-tools → eval-driven-development
 |---|---|---|---|---|
 | 1 | DNS | dns | 60 | published (2026-10-18) |
 | 2 | TCP vs UDP | tcp-vs-udp | 59 | published (2026-10-18) |
-| 3 | TLS and encryption in transit | tls | 49, 51 | published (2026-10-18) |
-| 4 | HTTP/1.1 → HTTP/2 → HTTP/3 | http-evolution | 58 | planned |
-| 5 | REST API design | rest-api-design | new | published (2026-10-23) |
-| 6 | API versioning | api-versioning | 77 | planned |
-| 7 | Pagination | pagination | new | planned |
-| 8 | gRPC | grpc | 57 | planned |
-| 9 | Long polling | long-polling | 56 | planned |
-| 10 | Server-Sent Events | server-sent-events | 55 | planned |
-| 11 | WebSockets | websockets | 54 | planned |
-| 12 | Webhooks | webhooks | 17 | planned |
-| 13 | CORS | cors | 18 | planned |
+| 3 | TLS and encryption in transit | tls | 49, 51 | published (2026-12-01) |
+| 4 | TLS in production | tls-in-production | new | published (2026-12-01) |
+| 5 | HTTP/1.1 → HTTP/2 → HTTP/3 | http-evolution | 58 | planned |
+| 6 | REST API design | rest-api-design | new | published (2026-10-23) |
+| 7 | API versioning | api-versioning | 77 | planned |
+| 8 | Pagination | pagination | new | planned |
+| 9 | gRPC | grpc | 57 | planned |
+| 10 | Long polling | long-polling | 56 | planned |
+| 11 | Server-Sent Events | server-sent-events | 55 | planned |
+| 12 | WebSockets | websockets | 54 | planned |
+| 13 | Webhooks | webhooks | 17 | planned |
+| 14 | CORS | cors | 18 | planned |
 
 ## 3. Traffic & edge — `traffic`
 
