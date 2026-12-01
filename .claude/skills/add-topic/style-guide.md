@@ -76,6 +76,46 @@ and the old point has been rewritten here. Every new or rewritten page must meet
    in the final report what was skipped and why. Part 1, the four steps for every new concept and
    the fresher read are still required on every page.
 
+17. **Teach a mechanism the way a good tutor does** (December 2026, learned from an explanation
+   of the leaky bucket that Uday found easy to follow). For every mechanism, algorithm or
+   setting:
+   - **Picture first, then map it.** Open with one everyday picture and build the explanation on
+     it, not as a side note at the end. Then give a small table that maps each part of the picture
+     to the real thing (water poured in = incoming requests, the hole = requests handled at a
+     fixed rate, overflow = rejected with 429).
+   - **One small setup, scenarios that get harder.** Fix tiny numbers once (a bucket of 5 that
+     drains 2 a second). Then run scenarios that change one thing each: the normal case where
+     nothing happens, the edge case, then going over the edge. Show the state after every step
+     in a table.
+   - **Why it matters before how it works.** Show the system without the mechanism and with it.
+     Only then show what the code stores and the steps it runs on each request.
+   - **Name the confusion out loud.** Say "this does not mean X; it means Y", or give a "one
+     thing beginners often confuse" paragraph. Correct the wrong idea directly.
+   - **Neighbours come last.** Never explain a concept through one the reader has not learned yet
+     ("the token bucket upside down"). When several algorithms or variants exist, list them all
+     in one map first, teach them from the one the reader already knows to the cleverest, and
+     compare neighbours only once both are understood. End the comparison with a one-line way to
+     remember each.
+   - **Start from what the reader already uses.** If a real tool or config is common (an nginx
+     setting, a Python call), decode it line by line in a table.
+   - **Same input, two settings.** To show what a setting changes, run the same input through
+     both settings and put the results side by side.
+   - **Answer the question the reader would ask next.** Each section follows from the doubt the
+     previous one leaves ("so why is it still limiting?", "what happens when the client stops?").
+   - **End with one sentence to remember.**
+18. **Anything Uday shares is for learning, not copying** (December 2026). A link, an explanation
+   or an example he sends shows a way of explaining he wants on every page. Learn the pattern and
+   apply it everywhere; do not paste its content into the page it happened to be about. If the
+   lesson is new, add it to this list so later sessions keep it.
+19. **Split a long page into a main page and a sub-page** (December 2026). When a page passes 75
+   minutes, or one part (such as "the algorithms, one by one") stands on its own, move that part
+   to a sub-page. A sub-page is an ordinary topic page in the same track folder, slug
+   `<parent-slug>-<part>` (for example `rate-limiting-algorithms`), with its own row in
+   `CURRICULUM.md` straight after the parent and a `sidebar.order` straight after the parent's.
+   Its first prerequisite is the parent. The parent keeps a short plain-words summary of the part
+   (the map, not the detail) and links to the sub-page at that point; the sub-page does not
+   repeat the parent's Part 1. Never split into thin pages: each sub-page must be a full lesson.
+
 No published page meets the November standard yet. Every page published before November 2026 will
 be rewritten with `/add-topic --update`, one page per session, starting with Google Authenticator
 (the pilot) and then latency vs throughput. The first page Uday approves under these rules becomes
