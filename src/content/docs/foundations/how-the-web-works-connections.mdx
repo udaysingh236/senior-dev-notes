@@ -1,0 +1,883 @@
+---
+title: Slow Start, Connection Reuse and Head-of-Line Blocking
+description: What happens on a connection after the handshakes are done, explained from zero with one 100 KB page and real numbers. Why a new connection sends data in small, growing pieces (TCP slow start), what a lost packet does to it, why a reused connection is so much faster and what quietly resets it, and how HTTP/1.1, HTTP/2 and HTTP/3 share one connection between many files.
+tagline: Why a new connection sends a page in small, growing pieces, why a reused one is so much faster, and why one lost piece can hold up every file behind it.
+difficulty: beginner
+track: foundations
+prerequisites: [how-the-web-works]
+next: [tcp-vs-udp, http-evolution, cdn-and-edge-caching, latency-vs-throughput]
+lastReviewed: 2026-12-01
+sidebar:
+  order: 1.5
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Figure from '../../../components/Figure.astro';
+import NextTopics from '../../../components/NextTopics.astro';
+import CongestionWindow from '../../../components/diagrams/how-the-web-works-connections/CongestionWindow.astro';
+import ConnectionPools from '../../../components/diagrams/how-the-web-works-connections/ConnectionPools.astro';
+import SlowStartSim from '../../../components/sims/how-the-web-works-connections/SlowStartSim.astro';
+import HolSim from '../../../components/sims/how-the-web-works-connections/HolSim.astro';
+
+## The question
+
+Your browser has found the server, opened a connection and set up encryption. The line can carry the
+whole 100 KB page in under a thousandth of a second. Yet the page still arrives in three pieces, each
+one 150 ms after the last. Ask for a second page on the same connection a moment later, and it
+arrives in one piece. Why does the server hold back the first time, and what changed the second time?
+
+The short answer: a new connection does not know how much data the road between you and the server
+can take, so the server sends a little, waits for your browser to say "got it", and sends twice as
+much each time the road copes. Each wait costs a full round trip. A connection that has already
+carried data has learned that the road is wide, so it sends everything at once. This page follows
+that learning step by step: how it grows, what a lost piece does to it, what makes a connection
+forget it, and what happens when many files share one connection.
+
+This page continues [What Happens When You Type a URL](/foundations/how-the-web-works/). It uses that
+page's running example and the words it explained: round trip, packet, TCP, acknowledgement, TLS and
+bandwidth.
+
+## The idea in plain words
+
+The running example is the one from the main page. You are in Mumbai, the server is 150 ms away
+there and back, and it sends 100 KB of HTML. A packet carries at most 1,460 bytes of data, so 100 KB
+(100,000 bytes) is 69 packets: 100,000 ÷ 1,460 is 68.5, rounded up to whole packets.
+
+### The picture: a shop sending parcels on an unknown road
+
+Picture a shop that has to send you 69 parcels by van, on a road it has never used. Somewhere on
+that road is a depot with a shelf of limited size. If too many parcels arrive at once, the shelf
+fills up and the depot throws the extra parcels away. The shop cannot see the depot. All it can see
+is your "received" notes coming back.
+
+So the shop is careful. It sends 10 parcels and waits. When your notes say all 10 arrived, the road
+clearly coped, so it sends 20. Then 40. It keeps doubling until a parcel goes missing, which is the
+sign that the shelf overflowed. Here is what each part of the picture stands for:
+
+| In the picture | On the internet |
+|---|---|
+| A parcel | A packet of up to 1,460 bytes |
+| Your "received" note | An acknowledgement (ACK) from your browser's computer |
+| Parcels on the road, not yet confirmed | Packets **in flight**: sent, not yet acknowledged |
+| How many parcels the shop dares to have on the road | The **congestion window** |
+| The depot's shelf | The queue in a router on the path |
+| A parcel thrown away at a full shelf | A packet dropped by a router whose queue is full |
+| One trip of a parcel and its note back | One round trip, 150 ms |
+
+The picture stops working in one place: a real shop could phone the depot and ask how big the shelf
+is. A sender on the internet has no such phone. The only way it learns about the path is by sending
+and watching what comes back.
+
+### The story, step by step
+
+1. **First round (0 ms after the first byte).** The server sends 10 packets: 10 × 1,460 = 14,600
+   bytes, about 14 KB. Then it stops and waits, with 59 packets still to send.
+2. **Second round (150 ms).** The acknowledgements for those 10 came back after one round trip, so
+   the server now dares to send 20. In total 10 + 20 = 30 packets have arrived; 39 are left.
+3. **Third round (300 ms).** The window has doubled again, to 40. Only 39 packets are left, so they
+   all go. The last byte arrives 300 ms after the first.
+4. **A second page on the same connection.** By now the window has grown past 69 packets. The next
+   100 KB response goes out in one round: no handshakes and no waiting for the window to grow. That
+   is why the main page measured 151 ms for a first request and 17 ms for a second one on the same
+   connection.
+5. **A lost packet.** On a patchy mobile signal, packet 15 goes missing. Your computer holds packets
+   16 onwards, because TCP promises to hand bytes over in order, and waits for the server to send
+   15 again, at least one more round trip. The server also reads the loss as "the road is full" and
+   cuts its window, so the rest of the page arrives more slowly.
+
+Here are the first three steps on a timeline, with time running down the page. Look at how the blue
+bands get thicker: each one is a window of packets, and each starts only when the green ACKs of the
+last one arrive.
+
+<Figure caption="Slow start on a timeline. The server sends a window of 10 packets (the thickness of each blue band is its packet count); the browser's ACKs come back in green, and each one lets the window grow by a packet. The next window can only leave when the ACKs arrive, so every round costs a full round trip however fast the line is.">
+  <CongestionWindow />
+</Figure>
+
+The thickness doubles from band to band, and the gap between bands is always one round trip. That
+is the whole reason a 100 KB page on a new connection costs two extra round trips, 2 × 150 = 300 ms,
+on top of the handshakes.
+
+## The building blocks
+
+Three ideas carry the rest of the page.
+
+### In flight, and the congestion window
+
+**What it is.** A packet is **in flight** from the moment it is sent until its acknowledgement comes
+back, and the **congestion window** is the sender's limit on how many packets may be in flight at
+once.
+
+**Why it exists.** Every router on the path keeps a **queue**: a line of packets waiting to be sent
+on, with room for only so many. A sender that pushed packets out as fast as its own network card
+allowed would fill the queue at the slowest router, and that router would drop the rest. The window
+is the sender's running guess at how much the path can hold without that happening.
+
+**Example.** An ACK takes one round trip to come back, so a sender limited to 10 packets in flight
+can send at most 10 packets per round trip. That is 10 × 1,460 = 14,600 bytes every 150 ms. A second
+holds 1,000 ÷ 150 ≈ 6.7 round trips, so it sends about 14,600 × 6.7 ≈ 97,000 bytes a second. In bits
+that is 97,000 × 8 ≈ 780,000 bits a second: under 1 Mbit/s, on a line that could carry 1,000 Mbit/s.
+
+**The technical version.** The window lives inside the TCP code of the server's operating system,
+one per connection. It starts at the **initial congestion window**, 10 packets on current systems
+([RFC 6928](https://www.rfc-editor.org/rfc/rfc6928)). The rule that decides how it grows and how
+far it shrinks after a loss is the **congestion control algorithm**. On Linux the default is called
+CUBIC ([RFC 9438](https://www.rfc-editor.org/rfc/rfc9438)).
+
+One thing beginners often confuse: the congestion window is not the same as bandwidth. Bandwidth is
+what the line could carry; the window is what the sender currently dares to send. On a new
+connection the window, not the line, sets the speed.
+
+### A stream: many files on one connection
+
+**What it is.** A **stream** is one request and its response, carried on a connection that is
+shared with other requests at the same time.
+
+**Why it exists.** A page needs many files from the same server. Opening a new connection for each
+would pay the handshakes and a cold window every time. Sharing one connection lets every file use
+the window that the earlier files already grew.
+
+**Example.** The HTML, the stylesheet and a script travel on one connection as streams 1, 3 and 5.
+The server cuts each response into small pieces, each labelled with its stream number, and sends them
+in turns: `[1: HTML] [3: CSS] [1: HTML] [5: JS] [3: CSS]`. Your browser sorts the pieces back by
+number and gets three whole files.
+
+**The technical version.** The labelled pieces are called **frames**, and sending many streams on one
+connection this way is called **multiplexing**. HTTP/2 and HTTP/3 multiplex; HTTP/1.1 does not, and
+carries one response at a time per connection.
+
+### Head-of-line blocking
+
+**What it is.** **Head-of-line blocking** is when one missing or slow item holds up items behind it
+that are already there and ready.
+
+**Why it matters.** It is the hidden cost of sharing. When many files share one line, a problem with
+one of them can stall all of them.
+
+**Example.** Think of a supermarket checkout. The person at the front has an item with no price, and
+everyone behind them waits, even those holding a single bottle of water. On a connection, the
+"person at the front" is a lost packet: until it is sent again, bytes behind it wait.
+
+**The technical version.** TCP promises one stream of bytes in exactly the order they were sent. It
+cannot hand byte 20,000 to the browser before byte 15,000, even if byte 20,000 belongs to a different
+file. Part 2 shows how each version of HTTP moved this blocking to a different place.
+
+:::tip[If you stop here]
+- A new connection does not know how much the path can carry, so it sends 10 packets (about 14 KB)
+  and doubles the amount every round trip while nothing is lost. This is slow start.
+- Each round waits for acknowledgements, so a 100 KB page needs three rounds, two more round trips
+  than a 14 KB one, however fast your line is.
+- A reused connection has already grown its window, so it skips both the handshakes and the slow
+  rounds. That is the biggest saving on any page after the first.
+- A lost packet costs twice: the bytes behind it wait for the resend, and the sender cuts its
+  window.
+- When many files share one TCP connection, one lost packet can stall all of them.
+:::
+
+## Going deeper
+
+Part 1 followed one response on one connection with no surprises. Real connections raise sharper
+questions. Why does an API connection that was kept open start slowly again after two quiet seconds?
+Why can HTTP/2, which was designed to beat HTTP/1.1, lose to it on a mobile link that drops a few
+packets, and why does HTTP/3 not fully fix that? And why does a `preconnect` (a hint that asks the browser to
+open a connection early) to a font server sometimes do nothing at all?
+
+Every answer comes from three questions about a connection: how big is its window, is it warm (open,
+with a grown window) or cold, and how do the files on it share it. The sections below take them in
+that order.
+
+## The obvious fixes, and why they miss
+
+When responses arrive slowly over long distances, teams usually try one of three things.
+
+**More bandwidth.** It does not help until the window is large enough to fill the line. With a
+window of 10 packets, the server sends 14,600 bytes per round trip whatever the line can carry. The
+section on the bandwidth-delay product below shows how large the window must get before the line
+becomes the limit: for a fast line far away, larger than most web responses ever need.
+
+**More connections.** Six connections have six windows, so they start with 6 × 10 = 60 packets in
+the first round instead of 10. Browsers do this for HTTP/1.1. But every connection pays its own
+handshakes, starts cold, and competes with the others for the same path. Spreading files over extra
+hostnames to get even more connections, called **domain sharding**, costs extra DNS lookups and
+handshakes and gets in the way of HTTP/2 (the section on many connections shows why).
+
+**A huge initial window.** A server can start with 100 packets instead of 10. On a path that cannot
+hold 100 packets, the routers drop the overflow and the connection has to recover from losses, which
+is slower than doubling would have been. Raising it moderately helps, as the next section shows.
+
+## How it works, piece by piece
+
+Here is the map of this part. Everything that decides how fast bytes cross an open connection falls
+under one of three questions:
+
+| Question | Mechanism | Section |
+|---|---|---|
+| How much may the sender have in flight? | Slow start, the bandwidth-delay product, loss and congestion control, TLS records | The first four sections |
+| Is the connection warm or cold? | Idle reset, many connections per host, separate connection pools | The next two sections |
+| How do many files share it? | HTTP/1.1, HTTP/2 and HTTP/3, and head-of-line blocking | The last two sections |
+
+### Slow start, round by round
+
+**Why before how.** Without slow start, a new connection would send all 69 packets at once. On a
+fast path that is fine. On a path where a router queue holds 30 packets, 39 are thrown away, and
+every sender doing the same keeps that router full. In 1986 parts of the early internet did collapse
+this way, and slow start comes from Van Jacobson's 1988 fix for it (kept here as history); its
+modern form is still the rule today. With it, a sender finds the path's limit in a few round trips
+without overflowing it on the first.
+
+**The rule.** The window starts at 10 packets. Every acknowledged packet grows the window by one
+packet. When all 10 of the first round are acknowledged, the window has grown by 10, to 20; after
+the next round, to 40. So the window doubles once per round trip. The name is misleading: slow start
+is the fastest-growing phase of a connection. It is only slow in where it begins.
+
+**One small setup, three responses.** Fix the setup once: a window that starts at 10 packets, a
+150 ms round trip, and no loss. Now send three responses of different sizes. Each table shows the
+state after every round; the time counts from the first byte, which already includes the handshakes
+and the request.
+
+A 10 KB response is 7 packets (10,000 ÷ 1,460 ≈ 6.8, rounded up). It fits in the first window:
+
+| Round | Window | Sent | Delivered | Left | Arrives |
+|---|---|---|---|---|---|
+| 1 | 10 | 7 | 7 | 0 | 0 ms |
+
+A 30 KB response is 21 packets (30,000 ÷ 1,460 ≈ 20.5, rounded up). The first window carries 10; the
+other 11 wait one round trip:
+
+| Round | Window | Sent | Delivered | Left | Arrives |
+|---|---|---|---|---|---|
+| 1 | 10 | 10 | 10 | 11 | 0 ms |
+| 2 | 20 | 11 | 21 | 0 | 150 ms |
+
+The 100 KB response of Part 1, 69 packets, needs a third round:
+
+| Round | Window | Sent | Delivered | Left | Arrives |
+|---|---|---|---|---|---|
+| 1 | 10 | 10 | 10 | 59 | 0 ms |
+| 2 | 20 | 20 | 30 | 39 | 150 ms |
+| 3 | 40 | 39 | 69 | 0 | 300 ms |
+
+What to notice: the response grew ten times, from 10 KB to 100 KB, and the time grew by two round
+trips, 300 ms. Size costs round trips, not bandwidth. For 1 MB (1,000,000 ÷ 1,460 ≈ 684.9, so 685 packets) the rounds carry 10, 20,
+40, 80, 160 and 320 packets, which adds up to 630 after six rounds, still short of 685, so it needs a
+seventh.
+
+This is the reason behind the advice to fit what the first screen needs into the first 14 KB of the
+HTML. Those 14 KB arrive with the first byte; everything after them waits at least one more round
+trip.
+
+**Same input, two settings.** The initial window is a server setting. Here is the same 100 KB with
+the default of 10 and with 30:
+
+| Initial window | Rounds | Packets per round | Last byte after the first |
+|---|---|---|---|
+| 10 | 3 | 10 + 20 + 39 | 300 ms |
+| 30 | 2 | 30 + 39 | 150 ms |
+
+Starting at 30 saves one round trip, 150 ms, on every 100 KB response on a new connection. On Linux
+the setting lives on the route, not in the application. Here is how a reader would decode one such
+line, as shown in the [ip-route manual](https://man7.org/linux/man-pages/man8/ip-route.8.html):
+
+```bash title="shell/initcwnd.sh (the command it runs with --apply)"
+# runnable version: examples/how-the-web-works-connections/shell/initcwnd.sh
+ip route change default via 192.0.2.1 dev eth0 initcwnd 30
+```
+
+| Part | Meaning |
+|---|---|
+| `ip route change default` | Change the route used for every destination with no more specific route |
+| `via 192.0.2.1 dev eth0` | Keep the same next router and network card as before (yours will differ) |
+| `initcwnd 30` | New connections on this route start with a window of 30 packets instead of 10 |
+
+The trade-off is the one from "The obvious fixes": a larger first burst is fine on paths that can
+hold it and causes drops on paths that cannot. Servers that send many short responses to users on
+good networks raise it; most leave the default.
+
+Now change the inputs yourself. The bars are the packets sent in each round trip. The three bars
+below compare the same download on this link, with ten times the bandwidth, and with half the round
+trip.
+
+<SlowStartSim />
+
+The comparison bars carry the lesson: 455 ms on the default link, 450 ms with ten times the
+bandwidth, 230 ms with half the distance. The sim counts from the moment the request is sent: 75 ms
+for the request to arrive, 300 ms for the two extra rounds, and 75 ms for the last round to come
+back, so 75 + 300 + 75 = 450 ms. The last 5 ms is the time the 100 Mbit/s line needs to push out the
+final round's 39 packets: 39 × 1,460 × 8 = 455,520 bits, and 455,520 ÷ 100,000,000 of a second is
+about 0.0046 s, or 5 ms. Ten times the bandwidth shrinks only those 5 ms; half the round trip halves
+everything else.
+
+### How big the window must grow: the bandwidth-delay product
+
+The table above left a question: how big must the window grow before bandwidth starts to matter?
+
+**The picture.** Think of the path as a water pipe. Water you pour in now comes out at the far end
+only after a delay, and the "it arrived" message takes the same delay to come back. To keep the pipe
+full, you must keep pouring the whole time you are waiting. The amount of water inside a full pipe is
+its length times its width.
+
+**What it is.** The **bandwidth-delay product** (BDP) is the amount of data a path holds when it is
+full: the line's bandwidth times the round-trip time.
+
+**Example.** For 10 Mbit/s and 150 ms: 10,000,000 bits a second × 0.15 seconds = 1,500,000 bits.
+Divided by 8 that is 187,500 bytes, about 188 KB, and 187,500 ÷ 1,460 ≈ 128 packets. Until the
+window reaches 128 packets, part of that line sits idle during every round trip. The other rows are
+worked out the same way:
+
+| Line | RTT | Bandwidth × RTT | Packets of 1,460 bytes |
+|---|---|---|---|
+| 10 Mbit/s | 150 ms | 188 KB | 128 |
+| 100 Mbit/s | 20 ms | 250 KB | 171 |
+| 100 Mbit/s | 150 ms | 1.9 MB | 1,284 |
+| 1 Gbit/s | 150 ms | 19 MB | 12,842 |
+
+What to notice: the faster and the farther, the bigger the pipe. Starting from 10 packets, the
+100 Mbit/s line at 150 ms needs about seven doublings to fill: 10 doubled seven times is 10 × 2 × 2 ×
+2 × 2 × 2 × 2 × 2 = 1,280 packets, close to the 1,284 it needs. The 1 Gbit/s line needs eleven
+doublings: 10 doubled eleven times is 20,480 packets, past its 12,842. At one doubling per 150 ms,
+seven doublings take 7 × 150 = 1,050 ms and eleven take 11 × 150 = 1,650 ms. So the first second or
+more of every new connection runs far below the speed you paid for, and a web response of 100 KB
+finishes long before the window gets there.
+
+One thing beginners often confuse: "my speed test says 1 Gbit/s" measures a long download that has
+had seconds to grow its window and fill the pipe. A page's first files never get there.
+
+### When a packet is lost
+
+So far nothing was lost. On a busy path or a weak mobile signal, some packets are.
+
+**How the sender finds out.** In one of two ways. Either the ACKs keep naming the same missing byte
+while later packets arrive (your computer saying "I have everything up to byte 20,440" again and
+again), or no ACK comes at all before a timer called the **retransmission timeout** (RTO) runs out.
+On Linux the RTO is about the round trip plus at least 200 ms
+([tcp(7)](https://man7.org/linux/man-pages/man7/tcp.7.html)), so about 150 + 200 = 350 ms on our path.
+
+**What it does.** TCP reads a loss as "some router's queue overflowed". It sends the lost packet
+again, cuts the window, and stops doubling: from then on it grows the window slowly. How far it cuts
+is the congestion control algorithm's choice. CUBIC, the Linux default, cuts the window to 70% of
+its size ([RFC 9438](https://www.rfc-editor.org/rfc/rfc9438)). Reno, the older rule, halves it.
+
+**Same input, two settings.** Take the 100 KB response again and lose one packet in round 2. To keep
+the tables readable, both use the same simplification as the simulation above: after the cut, the
+window grows by one packet per round trip. (Real CUBIC grows along a curve that starts slow and
+speeds up, so it recovers somewhat faster than this.)
+
+With CUBIC, the window of 20 is cut to 70% of 20, which is 14:
+
+| Round | Window | Sent | Lost | Delivered | Left | Arrives |
+|---|---|---|---|---|---|---|
+| 1 | 10 | 10 | 0 | 10 | 59 | 0 ms |
+| 2 | 20 | 20 | 1 | 29 | 40 | 150 ms |
+| 3 | 14 | 14 | 0 | 43 | 26 | 300 ms |
+| 4 | 15 | 15 | 0 | 58 | 11 | 450 ms |
+| 5 | 16 | 11 | 0 | 69 | 0 | 600 ms |
+
+With Reno, the window of 20 is cut to half of 20, which is 10:
+
+| Round | Window | Sent | Lost | Delivered | Left | Arrives |
+|---|---|---|---|---|---|---|
+| 1 | 10 | 10 | 0 | 10 | 59 | 0 ms |
+| 2 | 20 | 20 | 1 | 29 | 40 | 150 ms |
+| 3 | 10 | 10 | 0 | 39 | 30 | 300 ms |
+| 4 | 11 | 11 | 0 | 50 | 19 | 450 ms |
+| 5 | 12 | 12 | 0 | 62 | 7 | 600 ms |
+| 6 | 13 | 7 | 0 | 69 | 0 | 750 ms |
+
+What to notice: one lost packet out of 69 turned three rounds into five under CUBIC (600 ms instead
+of 300 ms) and six under Reno (750 ms). The packet itself was small; what cost the time was the end of
+the doubling. In the simulation above, set the loss to 2%: the same 100 KB takes six rounds, 900 ms,
+and 1 MB at 1% loss takes over six seconds. Loss is why a page that is fine on office Wi-Fi crawls
+on a train.
+
+### TLS records: when bytes arrive but cannot be used
+
+There is one more wait, and it comes from encryption rather than TCP.
+
+**What it is.** TLS encrypts data in blocks called **records**, of up to 16 KB each. Each record ends
+with an **authentication tag**, a short code that proves no byte inside was changed on the way.
+
+**Why it matters.** Until a record's tag arrives, the browser cannot check the record, so it cannot
+use any byte in it, even bytes that arrived long ago.
+
+**Same input, two settings.** The first round of a new connection carries 10 × 1,460 = 14,600
+bytes. With 16 KB records (16,384 bytes), the first record is not complete after the first round, so
+none of those 14,600 bytes are usable until round 2, 150 ms later. With 4 KB records (4,096 bytes),
+the first round holds three complete records: 3 × 4,096 = 12,288 bytes the browser can use at once.
+
+| Record size | Bytes usable after round 1 | When the `<head>` of the page can be read |
+|---|---|---|
+| 16 KB | 0 | after round 2, 150 ms later |
+| 4 KB | 12,288 | with the first byte |
+
+nginx, a widely used web server, writes 16 KB records by default; its documentation suggests a
+smaller `ssl_buffer_size`, such as `4k`, to get the first bytes to the browser sooner
+([nginx docs](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_buffer_size)). The cost is
+a little more overhead, since every record carries its own tag.
+
+### Keeping a connection warm, and what resets it
+
+A request on a connection that is already open skips DNS, TCP and TLS, and it finds a window that
+has already grown. The main page measured this against Cloudflare's server in Mumbai: 151 ms for the
+first request, set-up included, and 17 ms for the second on the same connection. Connection reuse is
+the biggest saving on any page that is not the first. Several things take it away without telling
+you. The first is time.
+
+**Idle connections forget their window.** A **keep-alive** connection is one left open after a
+response so the next request can use it. By default, a Linux server shrinks the window of a
+connection that has been quiet: it halves the window for every full RTO of silence, down to the
+initial 10 packets. The reason is fair: after a long silence, what the window learned about the path
+may be out of date, and other traffic may have filled it.
+
+**Same input, two settings.** A connection has grown its window to 80 packets. The user reads the
+page for 2 seconds, then clicks, and the server sends another 100 KB. The RTO is about 350 ms, so 2
+seconds holds five full RTOs (5 × 350 = 1,750 ms). The window halves from 80 to 40, then 20, then
+10, and stops at the floor of 10.
+
+| `tcp_slow_start_after_idle` | Window after 2 s idle | Rounds for the next 100 KB | Packets per round |
+|---|---|---|---|
+| 1 (Linux default) | 10 | 3 | 10 + 20 + 39 |
+| 0 | 80 | 1 | 69 |
+
+With the default, the user saved the handshakes but paid the two extra slow-start round trips again:
+2 × 150 = 300 ms. Here is the setting as it appears on a Linux machine, read with `sysctl`, the tool
+that shows and changes settings of the **kernel**, the core of the operating system
+([kernel docs](https://www.kernel.org/doc/html/latest/networking/ip-sysctl.html)):
+
+```bash title="shell/idle.sh"
+# runnable version: examples/how-the-web-works-connections/shell/idle.sh
+$ sysctl net.ipv4.tcp_slow_start_after_idle
+net.ipv4.tcp_slow_start_after_idle = 1
+```
+
+| Part | Meaning |
+|---|---|
+| `net.ipv4` | A setting in the kernel's networking code |
+| `tcp_slow_start_after_idle` | Whether an idle connection's window is shrunk back towards the initial window |
+| `= 1` | On, the default. `sysctl -w net.ipv4.tcp_slow_start_after_idle=0` turns it off |
+
+Servers that hold long-lived connections to clients that talk in bursts (HTTP/2 front ends, APIs
+called every few seconds) often turn it off. On a server that talks to many users over paths it
+knows little about, the default is the safer choice.
+
+### Many connections, and separate pools
+
+The second thing that takes reuse away is the browser itself, which opens more connections than you
+might expect.
+
+**HTTP/1.1 opens many connections, each one cold** (new, with a window of 10). HTTP/1.1 carries one
+response at a time per connection, so browsers open several per host: six in Chromium, the
+open-source browser that Chrome and Edge are built on, as of October 2026
+([Chromium source](https://chromium.googlesource.com/chromium/src/+/main/net/socket/client_socket_pool_manager.cc)).
+Each pays its own handshakes and starts its own slow start.
+
+**HTTP/2 can share a connection between hostnames.** This is called **coalescing**: requests for a
+second hostname travel down a connection opened for the first. Two checks make that safe. The TLS
+handshake proved the server's identity only for the names on its certificate, and one certificate can
+list many names, so the new name must be on it. Browsers also want DNS to give the new name the same
+address, as a sign that it is the same server. A connection to `www.example.com` whose certificate
+lists `www.example.com` and `img.example.com`, both at `203.0.113.10`, carries the image requests too
+([RFC 9113, section 9.1.1](https://www.rfc-editor.org/rfc/rfc9113#section-9.1.1)). A font on another
+company's servers still needs its own connection. This is also why domain sharding now hurts: it
+splits files over names that could have shared one warm connection.
+
+**The browser keeps separate pools.** A **connection pool** is the set of open connections the
+browser keeps for reuse. "The connection is already open" is true less often than it looks, because
+the browser will not share connections across certain boundaries. Two of them are whether the
+request carries cookies, and which site is in the address bar, called the **top-level site**:
+
+<Figure caption="One server, three connections. A request with cookies and an anonymous request (fonts are always fetched this way) use different pools, and so do requests made on behalf of different top-level sites. Each pool pays its own handshakes and its own slow start.">
+  <ConnectionPools />
+</Figure>
+
+The figure shows one server reached three times. Here is why each boundary exists.
+
+The first is credentials. A **credentialed** request carries the user's cookies or a **client
+certificate** (a certificate that proves the user's identity, rare outside companies and banks); an
+**anonymous** one carries neither. Browsers keep the two on separate connections, so that something
+attached to a connection, such as a client certificate sent in its TLS handshake, can never tie an
+anonymous request to the signed-in user. The browser's rules for cross-site requests (CORS) say fonts
+are always fetched anonymously, so they cannot use a connection opened for credentialed requests.
+
+That matters for `<link rel="preconnect">`, a tag that asks the browser to open a connection to a
+host early. Decode the two versions side by side:
+
+| Tag | Connection it opens | Can the font use it? |
+|---|---|---|
+| `<link rel="preconnect" href="https://fonts.example-cdn.com">` | credentialed | No: the font opens a second, cold connection |
+| `<link rel="preconnect" href="https://fonts.example-cdn.com" crossorigin>` | anonymous | Yes |
+
+The fix is the one word `crossorigin` ([web.dev](https://web.dev/articles/preconnect-and-dns-prefetch)).
+
+The second boundary is **partitioning**. The browser's stores (HTTP cache, DNS cache, open
+connections, TLS session tickets) used to be keyed by what was fetched. Now the key also holds the
+top-level site. The reason: a shared store leaks. A page on `evil.example` asks for a file only
+`bank.example` uses, and if it arrives in 2 ms instead of 200 ms (illustrative numbers), the evil
+page knows you have been to the bank. With the site in the key, one file used by two sites is two
+entries:
+
+| Address bar | Request | Shared key | Partitioned key |
+|---|---|---|---|
+| `news.example` | `cdn.shared.net/lib.js` | `lib.js`: miss, stored | (`news.example`, `lib.js`): miss, stored |
+| `shop.example` | `cdn.shared.net/lib.js` | `lib.js`: hit | (`shop.example`, `lib.js`): miss, stored |
+
+Chromium partitions connections, DNS cache entries and TLS session tickets this way, so a connection
+your site opened to a shared CDN cannot be reused by another site
+([Chromium Intent to Ship, 2022](https://groups.google.com/a/chromium.org/g/blink-dev/c/tJa6uzXu_IA)).
+Browsers partition the HTTP cache too
+([Chrome developers blog, 2020](https://developer.chrome.com/blog/http-cache-partitioning)).
+
+### HTTP/1.1, HTTP/2 and HTTP/3: three ways to share a connection
+
+Now the third question: how do many files share the connections a browser has? Three versions of
+HTTP are in use, and they answer differently. Here is the map first; the rest of this section takes
+them from the one you know best to the newest.
+
+| Version | Runs on | Files per connection at once | Where a lost packet blocks |
+|---|---|---|---|
+| HTTP/1.1 | TCP | one | only the file on that connection |
+| HTTP/2 | TCP | many (streams) | every file on the connection |
+| HTTP/3 | QUIC, over UDP | many (streams) | only the file the packet belongs to |
+
+**HTTP/1.1** is the version whose text you have seen: `GET / HTTP/1.1`. One connection carries one
+response at a time. A second request on the same connection waits until the first response has fully
+arrived; that is head-of-line blocking at the HTTP layer. Browsers work around it with six
+connections per host, which is why the obvious fix of "more connections" is already built in.
+
+**HTTP/2** multiplexes: the frames of many streams take turns on one connection, as in Part 1's
+example. No response waits for another at the HTTP layer, and every file uses one warm window. But
+HTTP/2 runs on TCP, and TCP still delivers one stream of bytes strictly in order. When a packet goes
+missing, the receiver's operating system holds every later packet in a **buffer** (memory set aside
+for data waiting to be used) and hands nothing to the browser until the resent packet fills the gap,
+at least one round trip later. The blocking moved down from HTTP into TCP.
+
+**HTTP/3** runs on **QUIC**, a newer protocol built on **UDP**, which sends single packets with no
+connection, no ordering and no resending. QUIC adds its own connections, ordering and resending, but
+it numbers bytes per stream rather than for the whole connection. A lost packet stalls only the
+stream it belongs to.
+
+**One small setup.** Six packets on one connection carry three files in turns. Packet 2 is lost.
+Here is what the browser can use while the resend is on its way:
+
+| Packet | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| File | HTML | CSS | JS | HTML | JS | CSS |
+| HTTP/2 over TCP | used | lost | held | held | held | held |
+| HTTP/3 over QUIC | used | lost | used | used | used | held |
+
+What to notice: over TCP, the HTML and the JavaScript wait for a CSS packet they do not need. Over
+QUIC, only the CSS waits.
+
+### Head-of-line blocking on a lossy link
+
+That table suggests HTTP/3 should win clearly on lossy links, and HTTP/2 should at least beat
+HTTP/1.1. Watch what happens with twelve files on a link that loses 2% of packets, with every
+connection already open, so only the transfer counts. Amber marks bytes that have arrived but cannot
+be used, because an earlier packet is missing:
+
+<HolSim />
+
+Two things show up that the protocol tables do not tell you. First, HTTP/3 removes the amber, but
+with these defaults it finishes at the same 2.1 s as HTTP/2. Both run every file through one
+congestion window, and every loss cuts that one window. Head-of-line blocking delays individual
+files; the shared window slows all of them.
+
+Second, HTTP/1.1 finishes first, at 600 ms, because six connections means six windows: 6 × 10 = 60
+packets in the first round instead of 10, and a loss cuts the window of only one connection out of
+six. Daniel Stenberg, the author of the curl tool, makes the same observation, that at around 2% loss
+HTTP/1.1 users tend to do better than HTTP/2 users
+([HTTP/3 explained](https://http3-explained.haxx.se/)). The sim's model is simplified (no selective
+acknowledgements, which tell the sender exactly which packets are missing, and no pacing, which
+spreads a window's packets out in time), so read its gaps as directions, not predictions.
+
+So HTTP/3's real gains come from elsewhere. It saves one set-up round trip (the main page counts
+those), it can send a request with no set-up round trip on a return visit, and its loss recovery is
+cleaner: QUIC never reuses a packet number, so a resent packet has a new number and the sender can
+always tell whether an ACK is for the original or the copy, which TCP cannot
+([RFC 9002](https://www.rfc-editor.org/rfc/rfc9002)).
+
+## Choosing what to change
+
+The three versions, side by side, with a way to remember each:
+
+| | HTTP/1.1 | HTTP/2 | HTTP/3 |
+|---|---|---|---|
+| Connections per host | about six | one | one |
+| Cold windows to grow | six | one | one |
+| Set-up round trips (TCP + TLS 1.3) | two per connection | two | one |
+| A lost packet stalls | one file | every file | one file |
+| A loss cuts | one window of six | the only window | the only window |
+| One line to remember | "six lanes, each one slow to start" | "one fast lane, and one crash stops it" | "one fast lane where a crash stops only one car's load" |
+
+And what a server owner can tune, cheapest first:
+
+| What you see | Cause | What to change |
+|---|---|---|
+| Large first responses take several round trips | slow start | Put what the first screen needs in the first 14 KB; consider a larger `initcwnd` at the edge |
+| Bursty API clients pay slow start on every burst | idle reset | `tcp_slow_start_after_idle = 0` on servers with long-lived connections |
+| First bytes of HTML arrive a round trip late | 16 KB TLS records | A smaller `ssl_buffer_size` |
+| A preconnected font host still opens a new connection | anonymous vs credentialed pools | Add `crossorigin` to the preconnect |
+| Pages crawl on mobile or lossy networks | loss cutting the window | Fewer round trips everywhere; HTTP/3 helps most here |
+
+## Build it yourself
+
+The state tables on this page come from one short program. It models slow start, a loss under two
+rules, two TLS record sizes and the idle reset, using the same simplifications as the simulation.
+The full file is in
+[`examples/how-the-web-works-connections/`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/how-the-web-works-connections);
+here is its core.
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="slow_start.py"
+# runnable version: examples/how-the-web-works-connections/python/slow_start.py
+import math
+
+MSS = 1460  # bytes of data in one TCP packet
+RTT = 150  # ms
+
+
+def send(packets: int, window: int, lose_in_round: int | None = None, cut: float = 0.7) -> list[dict]:
+    """Doubles the window after each clean round; a loss cuts it and ends slow start."""
+    rows, delivered, slow_start, rnd = [], 0, True, 0
+    while delivered < packets:
+        rnd += 1
+        sent = min(window, packets - delivered)
+        lost = 1 if rnd == lose_in_round else 0
+        delivered += sent - lost
+        rows.append({"round": rnd, "window": window, "sent": sent, "lost": lost,
+                     "delivered": delivered, "left": packets - delivered,
+                     "arrives_ms": (rnd - 1) * RTT})  # after the first byte
+        if lost:
+            window, slow_start = max(2, math.floor(window * cut)), False
+        elif slow_start:
+            window *= 2
+        else:
+            window += 1
+    return rows
+
+
+def idle_window(window: int, idle_ms: int, rto_ms: int, initcwnd: int = 10) -> int:
+    """Linux idle reset: halve for every full RTO of silence, never below the initial window."""
+    restart = min(initcwnd, window)
+    idle = idle_ms
+    while idle - rto_ms > 0 and window > restart:
+        idle -= rto_ms
+        window //= 2
+    return max(window, restart)
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="slow-start.mjs"
+// runnable version: examples/how-the-web-works-connections/js/slow-start.mjs
+const MSS = 1460; // bytes of data in one TCP packet
+const RTT = 150; // ms
+
+/** Doubles the window after each clean round; a loss cuts it and ends slow start. */
+function send(packets, window, loseInRound = null, cut = 0.7) {
+  const rows = [];
+  let delivered = 0;
+  let slowStart = true;
+  for (let round = 1; delivered < packets; round++) {
+    const sent = Math.min(window, packets - delivered);
+    const lost = round === loseInRound ? 1 : 0;
+    delivered += sent - lost;
+    rows.push({ round, window, sent, lost, delivered, left: packets - delivered, arrivesMs: (round - 1) * RTT });
+    if (lost) {
+      window = Math.max(2, Math.floor(window * cut));
+      slowStart = false;
+    } else if (slowStart) {
+      window *= 2;
+    } else {
+      window += 1;
+    }
+  }
+  return rows;
+}
+
+/** Linux idle reset: halve for every full RTO of silence, never below the initial window. */
+function idleWindow(window, idleMs, rtoMs, initcwnd = 10) {
+  const restart = Math.min(initcwnd, window);
+  let idle = idleMs;
+  while (idle - rtoMs > 0 && window > restart) {
+    idle -= rtoMs;
+    window = Math.floor(window / 2);
+  }
+  return Math.max(window, restart);
+}
+```
+  </TabItem>
+</Tabs>
+
+```text title="python slow_start.py (output, trimmed)"
+Same 100 KB, two initial windows:
+  initial window 10: 10 + 20 + 39 packets, 3 rounds, last byte 300 ms after the first
+  initial window 30: 30 + 39 packets, 2 rounds, last byte 150 ms after the first
+
+100 KB, one packet lost in round 2, window cut to 70% (CUBIC)
+  round  window  sent  lost  delivered  left  arrives after first byte
+      1      10    10     0         10    59      0 ms
+      2      20    20     1         29    40    150 ms
+      3      14    14     0         43    26    300 ms
+      4      15    15     0         58    11    450 ms
+      5      16    11     0         69     0    600 ms
+
+A warm connection (window 80) sits idle for 2,000 ms; RTO about 350 ms
+  tcp_slow_start_after_idle = 1: window 10, the next 100 KB takes 3 round(s): 10 + 20 + 39 packets
+  tcp_slow_start_after_idle = 0: window 80, the next 100 KB takes 1 round(s): 69 packets
+```
+
+Read `send` as Part 1's story: each pass of the loop is one round trip, it sends whatever the window
+allows, and then either doubles the window (no loss, still in slow start), cuts it (a loss), or adds
+one packet (after a loss). `idle_window` is the Linux rule from the idle section, step by step. Both
+are floors, not forecasts: real networks add loss, queues and timers this model leaves out.
+
+## How real systems do it
+
+**Linux servers**, as of October 2026, start every connection with a window of 10 packets, use CUBIC
+by default, and shrink idle windows unless `tcp_slow_start_after_idle` is turned off
+([kernel docs](https://www.kernel.org/doc/html/latest/networking/ip-sysctl.html),
+[RFC 9438](https://www.rfc-editor.org/rfc/rfc9438)). Each of these is a setting a server owner can
+change, per route or per machine.
+
+**Browsers** open up to six HTTP/1.1 connections per host, prefer one HTTP/2 or HTTP/3 connection
+when the server offers it, coalesce hostnames that share a certificate and an address, and keep
+separate pools per top-level site and per credentials mode. When Chromium does not yet know whether a
+server speaks HTTP/2, it may open several connections at once rather than wait to find out.
+
+**The web as a whole** has mostly moved to multiplexed connections. HTTP/3 carried about 21% of
+requests to Cloudflare in 2025, against 50% for HTTP/2
+([Cloudflare Radar 2025](https://blog.cloudflare.com/radar-2025-year-in-review)), so most page loads
+now share one connection per host and live with its single window.
+
+## Gotchas and war stories
+
+:::caution[Keep-alive does not mean warm]
+A connection kept open for 60 seconds still loses its window after a second or two of silence on a
+default Linux server. If an API client calls every few seconds and every response takes as many
+round trips as on a new connection (minus the handshakes), look at `tcp_slow_start_after_idle`
+before blaming the network.
+:::
+
+**A preconnect without `crossorigin` is wasted for fonts.** The waterfall shows the preconnect
+happening, then a second connection opening when the font is requested. Nothing reports an error.
+
+**Domain sharding turns into a slowdown.** Spreading files over `static1`, `static2` and so on was a
+trick for HTTP/1.1. With HTTP/2 it costs extra DNS lookups, extra handshakes and extra cold windows,
+unless the names coalesce onto one connection.
+
+**"HTTP/2 made our mobile users slower" can be true.** On a lossy link, one TCP connection with one
+window can lose to six. Before rolling back, measure loss on the affected networks; HTTP/3 removes the
+blocking part, and fewer round trips overall helps most.
+
+:::note[From the trenches]
+When a transfer is slow, the usual suspects are the server and the bandwidth. The questions that
+usually find the problem are different: is this connection new or warm, how many round trips did the
+response need, and was anything lost? The waterfall in the browser's developer tools answers the
+first two; a packet capture answers the third.
+:::
+
+## Trade-offs and limits of the model
+
+- **Bigger first windows trade safety for speed.** A larger `initcwnd` saves round trips on good
+  paths and causes drops on weak ones.
+- **Keeping windows across idle time trusts old information.** Turning off the idle reset is right
+  for long-lived connections to known clients, and risky for a server whose clients' networks change.
+- **One connection is kinder to the network than six,** and on a lossy link it can be slower for the
+  user. There is no setting that wins on every network.
+- **This page's tables assume one loss and linear recovery.** Real CUBIC grows along a curve, real
+  receivers report exactly which packets are missing, and real senders pace packets out. The
+  directions hold; the exact numbers do not.
+
+## Interview corner
+
+1. **"Why does a small response on a new connection take more than one round trip?"** Slow start:
+   the window starts at 10 packets, about 14 KB, and doubles each round trip. A 100 KB response needs
+   three rounds. Strong answers add the bandwidth-delay product and why bandwidth does not help.
+2. **"Why is HTTP/2 sometimes slower than HTTP/1.1?"** One TCP connection means one congestion window
+   and in-order delivery: a loss stalls every stream and cuts the only window. Six HTTP/1.1
+   connections have six windows. HTTP/3 fixes the in-order part, not the shared window.
+3. **"Our clients keep connections alive, but latency between bursts is still high. Why?"** The idle
+   reset on the server shrinks the window after a few RTOs of silence, so each burst starts in slow
+   start again. Name the setting and the trade-off of turning it off.
+
+## Check yourself
+
+<details>
+<summary>1. A response is 40 KB, the window starts at 10 packets and nothing is lost. How many rounds of data does it need, and how long after the first byte does the last byte arrive at a 100 ms round trip?</summary>
+
+40 KB is 40,000 bytes, and 40,000 ÷ 1,460 ≈ 27.4, so 28 packets. Round 1 carries 10, leaving 18.
+Round 2 may carry 20, so it carries the last 18. Two rounds: the last byte arrives one round trip
+after the first, 100 ms later.
+
+</details>
+
+<details>
+<summary>2. You add `<link rel="preconnect" href="https://fonts.example-cdn.com">` and the waterfall still shows a new connection when the font loads. Why?</summary>
+
+Fonts are fetched anonymously, which uses a different connection pool from credentialed requests. The
+preconnect opened a credentialed connection the font cannot use. Add `crossorigin` to the link.
+
+</details>
+
+<details>
+<summary>3. Your API server keeps connections alive for 60 s, yet a client that calls it every two seconds sees each response take as many round trips as on a fresh connection, minus the handshakes. What is going on?</summary>
+
+Slow start after idle. Two seconds of silence is longer than several retransmission timeouts, so
+Linux shrinks the congestion window back towards 10 packets before the next response. Turning off
+`net.ipv4.tcp_slow_start_after_idle` on the server keeps the window between bursts.
+
+</details>
+
+<details>
+<summary>4. On a link with 2% loss, a page with twelve files is moved from HTTP/2 to HTTP/3. Head-of-line blocking is gone, but the page finishes at about the same time. Why?</summary>
+
+HTTP/3 stops a lost packet from holding up other files' bytes, but every file still shares one
+congestion window, and each loss cuts it. The time is set mostly by how slowly that one window grows
+back, not by the blocking.
+
+</details>
+
+## Recap
+
+- A new connection sends 10 packets (about 14 KB), then doubles per round trip: **slow start**.
+  100 KB needs three rounds; size costs round trips, not bandwidth.
+- The window must reach the **bandwidth-delay product** before the line itself is the limit, which
+  takes about a second or more on a fast, distant line.
+- A loss ends the doubling: CUBIC cuts the window to 70%, Reno to half, and growth turns slow.
+- 16 KB TLS records can hide the first bytes for a round trip; smaller records fix it.
+- Warm connections skip handshakes and slow start, and idle resets, HTTP/1.1's six cold connections
+  and separate pools (credentialed vs anonymous, per top-level site) take that away.
+- HTTP/2 shares one TCP connection, so one loss stalls every file; HTTP/3 removes that blocking but
+  keeps one shared window.
+
+## Where to go next
+
+<NextTopics items={[
+  { slug: 'tcp-vs-udp', why: 'TCP and UDP in depth: what each promises, and why QUIC was built on UDP.' },
+  { slug: 'http-evolution', why: 'Why HTTP/2 and HTTP/3 were built, and what changes for your servers.' },
+  { slug: 'cdn-and-edge-caching', why: 'Ending connections close to users, so slow start runs over 20 ms instead of 150.' },
+  { slug: 'latency-vs-throughput', why: 'The two numbers behind every speed problem on this page, and how to reason about each.' },
+]} />
+
+## Further reading
+
+**Specs & official docs**
+
+- [RFC 6928, Increasing TCP's initial window](https://www.rfc-editor.org/rfc/rfc6928) (2013, still the current specification) — the 10-packet first flight behind the 14 KB rule.
+- [RFC 9438, CUBIC](https://www.rfc-editor.org/rfc/rfc9438) (2023) — Linux's default congestion control and its cut to 70% on loss.
+- [RFC 9113, HTTP/2](https://www.rfc-editor.org/rfc/rfc9113) (2022, section 9.1.1 on connection reuse) — streams, frames and coalescing.
+- [RFC 9000, QUIC](https://www.rfc-editor.org/rfc/rfc9000) (2021) and [RFC 9002, QUIC loss detection](https://www.rfc-editor.org/rfc/rfc9002) (2021) — per-stream ordering and packet numbers that are never reused.
+- [Van Jacobson and Michael Karels: Congestion Avoidance and Control](https://ee.lbl.gov/papers/congavoid.pdf) (1988, kept as history) — the paper that introduced slow start after the 1986 congestion collapse.
+- [Linux ip-sysctl documentation](https://www.kernel.org/doc/html/latest/networking/ip-sysctl.html), [tcp(7)](https://man7.org/linux/man-pages/man7/tcp.7.html) and [ip-route(8)](https://man7.org/linux/man-pages/man8/ip-route.8.html) (living docs) — `tcp_slow_start_after_idle`, the RTO minimum and the `initcwnd` route option.
+- [nginx SSL module](https://nginx.org/en/docs/http/ngx_http_ssl_module.html) (living docs) — `ssl_buffer_size` and the 16 KB default record.
+- [Chromium client socket pool manager](https://chromium.googlesource.com/chromium/src/+/main/net/socket/client_socket_pool_manager.cc) (source, read October 2026) — the six-connections-per-host limit.
+
+**Engineering blogs & data**
+
+- [Chrome developers: Gaining security and privacy by partitioning the cache](https://developer.chrome.com/blog/http-cache-partitioning) (2020) — why shared copies no longer hit across sites.
+- [Chromium: Intent to Ship, network state partitioning](https://groups.google.com/a/chromium.org/g/blink-dev/c/tJa6uzXu_IA) (2022) — connections, DNS and TLS state keyed by top-level site.
+- [Cloudflare Radar 2025 Year in Review](https://blog.cloudflare.com/radar-2025-year-in-review) (2025) — HTTP version shares.
+
+**Explainers**
+
+- [web.dev: Establish network connections early](https://web.dev/articles/preconnect-and-dns-prefetch) (living docs) — preconnect and the `crossorigin` trap.
+- [Daniel Stenberg: HTTP/3 explained](https://http3-explained.haxx.se/) (living book) — TCP's head-of-line blocking and why QUIC moved off it.
