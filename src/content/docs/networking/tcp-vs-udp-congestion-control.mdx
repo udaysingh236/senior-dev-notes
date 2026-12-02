@@ -17,6 +17,9 @@ import NextTopics from '../../../components/NextTopics.astro';
 import MentalModel from '../../../components/diagrams/tcp-vs-udp-congestion-control/MentalModel.astro';
 import SlidingWindow from '../../../components/diagrams/tcp-vs-udp-congestion-control/SlidingWindow.astro';
 import RequestTimeline from '../../../components/diagrams/tcp-vs-udp-congestion-control/RequestTimeline.astro';
+import SlowStartBars from '../../../components/diagrams/tcp-vs-udp-congestion-control/SlowStartBars.astro';
+import RenoCubic from '../../../components/diagrams/tcp-vs-udp-congestion-control/RenoCubic.astro';
+import DelaySignal from '../../../components/diagrams/tcp-vs-udp-congestion-control/DelaySignal.astro';
 import CwndSim from '../../../components/sims/tcp-vs-udp-congestion-control/CwndSim.astro';
 
 ## The question
@@ -299,8 +302,14 @@ net.ipv4.tcp_rmem = 4096	131072	33554432
 | Value | Meaning |
 |---|---|
 | 4096 | the smallest buffer a TCP socket keeps, 4 KB, even when memory is short |
-| 131072 | the starting buffer, 128 KB, which gives a first advertised window of 65,535 bytes |
-| 33554432 | the most Linux will grow the buffer to on its own, 32 MB; the default lies between 128 KB and 32 MB depending on the machine's memory |
+| 131072 | **the default**: every new TCP socket starts with a 128 KB buffer |
+| 33554432 | the most Linux will grow the buffer to on its own: 32 MB on this machine (Linux picks this maximum at boot, between 128 KB and 32 MB, from the machine's memory) |
+
+One detail surprises people: a 128 KB buffer still advertises only 65,535 bytes in its first
+window. The window scale is agreed during the handshake and applies only to later segments; the
+window inside the SYN itself is never scaled ([RFC 7323](https://www.rfc-editor.org/rfc/rfc7323)),
+so it is limited to what the 16-bit field can hold, 65,535. From the next segment on, the scaled
+window can grow towards the full buffer.
 
 Linux grows each connection's buffer automatically up to the third number
 ([kernel docs](https://docs.kernel.org/networking/ip-sysctl.html), as of December 2026). A program
@@ -318,20 +327,36 @@ The receive window says what the receiver can take. On a new connection the send
 the network can take, so it starts the congestion window small, as in Part 1. Real TCP starts at
 **10 segments**, about 14.6 KB (10 × 1,460 bytes)
 ([RFC 6928](https://www.rfc-editor.org/rfc/rfc6928)). Every segment acknowledged adds one segment
-to the window, so the window doubles each round trip:
+to the window, so the window doubles each round trip.
 
-| Round trip | 1 | 2 | 3 | 4 |
+Picture a new delivery driver on their first day. You give them 10 parcels. If all 10 arrive, you
+trust them with 20 tomorrow, then 40, then 80. One lost parcel and you cut back. The driver's speed
+on the road never changes; only how much you trust them with per trip does.
+
+A 1 MB response is 1,000,000 ÷ 1,460 ≈ 685 segments. Here is every round trip it needs:
+
+| Round trip | cwnd (segments) | Sent this round trip | Sent so far (segments) | Sent so far (KB) |
 |---|---|---|---|---|
-| cwnd (segments) | 10 | 20 | 40 | 80 |
-| Sent so far | 14.6 KB | 43.8 KB | 102 KB | 219 KB |
+| 1 | 10 | 10 | 10 | 14.6 |
+| 2 | 20 | 20 | 10 + 20 = 30 | 43.8 |
+| 3 | 40 | 40 | 30 + 40 = 70 | 102 |
+| 4 | 80 | 80 | 70 + 80 = 150 | 219 |
+| 5 | 160 | 160 | 150 + 160 = 310 | 453 |
+| 6 | 320 | 320 | 310 + 320 = 630 | 920 |
+| 7 | 640 | the last 685 − 630 = 55 | 685 | 1,000 |
 
-The last row adds up the windows: 10 segments, then 10 + 20 = 30, then 30 + 40 = 70, then
-70 + 80 = 150, each times 1.46 KB (so 150 × 1.46 ≈ 219 KB).
+The KB column is the segment count times 1.46 KB, for example 150 × 1.46 ≈ 219 KB. Read it two ways.
+A 100 KB response is done in round trip 3: after two round trips only 43.8 KB has gone, and after
+three, 102 KB has. A 1 MB response needs all seven. That number depends only on how many times the
+window must double, not on the link.
 
-So a 100 KB response is done in round trip 3: after two round trips only 43.8 KB has gone, and after
-three, 102 KB has. Carry the table on and 1 MB needs 7 round trips. That number depends only on how
-many times the window must double, not on the link. This is the opening question answered: 7 round
-trips of 100 ms is 700 ms on any link.
+<Figure caption="Slow start for a 1 MB response: each round trip sends twice as much as the one before, 10, 20, 40, 80, 160, 320, and the seventh carries only the 55 segments left. The link could carry about 428 segments per round trip from the start, but the sender does not know that yet.">
+  <SlowStartBars />
+</Figure>
+
+This is the opening question answered: 7 round trips of 100 ms is about 7 × 100 = 700 ms, on any
+link, because the link speed only changes how fast each round trip's segments are pushed out, and
+at these sizes that is a few milliseconds.
 
 **Where the time goes in one ordinary request.** Take a 100 KB HTTPS response on a new connection,
 100 ms away, on a 50 Mbit/s link. Before any data moves, TCP's handshake costs one round trip, and
@@ -339,14 +364,24 @@ HTTPS adds **TLS**, the layer that encrypts the connection, whose version 1.3 co
 [TLS page](/networking/tls/) explains it). The figure lays the round trips out end to end; read it
 from top to bottom.
 
-<Figure caption="One 100 KB response on a new connection takes about 509 ms. The bytes need 16 ms of the link; the rest is two handshake round trips and three slow-start round trips, each waiting for acknowledgements before the window may grow.">
+<Figure caption="One 100 KB response on a new connection takes about 509 ms: two handshake round trips, two full slow-start round trips, and a last, short one that pushes the remaining 39 segments. The link alone could carry the 100 KB in 16 ms.">
   <RequestTimeline />
 </Figure>
 
-Two of the five round trips are handshakes, and three are slow start sending 10, 20 and then the
-last 39 segments. The link alone could have carried the 100 KB in 16 ms: 100,000 bytes × 8 =
-800,000 bits, and 800,000 ÷ 50,000,000 bits a second = 0.016 s. Nothing in this picture is lost or
-broken; it is TCP being careful.
+Here is where 509 ms comes from. 100 KB is 100,000 ÷ 1,460 ≈ 69 segments: 10 in the first
+slow-start round trip, 20 in the second, and the last 69 − 30 = 39 in the third.
+
+1. TCP handshake: 100 ms. TLS handshake: 100 ms. Running total 200 ms.
+2. Slow-start round trips 1 and 2 each wait a full round trip for their ACKs: 200 ms more, 400 ms.
+3. The last 39 segments need no ACK before the response is complete; they only have to be pushed
+   onto the link. One round trip's worth of this link is 50,000,000 ÷ 8 × 0.1 ÷ 1,460 ≈ 428
+   segments, so 39 segments take 39 ÷ 428 × 100 ≈ 9 ms. Total 409 ms.
+4. The request also had to travel to the server (50 ms one way) and the last byte has to travel
+   back to the client (50 ms): 100 ms more. Total 409 + 100 = 509 ms.
+
+The link alone could have carried the 100 KB in 16 ms: 100,000 bytes × 8 = 800,000 bits, and
+800,000 ÷ 50,000,000 bits a second = 0.016 s. Nothing in this picture is lost or broken; it is TCP
+being careful.
 
 **Same response, two settings, two links.** The calculator below does Part 1's counting for real
 sizes: round trips on a cold connection (starting at 10 segments) and a warm one (window already one
@@ -437,9 +472,6 @@ walking back towards the edge. In numbers: with the window at 100 segments when 
 100 ms path, Reno drops to 50, and needs 100 − 50 = 50 round trips of 0.1 s to climb back, which is
 5 seconds.
 
-Drawn over time, the window climbs in a straight line, drops by half at a loss, and climbs again: a
-shape engineers call a **sawtooth**.
-
 **CUBIC, the default today.** Five seconds to recover is a long time on a fast path. **CUBIC**
 ([RFC 9438](https://www.rfc-editor.org/rfc/rfc9438)), the default congestion control in the TCP
 code of Linux, Windows and Apple's systems, changes two things. It cuts less, to 70% instead of 50%.
@@ -448,7 +480,24 @@ below the window where the loss happened (called *W*max), nearly flat near it, a
 it.
 
 **Same loss, two algorithms.** Window at the loss: 100 segments, round trip 100 ms. Reno's numbers
-are 50 plus one segment per 0.1 s; CUBIC's come from RFC 9438's formula with its standard constants:
+are 50 plus one segment per 0.1 s, so 10 more every second: after 2 s, 50 + 20 = 70.
+
+CUBIC's come from RFC 9438's formula, which needs one piece of school maths: the **cube** of a
+number is that number multiplied by itself three times, so 2 cubed (written 2³) is 2 × 2 × 2 = 8,
+and the **cube root** goes back: the cube root of 8 is 2. The formula says the window *t* seconds
+after the loss is
+
+> W(*t*) = 0.4 × (*t* − *K*)³ + *W*max
+
+where *W*max is the window at the loss (100), 0.4 is the standard constant called C, and *K* is the
+number of seconds CUBIC takes to get back to *W*max. *K* comes from how far the cut went: the cut
+took away 30% of 100, which is 30 segments, and *K* is the cube root of 30 ÷ 0.4 = 75. Since
+4.2 × 4.2 × 4.2 ≈ 74, *K* is about 4.2 seconds. That is why the table has a column at 4.2 s: it is
+the moment CUBIC is back where the loss happened.
+
+One row worked out, at 6 s: 6 − 4.2 = 1.8; 1.8 × 1.8 × 1.8 ≈ 5.8; 0.4 × 5.8 ≈ 2.3; and
+100 + 2.3 ≈ 102. Before *K*, *t* − *K* is negative and so is its cube, which pulls the window below
+100: at 2 s, 2 − 4.2 = −2.2, its cube is about −10.6, 0.4 × −10.6 ≈ −4.3, and 100 − 4.3 ≈ 96.
 
 | Seconds after the loss | 0 | 2 | 4.2 | 6 | 8 |
 |---|---|---|---|---|---|
@@ -458,6 +507,16 @@ are 50 plus one segment per 0.1 s; CUBIC's come from RFC 9438's formula with its
 Notice two things. CUBIC is back near 100 within 2 seconds, while Reno is still at 70. And CUBIC then
 pauses around 100, where the last loss happened, before probing faster again; Reno climbs at the
 same steady pace the whole time.
+
+Now repeat that over many losses. On a path that drops a packet whenever the window goes past 100,
+both algorithms draw a repeating shape that engineers call a **sawtooth**:
+
+<Figure caption="The same path, losing a packet whenever the window passes 100 segments. Reno falls to 50 and climbs back in a straight line over 5 seconds. CUBIC falls only to 70, climbs fast, then creeps up to 100, so it spends most of its time near the top.">
+  <RenoCubic />
+</Figure>
+
+The area under each line is how much data gets through. CUBIC's line stays high; Reno's spends
+half of each tooth far below the limit.
 
 **What one loss in a hundred costs.** Now the puzzle from "Going deeper". On a path with random
 loss, the sawtooth never ends: every time the window climbs, another loss cuts it. Here is the
@@ -505,12 +564,23 @@ worth, and anything beyond that is dropped.
 
 <CwndSim />
 
-At the defaults (a 1 MB response, 100 ms away, 50 Mbit/s), the first response climbs 10, 20, 40,
-80, 160, 320 and finishes in the seventh round trip, **713 ms**. The link alone needs 260 ms: one
-100 ms round trip plus 160 ms to push the bytes (1 MB is 1,000,000 × 8 = 8,000,000 bits, and
-8,000,000 ÷ 50,000,000 = 0.16 s). The second response, on the now warm connection, takes about
-that. Slide the bandwidth to 1,000 Mbit/s and the first response takes 701 ms: twenty times the
-bandwidth bought 713 − 701 = 12 ms.
+At the defaults (a 1 MB response, 100 ms away, 50 Mbit/s), the first response matches the slow-start
+table: six bars of 10, 20, 40, 80, 160 and 320 segments, then a short seventh bar with the last 55.
+It takes **713 ms**:
+
+1. Six full round trips, each waiting for ACKs: 6 × 100 = 600 ms.
+2. The last 55 segments only have to be pushed onto the link: 55 ÷ 428 × 100 ≈ 13 ms.
+3. The request's trip to the server and the last byte's trip back, 50 ms each: 100 ms.
+4. 600 + 13 + 100 = 713 ms.
+
+The sim also prints what "the link alone" would need: 260 ms. Even a perfect sender pays step 3,
+the 100 ms of travel, because the request must reach the server and the last byte must come back.
+On top of that it needs 160 ms to push the bytes (1 MB is 1,000,000 × 8 = 8,000,000 bits, and
+8,000,000 ÷ 50,000,000 = 0.16 s). 100 + 160 = 260 ms.
+
+The second response, on the now warm connection, takes those 260 ms; the next section shows why.
+Slide the bandwidth to 1,000 Mbit/s and the first response takes 701 ms: twenty times the bandwidth
+bought 713 − 701 = 12 ms, because only step 2 got shorter.
 
 Then set the response to 5,000 KB and random loss to 1%. The window never gets near the pipe: each
 loss cuts it, and it climbs back by only a few segments per round trip. The sim settles at about
@@ -529,13 +599,31 @@ window before sending again, because what it learned about the path may be out o
 is `tcp_slow_start_after_idle`, on by default
 ([kernel docs](https://docs.kernel.org/networking/ip-sysctl.html), as of December 2026).
 
-In the simulation, slide the idle gap to 1,000 ms. The window halves once for every RTO of idle time:
-1,000 ÷ 300 ≈ 3 times, so it falls from 640 segments to 640 ÷ 2 ÷ 2 ÷ 2 = 80. Same input, two
-settings:
+First, where the warm window comes from. In the first response, round trip 6 sent 320 segments and
+all 320 were acknowledged, so the window grew by 320, to 320 + 320 = **640 segments**. Round trip 7
+sent only 55, fewer than the window allowed, and Linux does not grow a window that was not the limit,
+so the connection ends the response at 640. That is more than the pipe's 428 segments; the sim's
+router can hold one more pipe's worth, 428, in its waiting line, so 640 fit without a loss.
+
+**No idle gap.** The next response starts with 640. It sends 640 segments at once: 428 fill the
+pipe and the rest wait in the router's line, so pushing all 640 takes 640 ÷ 428 × 100 ≈ 150 ms.
+The last 685 − 640 = 45 segments take 45 ÷ 428 × 100 ≈ 10 ms. Add the 100 ms of travel:
+150 + 10 + 100 = 260 ms, the same as the link alone.
+
+**An idle gap of 1,000 ms.** Slide the idle gap to 1,000 ms. Linux halves the window once for every
+full RTO of silence. The gap contains three full RTOs (at 300, 600 and 900 ms; 1,000 ÷ 300 ≈ 3.3),
+so the window goes 640 → 320 → 160 → 80. The response then climbs again from 80:
+
+1. Round trip 1 sends 80, round trip 2 sends 160, round trip 3 sends 320: 80 + 160 + 320 = 560
+   segments in 3 × 100 = 300 ms.
+2. The last 685 − 560 = 125 segments are pushed in 125 ÷ 428 × 100 ≈ 29 ms.
+3. Plus the 100 ms of travel: 300 + 29 + 100 = 429 ms.
+
+Same response, two settings:
 
 | Idle gap between responses | Window at the next response | Time for each warm 1 MB response |
 |---|---|---|
-| 0 ms | 640 segments | about 260 ms |
+| 0 ms | 640 segments | 260 ms |
 | 1,000 ms | 80 segments | 429 ms |
 
 This is the trap in "we reuse connections, so slow start is not our problem": a connection that
@@ -554,6 +642,16 @@ A 1 means on, the default; 0 turns the shrink off for every connection on that m
 Everything so far waits for a loss to learn that it went too far, and a loss means a queue already
 overflowed. The newer ideas look at something that changes earlier: delay. When a router's waiting
 line grows, packets wait longer in it, so round trips get longer before anything is dropped.
+
+Picture a toll plaza. While cars arrive slower than the booths can serve them, nobody queues and the
+crossing takes its normal time. Once they arrive faster, a queue forms and every crossing takes a bit
+longer; only much later does the queue reach back to the highway and cars get turned away. A driver
+who watches the crossing time can slow down at the first sign of a queue, long before anyone is
+turned away.
+
+<Figure caption="As the window grows past the pipe, the router's waiting line fills and every round trip gets longer, long before the line overflows and drops a packet. HyStart and BBR react to the rising delay; Reno and CUBIC react only to the drop.">
+  <DelaySignal />
+</Figure>
 
 **HyStart.** Linux's CUBIC watches the round-trip time during slow start, and when it starts rising,
 leaves slow start before the first loss. It rarely overshoots as hard as the sim's 5 MB run
@@ -578,15 +676,7 @@ net.ipv4.tcp_congestion_control = bbr
 
 Most of the time you do not choose: the operating system does. You choose when you run the servers.
 
-| | Reno | CUBIC | BBR |
-|---|---|---|---|
-| Signal it reacts to | loss | loss | measured bandwidth and minimum round trip |
-| Cut on a loss | to 50% | to 70% | only when loss passes a threshold |
-| Regrowth | one segment per round trip | by elapsed time, flat near the last loss | paced at the measured rate |
-| Random loss of 1% | very slow | slow | holds up well |
-| Status | the classic, used to describe TCP | default in Linux, Windows and Apple systems | an IETF draft; available in Linux |
-
-One line to remember each:
+You have met all three; one line to remember each:
 
 - **Reno**: halve on loss, add one per round trip; the sawtooth.
 - **CUBIC**: cut less, regrow by the clock, pause where it last fell.

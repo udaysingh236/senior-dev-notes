@@ -381,3 +381,17 @@ slow-start section (which defined it) moved away (now defined there); "interpola
 IPv6 unexplained in the Kubernetes story; microseconds in the `tcp_rto_min_us` row; 640 KB a second
 without its working; "50 ms late" in the per-piece table read as lateness rather than normal travel
 time (now a delay column). Open items: none.
+
+### Reviewer fixes, 2026-12-02
+
+- Delayed ACK made consistent: Linux waits 40 to 200 ms (`TCP_DELACK_MIN` = HZ/25, `TCP_DELACK_MAX`
+  = HZ/5 in include/net/tcp.h, read 2026-12-02,
+  https://github.com/torvalds/linux/blob/master/include/net/tcp.h); RFC 9293 caps it at 500 ms. The
+  Windows 200 ms figure was dropped: its Microsoft sources are pre-2020.
+- `tcp_syn_linear_timeouts` confirmed in Linux 6.5: present in the v6.5 ip-sysctl docs, absent in
+  v6.4. https://www.kernel.org/doc/html/v6.5/networking/ip-sysctl.html
+- Scenario 3 timing aligned: fast retransmit is a little over one round trip (160 ms on a 100 ms
+  path), not one round trip.
+- "Rebuild on UDP" turned into one game scenario table; the TCP-in-TCP VPN paragraph cut, the
+  GitHub amplification story shortened to two sentences.
+- Slow-start summary now states the 100 ms round trip and shows 10 … 320 and 685 segments.

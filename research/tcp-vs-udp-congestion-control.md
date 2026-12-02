@@ -45,3 +45,15 @@ HyStart and BBR, with a one-line way to remember each at the end.
 Found and fixed: IETF and RFC undefined where RFC 8085 first appears; socket option undefined at
 `SO_RCVBUF`; "easy to follow" (banned word) in the setup; link-alone time arithmetic. Open items:
 none.
+
+### Reviewer fixes, 2026-12-02
+
+Traced `cwnd-model.ts` by hand at its defaults (pipe 428 segments, queue 428, RTO 300 ms, 685
+segments): cold rounds 10, 20, 40, 80, 160, 320 then 55 → 600 + 55/428 × 100 (12.9) + 100 = 713 ms;
+window ends at 640 (doubled after round 6, not grown in the app-limited round 7); warm 640/428 × 100
+(149.5) + 45/428 × 100 (10.5) + 100 = 260 ms; idle 1,000 ms halves three times to 80, then
+80 + 160 + 320 in 300 ms and 125/428 × 100 (29.2) + 100 → 429 ms. Request timeline: 200 + 200 +
+39/428 × 100 (9.1) + 100 = 509 ms. CUBIC K = cube root of 75 ≈ 4.22 s. RFC 7323: the window in a
+SYN is never scaled, so a 128 KB default buffer advertises 65,535 first. Added diagrams: slow-start
+bars, Reno vs CUBIC sawtooth, delay rising before loss (checked light and dark at about 300 px).
+Cut the Reno/CUBIC/BBR comparison table (third description). Open items: none.
