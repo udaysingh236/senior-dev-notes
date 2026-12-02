@@ -176,3 +176,20 @@ Read top to bottom as a final-year student. Fixed: "fingerprint" now defined whe
 "stale" defined in the ETag building block; payment amounts stated as whole rupees in Part 1.
 
 Open items: none.
+
+## Reviewer fixes (2026-12-01)
+
+- Editors sim: setup described in words before it (five fields with four editors: one shared stock
+  field plus one per editor; the three sliders and their defaults). "More than half" now has its
+  working, from the sim model run headless at the defaults for 30 s of sim time with seeds 1-5:
+  blind PUT lost 99 of about 162 (61%), and 56%-64% across the five seeds; If-Match lost 0 with
+  115-132 412s; merge PATCH lost 4%-8%.
+- Crash while a key is "in progress": described, with a pointer to the idempotency keys page.
+- 204 and 422 named where they first appear; scenario 3 now charges at 2 s, matching Part 1.
+- "Finer-grained version" taught in the body after the sim.
+- Field mask row: the content type is `application/json`, with the mask as an `update_mask`
+  parameter (AIP-134).
+- Building-block examples now build on the Part 1 walk instead of retelling it; Stripe's key
+  behaviour stated once (the retry section); the Stripe bullet left "How real systems do it".
+
+Open items: none.

@@ -42,3 +42,16 @@ paise written as 119,900 rather than in lakh notation; the money gotcha says why
 examples use whole rupees.
 
 Open items: none.
+
+## Reviewer fixes (2026-12-01)
+
+- A table of every status code the page uses, with a one-line plain meaning, before the figure;
+  "404 not 403" explained with an enumeration example.
+- The 504-on-POST row says how to check (`GET /payments?order=9001`) and the limit of that check.
+- The two-column index `(customer_id, id)` explained with a phone-book picture and the 9005 example.
+- The Python and JavaScript snippets now show the `Status` enum and `STATUSES` list (example file
+  re-run; output unchanged).
+- Repetition cut: "504 on POST without a key" kept in the table, the 502/504 bullet and Check
+  yourself; the Microsoft/Zalando enum rule and AIP-151 each kept once.
+
+Open items: none.

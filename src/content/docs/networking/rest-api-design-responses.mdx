@@ -179,8 +179,8 @@ cursor is the safer default.
 ## Going deeper
 
 Part 1 gave each response a job. Production asks harder questions. Why is it wrong to tell a client
-"never retry a 4xx", when `409`, `412` and `429` are all 4xx and all retryable? Why must the client
-not resend a `POST` after a `504`, though it may resend a `GET`? Why does adding one value to a status
+"never retry a 4xx", when `409`, `412` and `429` are all 4xx and all retryable? Why can a 5xx mean the
+work was done? Why does adding one value to a status
 field crash apps that a whole new field never crashed? And why does a page of orders sometimes show
 the same order twice?
 
@@ -202,9 +202,9 @@ a free-text `"error"` message in the body. A client built on it retries on 5xx, 
 shows the message to the user.
 
 Each part of that breaks somewhere. A `412` is a 4xx, and giving up on it throws away an edit that
-would succeed after one fresh read. A `504` on a payment is a 5xx, and retrying it without an
-idempotency key can charge twice, because the server behind the gateway may have finished. And a
-client that branches on the message text breaks the day someone fixes a typo in it.
+would succeed after one fresh read. Some 5xx answers arrive after the work was already done, so
+retrying them blindly can do it twice (the table below shows a case). And a client that branches on
+the message text breaks the day someone fixes a typo in it.
 
 The cheat sheet sorts codes by **whose fault** it was. A client needs them sorted by **what to do
 next**. That is the first section.
@@ -214,8 +214,32 @@ next**. That is the first section.
 ### Status codes a program can act on
 
 A status code is the first thing a client program branches on, and so do proxies, load balancers,
-monitoring and **retry libraries** (code that resends failed requests for you). The useful way to
-group the codes is by what the client should do next:
+monitoring and **retry libraries** (code that resends failed requests for you). Before grouping
+them, here is what each code this page uses means, in one line:
+
+| Code | Name | What it means in plain words |
+|---|---|---|
+| `200` | OK | done; here is the answer |
+| `201` | Created | done; a new resource was made, and `Location` says where |
+| `202` | Accepted | taken in, but not finished yet |
+| `204` | No Content | done; nothing to send back |
+| `400` | Bad Request | the request is broken: malformed JSON, a missing part |
+| `401` | Unauthorized | I do not know who you are: no login, or the token expired |
+| `403` | Forbidden | I know who you are, and you may not do this |
+| `404` | Not Found | nothing at this address, as far as you are allowed to know |
+| `405` | Method Not Allowed | this address exists but does not accept this method, such as `DELETE` |
+| `409` | Conflict | this clashes with the current state: a duplicate, or a key still in progress |
+| `410` | Gone | it was here, and it has been removed for good |
+| `412` | Precondition Failed | your `If-Match` no longer holds: someone changed it since you read |
+| `415` | Unsupported Media Type | I do not accept the format named in your `Content-Type` |
+| `422` | Unprocessable Content | I understood the request, and its content is not valid: a negative amount |
+| `429` | Too Many Requests | you are sending too fast; slow down |
+| `500` | Internal Server Error | the server broke while handling this |
+| `502` | Bad Gateway | a server in front got a bad answer from the server behind it |
+| `503` | Service Unavailable | overloaded or down for now; come back later |
+| `504` | Gateway Timeout | a server in front stopped waiting for the server behind it |
+
+The useful way to group these codes is by what the client should do next:
 
 <Figure caption="The useful question about a status code is what the client should do next. Retrying a 422 or a 403 only repeats the mistake; giving up on a 503 or a 429 loses work that would have succeeded.">
   <StatusActions />
@@ -233,24 +257,28 @@ built on the "retry 5xx, give up on 4xx" cheat sheet, and one that groups by nex
 | `429` on the `GET` | gives up | waits for `Retry-After`, then retries | grouping |
 | `422` on the `POST` | gives up | gives up and shows the problem | both |
 | `504` on the `GET` | retries | retries | both |
-| `504` on the `POST`, no key | retries: may charge twice | does not resend; checks whether the payment exists | grouping |
+| `504` on the `POST`, no key | retries: may charge twice | does not resend; asks `GET /payments?order=9001` whether a payment exists, and pays again only if none does | grouping |
 
 What to notice: the cheat-sheet client gets three rows of six wrong. Two of them lose work that would
-have succeeded, and one charges a customer twice.
+have succeeded, and one charges a customer twice. The grouping client's check in the last row has a
+limit: if the first payment is still running behind the gateway, the list may not show it yet. That
+is why a payment `POST` should carry an idempotency key in the first place.
 
 The distinctions that matter most in practice:
 
-- **`409` vs `412` vs `422`.** `412` means "your precondition failed": the client's `If-Match` was
-  stale. `409` means "this conflicts with the current state" in some other way: a duplicate
-  username, or a request whose idempotency key is still in progress. `422` means "I understood the
-  request and it is invalid": a negative amount. A client reads again on the first two and fixes its
-  input on the third.
+- **`409` vs `412` vs `422`.** All three say "not like this", but they lead to different moves. On
+  `412` and `409` the data changed or is busy, so the client reads again and retries. On `422` the
+  request itself is wrong, so the client fixes its input; reading again would change nothing.
 - **`502` and `504` are safe to retry only for idempotent requests, or with a key.** Both come from a
   gateway, the forwarding server from Part 1: `502` means the server
   behind it gave a bad answer, `504` that it did not answer in time. In both cases the server behind
   it may already have done the work.
-- **`404`, not `403`, for a resource the caller may not see**, when even revealing that it exists
-  leaks information: an order ID that belongs to someone else.
+- **`404`, not `403`, for a resource the caller may not see.** A `403` says "this exists, and you
+  may not have it", which already tells the caller something. Say order 9001 belongs to another
+  customer. If `GET /orders/9001` answers `403` and `GET /orders/9999` answers `404`, anyone can try
+  numbers one by one and learn which orders exist, and so roughly how many orders the shop takes.
+  Answering `404` to both reveals nothing; `403` is for things the caller already knows exist, such
+  as an admin page.
 
 :::caution[One thing beginners often confuse]
 "4xx means the client's fault, so never retry it" is half true. It means retrying the **same request
@@ -517,8 +545,12 @@ LIMIT 2;
 | `ORDER BY id DESC` | newest first, the same order on every page |
 | `LIMIT 2` | one page |
 
-With an index on `(customer_id, id)`, the database finds order 9005's place directly and reads the
-next two rows, however deep into the list the page is.
+An index can be built on two columns at once, here `(customer_id, id)`. It keeps the rows sorted
+by the first column, and within each value of the first by the second, like a phone book sorted by
+surname and then by first name. So all of customer 77's orders sit together, in ID order: 9001,
+9002, 9003, 9004, 9005, 9006. To answer the query, the database jumps to customer 77, then to
+order 9005 within that customer, and reads the next two entries below it: 9004 and 9003. It does
+that in the same few steps whether the page is the second or the five-thousandth.
 
 :::caution[One thing beginners often confuse]
 A cursor is not a page number in disguise. The client must not build one, change one or read meaning
@@ -584,6 +616,12 @@ def next_action(status: int, idempotent: bool, problem: dict | None = None) -> s
         return "stop"
     return "retry later" if status >= 500 else "stop"
 
+class Status(Enum):  # from enum import Enum
+    PENDING = "pending"
+    PAID = "paid"
+    SHIPPED = "shipped"
+    UNKNOWN = "unknown"  # the tolerant reader's way out
+
 def decode_tolerant(text: str) -> dict:
     order = json.loads(text)
     try:
@@ -623,6 +661,8 @@ function nextAction(status, idempotent, problem = null) {
   return status >= 500 ? 'retry later' : 'stop';
 }
 
+const STATUSES = ['pending', 'paid', 'shipped'];
+
 function decodeTolerant(text) {
   const order = JSON.parse(text);
   if (!STATUSES.includes(order.status)) order.status = 'unknown'; // show "other", keep going
@@ -637,8 +677,7 @@ const cursorPage = (orders, after, limit) =>
 </Tabs>
 
 Read it like this. `next_action` checks the five groups in order and looks at the problem's `type`
-only to say which fix is needed; it never reads `title` or `detail`. The same `504` gives two
-different answers depending on whether the request was idempotent. `decode_tolerant` turns any
+only to say which fix is needed; it never reads `title` or `detail`. `decode_tolerant` turns any
 status it does not know into "unknown" instead of failing. `cursor_page` starts after a named order,
 so inserts and deletes before it cannot shift the page. The demo prints:
 
@@ -681,10 +720,6 @@ Full code and run instructions:
   parameters, new response properties, reordered properties and changed ID formats as compatible
   ([Stripe API versions](https://docs.stripe.com/api-versions), as of October 2026), so a Stripe
   client must be a tolerant reader.
-- **Google's API Improvement Proposals** (AIPs) define one operation resource for long-running work
-  across Google Cloud ([AIP-151](https://google.aip.dev/151)).
-- **Microsoft's** and **Zalando's** public API guidelines both write the enum rule down: new values
-  will appear, and clients must handle values they do not know.
 
 ## Gotchas and war stories
 
@@ -730,8 +765,7 @@ themselves on public, long-lived APIs read by apps you cannot update.
 **"Your API returns an error. How should the client decide whether to retry?"** A strong answer
 groups codes by next step rather than 4xx vs 5xx: `429` and `503` wait for `Retry-After`, `409` and
 `412` read again, `422` and `400` fix the request, `502` and `504` retry only idempotent or keyed
-requests. Follow-up: *"Why not retry a `504` on `POST`?"* The server behind the gateway may have
-finished.
+requests.
 
 **"How do you add a field, or a new status value, without breaking clients?"** Additive changes are
 safe if clients are tolerant readers. The exception is enumerations: document enums as extensible
@@ -797,7 +831,6 @@ retry does not start a second export.
 
 - A response is an instruction to a program. Group status codes by next step: retry later, read
   again, new credentials, fix the request, stop.
-- `502` and `504` may mean the work was done: retry only idempotent or keyed requests.
 - Errors use **Problem Details**; programs branch on `type`, people read `title` and `detail`. Never
   `200` with an error inside, and never `500` for bad input.
 - **Servers only add, clients tolerate**; a new field is skipped, but a new enum value breaks closed

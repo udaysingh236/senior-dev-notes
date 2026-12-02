@@ -188,10 +188,9 @@ user means to do, and sends on every attempt at that action.
 **Why it exists.** `POST` is not idempotent, so the server needs a way to tell "the same payment
 again" from "a second payment". The key is that way.
 
-**Example.** The customer taps "Pay" for order 9001, and the app creates the key
-`8e03978e-40d5-43e8-bc93-6894a57f9324`. Attempt 1 charges the card; the server stores "key →
-`201 Created`, `pay_0003`". Attempt 2 carries the same key; the server finds it and returns the
-stored `201` with `pay_0003` without charging. Tomorrow's order gets a new key.
+**Example.** The ticket number in step 3 of the walk is an idempotency key. What the walk did not
+say is when it is made: once, when the customer taps "Pay" for order 9001, and never again for that
+payment, however many attempts follow. Tomorrow's order gets a new key.
 
 **The technical version.** The key travels in a request **header**, a name–value line sent with the
 request before its body, named `Idempotency-Key`. Its value is usually a **UUID** (universally unique
@@ -208,10 +207,9 @@ time the resource changes.
 **Why it exists.** To tell "the copy I read" from "what is on the server now", the client needs
 something it can send back that the server can compare.
 
-**Example.** `GET /products/42` at 10:00 returns the kettle and the header `ETag: "v3"`. After
-Asha's save the kettle is at version 4, so a fresh `GET` returns `ETag: "v4"`. Ravi's copy still says
-`"v3"`, and the two labels show that his copy is out of date. An out-of-date copy is called
-**stale**.
+**Example.** The version label in step 5 of the walk travels as an ETag: `GET /products/42`
+returns the kettle with the header `ETag: "v3"`. A client holding `"v3"` while the server is at
+`"v4"` knows its copy is out of date. An out-of-date copy is called **stale**.
 
 **The technical version.** ETag stands for "entity tag" (RFC 9110). It is **opaque**: the client
 must not read meaning into it, only send it back. The server can build it from a version counter, a
@@ -228,9 +226,9 @@ resource is still at the version I read".
 **Why it exists.** Without it, the server cannot know that a client's copy is stale, so it overwrites
 a newer change. With it, the server refuses the stale save, and the client finds out.
 
-**Example.** Ravi's `PUT /products/42` carries the header `If-Match: "v3"`. The kettle is at `"v4"`,
-so the server answers `412 Precondition Failed` and changes nothing. Ravi's dashboard reads `"v4"`,
-re-applies stock 9, and sends `If-Match: "v4"`. That save succeeds, and the kettle becomes `"v5"`.
+**Example.** Step 5's "only if the kettle is still at `v3`" is written as the header
+`If-Match: "v3"` on the `PUT`. When it does not hold, the answer is `412 Precondition Failed`, and
+the client's next move is always the same: read again, redo the change, send the new version.
 
 **The technical version.** `If-Match` is a **precondition** header defined in RFC 9110: the server
 must check it before doing the write, and answer `412` if it does not hold. The technique is called
@@ -367,7 +365,7 @@ second time, and look at the cart after each:
 | Request | Cart after the first call | Cart after an identical second call | Idempotent? |
 |---|---|---|---|
 | `PUT /carts/7/items/3 {"qty": 2}` | item 3 has qty 2 | item 3 still has qty 2 | Yes |
-| `DELETE /carts/7/items/3` | 2 items; answer `204` | still 2 items; answer `404` | Yes: same effect, different answer |
+| `DELETE /carts/7/items/3` | 2 items; answer `204 No Content` ("done, nothing to send back") | still 2 items; answer `404 Not Found` | Yes: same effect, different answer |
 | `POST /carts/7/items {"sku": "K1"}` (`sku` is a product code) | 4 items | 5 items | No |
 | `PATCH /carts/7/items/3 {"qty": "+1"}` (an increment) | qty 2 | qty 3 | No |
 
@@ -464,11 +462,13 @@ far as it knows: it charges once and stores K. One charge.
 
 | Moment | What arrives at the server | Key table after | Charges | What the app sees |
 |---|---|---|---|---|
-| 0 s | attempt 1, with K | K → done, `201`, `pay_0003` | 1 | nothing; the answer is lost |
+| 0 s | attempt 1, with K | K → in progress | 0 (the card call is running) | waiting |
+| 2 s | the card company says "charged" | K → done, `201`, `pay_0003` | 1 | nothing; the answer is lost |
 | 10 s | nothing; the app times out | unchanged | 1 | a timeout |
 | 10 s | attempt 2, with K | unchanged: K is found, so nothing runs | 1 | `201`, `pay_0003`, the stored answer |
 
 What to notice: the second attempt never reaches the card company. It is answered from the table.
+(The "in progress" row in the first line is explained by the next scenario.)
 
 *Scenario 4: the retry arrives while the first attempt is still running.* Now the card company is
 slow and takes 15 seconds. The app gives up at 10 seconds and retries while attempt 1 is still
@@ -501,12 +501,19 @@ What to notice: with one transaction there is never a payment without its key. W
 call to another system that your database cannot undo, such as the card company, scenario 4's
 "in progress" row is the answer: write K first, call out, then mark K done.
 
+That leaves one gap. If the server crashes after the card company charged but before K is marked
+done, K stays "in progress", and every retry gets `409` for ever. The server needs a recovery step:
+a job that finds keys stuck "in progress" for too long, asks the card company whether that charge
+went through, and then marks K done or deletes it so a retry can run. How to build that step is on
+the [idempotency keys page](/messaging/idempotency-keys/).
+
 *Scenario 6: the same key with a different request.* A buggy app reuses K for order 9002, for
 ₹999. Replaying the answer for order 9001 would tell the app that a ₹999 payment succeeded when it
 never happened. So the server stores a **fingerprint** of the first request with K: the request
 body turned into one fixed piece of text, so that two identical requests always give the same text.
 It compares the new request's fingerprint with the stored one, sees ₹999 where it stored ₹1,199,
-and rejects the reuse with `422`. Nothing is charged.
+and rejects the reuse with `422 Unprocessable Content`, the code for "I understood this request,
+and it is not valid". Nothing is charged.
 
 :::caution[One thing beginners often confuse]
 The key belongs to the action the user meant, not to the HTTP request. An app that makes a fresh key
@@ -527,8 +534,9 @@ done) and, once done, the stored status and body. On every `POST` with a key, it
 4. If it is there and "done", send the stored status and body again. Do no work.
 5. When the work finishes, store the status and body with the key and mark it "done".
 
-Keys cannot be kept forever. Stripe stores the first result for each key, including errors, compares
-the parameters of later requests with it, and may delete keys once they are at least 24 hours old
+Keys cannot be kept forever. Stripe accepts an `Idempotency-Key` on every `POST` without requiring
+one, stores the first result for each key, including errors, compares the parameters of later
+requests with it, and may delete keys once they are at least 24 hours old
 ([Stripe](https://docs.stripe.com/api/idempotent_requests), as of October 2026). That sets the
 contract: a retry must come within a day.
 
@@ -538,8 +546,7 @@ caller, such as the `ClientToken` on calls to EC2, Amazon's service for renting 
 The IETF is standardising the `Idempotency-Key` header. As of October 2026 it is still an
 **Internet-Draft**, a proposal that has not yet become an RFC
 ([draft-ietf-httpapi-idempotency-key-header](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)).
-How long to keep keys, how to recover after a crash, and how to handle operations of several steps
-are the subject of the [idempotency keys page](/messaging/idempotency-keys/).
+How long to keep keys and how to handle operations of several steps are covered there too.
 
 **Why it matters at scale.** The scenarios show one payment. What does it look like with thousands?
 The sim below runs three clients side by side on the same network. A user makes one payment every
@@ -677,22 +684,48 @@ jobs and admin tools. A script that updates prices directly in the database with
 version makes every ETag a lie.
 
 **Why it matters at scale.** Two editors and one race show the mechanism. How often does it bite
-when editors keep working all day? In the sim, several editors keep repeating one cycle: read the
-product, think for a while (300 ms by default), then write one field back as "what I read, plus
-one". Because every edit adds exactly one, a lost edit shows up as a missing +1. The product has one
-field everybody edits (stock) and one field per editor. Three lanes write back three ways: a blind
-`PUT` of the whole product, a `PUT` with `If-Match`, and a `PATCH` that sends only the changed
-field (the next section explains `PATCH`):
+when editors keep working all day? The sim below answers that. Here is its setup in words before you
+press Play.
+
+- **The product** has five number fields, all starting at 0, when there are four editors. One field,
+  stock, is **shared**: any editor may change it. The other four belong one to each editor, like
+  four people who each look after the description in one language. So two editors can collide on
+  stock, or each change their own field of the same product.
+- **Each editor** repeats one cycle: read the product, think for a while, then write one field back
+  as "what I read, plus one". Because every edit adds exactly one, the fields should add up to the
+  number of edits answered `200 OK`. Every missing +1 is a lost edit.
+- **The sliders** set the number of editors (4 by default), the thinking time between the read and
+  the write (300 ms by default, about a third of a second), and how often an edit goes to the shared
+  stock field instead of the editor's own field (25% by default, one edit in four).
+- **The three lanes** run the same editors three ways: a blind `PUT` of the whole product, a `PUT`
+  with `If-Match`, and a `PATCH` that sends only the changed field (the next section explains
+  `PATCH`).
 
 <LostUpdateSim />
 
-Three things to take away. Blind `PUT` loses a large share of edits under ordinary conditions (four
-editors, a third of a second between read and write), and **every one of those writes answered
-`200 OK`**. `If-Match` loses nothing, but because the ETag covers the whole product, it also rejects
-edits to *different* fields, so its retries grow with the number of editors. And a `PATCH` that sends
-only the changed field avoids conflicts between different fields for free, but gives no protection
-when two clients change the same field from a stale read. In practice: `PATCH` for independent
-fields, plus `If-Match` where a field is read, changed and written back.
+Three things to take away. First, blind `PUT` loses more than half of its edits, and **every one
+of those writes answered `200 OK`**. Here are the numbers from one 30-second run at the defaults:
+the blind lane answered about 160 writes with `200 OK`, and about 100 of those edits were missing
+from the product at the end. 100 ÷ 160 ≈ 0.62, so about 62% were lost. Five runs with different
+random seeds gave 56% to 64%. It is that high because each blind `PUT` writes back the whole
+product as it was read, so it undoes every other editor's write from the last 300 ms, not only
+writes to the same field.
+
+Second, `If-Match` loses nothing, but because the ETag covers the whole product, it also rejects
+edits to *different* fields, so its retries grow with the number of editors. In the same run it
+answered about 120 saves with `412` and made the editors read again.
+
+Third, a `PATCH` that sends only the changed field avoids conflicts between different fields for
+free, but gives no protection when two clients change the same field from a stale read. In the same
+run it lost about 7% of its edits, all on the shared stock field.
+
+Those `412`s on different fields have one more fix: a **finer-grained version**, meaning one version
+number per field, or per group of fields, instead of one for the whole product. Say stock has its
+own version and each editor's field has its own. An edit to one editor's field is then checked only
+against that field's version, so it no longer collides with an edit to stock. The cost is more
+versions to store and send. In practice: `PATCH` for independent fields, plus `If-Match` where a
+field is read, changed and written back, and a finer-grained version when one ETag for everything
+causes too many `412`s.
 
 **The neighbour: a lock.** Now that the optimistic version is clear, compare it with the other way
 to stop a lost update. A **lock** is a marker one request holds on the row so that others must wait
@@ -734,7 +767,7 @@ it uses in the **`Content-Type`** header, the header that says what format the b
 | Whole replacement | `application/json` with `PUT` | the entire resource |
 | JSON Merge Patch ([RFC 7396](https://www.rfc-editor.org/rfc/rfc7396)) | `application/merge-patch+json` | a partial document: the fields to set |
 | JSON Patch ([RFC 6902](https://www.rfc-editor.org/rfc/rfc6902)) | `application/json-patch+json` | a list of operations |
-| Field mask (Google's APIs) | ordinary JSON plus a list of field names | the new values, and the names of the fields that may change |
+| Field mask (Google's APIs) | `application/json`; the field names travel beside the body, as an `update_mask` parameter | the new values, and the names of the fields that may change |
 
 You already know the first. We go from there to the cleverest.
 
@@ -937,9 +970,6 @@ the same database as the payment, written in the same transaction. Full code and
 
 ## How real systems do it
 
-- **Stripe** accepts an `Idempotency-Key` on every `POST` without requiring one, stores the first
-  response for each key (including errors) and replays it, and rejects a reused key with different
-  parameters ([Stripe](https://docs.stripe.com/api/idempotent_requests), as of October 2026).
 - **GitHub** sends an `ETag` on most responses and uses it the caching way. A client can poll with
   `If-None-Match: "<etag>"`, and if nothing changed the answer is `304 Not Modified` with no body.
   GitHub does not count such an answer to an authorised request against its main rate limit, which

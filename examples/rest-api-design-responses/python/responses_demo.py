@@ -40,7 +40,7 @@ def next_action(status: int, idempotent: bool, problem: dict | None = None) -> s
 
 # 2. A new value in an old app ---------------------------------------------------------------
 
-class Status(Enum):
+class Status(Enum):  # from enum import Enum
     PENDING = "pending"
     PAID = "paid"
     SHIPPED = "shipped"
