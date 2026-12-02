@@ -1,0 +1,834 @@
+---
+title: REST API Responses
+description: What a REST API should send back so that a client program knows what to do next, explained with one shop app. Status codes grouped by the client's next step, Problem Details error bodies, changing responses without breaking old apps, 202 for long-running work, and offset vs cursor pagination.
+tagline: What a server should send back so a program knows what to do next, and how responses can change without breaking the apps already reading them.
+difficulty: intermediate
+track: networking
+prerequisites: [rest-api-design, how-the-web-works]
+next: [api-versioning, pagination, retries-and-backoff, rate-limiting, webhooks]
+lastReviewed: 2026-12-01
+sidebar:
+  order: 5.5
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Figure from '../../../components/Figure.astro';
+import NextTopics from '../../../components/NextTopics.astro';
+import MentalModel from '../../../components/diagrams/rest-api-design-responses/MentalModel.astro';
+import StatusActions from '../../../components/diagrams/rest-api-design-responses/StatusActions.astro';
+import LongRunning from '../../../components/diagrams/rest-api-design-responses/LongRunning.astro';
+
+## The question
+
+Your shop's app gets an error back from the API. Should it try again, fix what it sent, or give up?
+A month later you add one new value to an order's `status`, and last month's app shows a blank
+order screen to everyone who has not updated. How does a response tell a program what to do next,
+and how can it change without breaking the programs already reading it?
+
+The short answer: a response is an instruction to a program, not a message to a person. Its status
+code says what kind of next step to take, its error body names the exact problem in a field a
+program can compare, and both have to keep meaning the same thing for years. So the server only
+ever adds to what it sends, and the app is written to cope with what it has not seen before.
+
+This page builds on [REST API Design](/networking/rest-api-design/), which explains resources,
+methods, idempotency keys, ETags and `If-Match`, and the idea of a tolerant reader. Here we look at
+everything that comes back.
+
+## The idea in plain words
+
+Start with a picture you know: the slip a courier leaves when a delivery does not go to plan. It
+has a row of printed boxes, and the courier ticks one: "will try again tomorrow", "address
+incomplete", "collect from the depot after 3 pm". Under the boxes is a line for a handwritten note.
+
+You can act on the ticked box without reading the note. "Try again tomorrow" means wait. "Address
+incomplete" means fix something and ask again; waiting will not help. "Collect from the depot"
+means the parcel is not coming to you; you go and ask for it later. A big parcel order may also
+arrive as "box 1 of 3".
+
+| On the courier's slip | In an API response |
+|---|---|
+| the ticked box | the **status code**, such as `503` or `422` |
+| the group of boxes it is in: "wait", "fix it", "go and collect" | what the client should do next: retry later, fix the request, ask again later |
+| "after 3 pm" next to the box | a header such as `Retry-After: 2` |
+| the handwritten note | the **error body**, which explains this one case |
+| a new box printed on next year's slips | a new field or a new value in a response |
+| "collect from the depot" | `202 Accepted` and an address to ask at later |
+| "box 1 of 3" | one **page** of a long list |
+
+The picture breaks in one place, and it is the reason this page exists. You read the slip; a
+program reads the response, and a program understands only what its code was written to
+understand. A person who sees a new box on next year's slip reads it and copes. A program that sees
+a value it was never told about may stop dead.
+
+Now the same thing with a real API. One shop app talks to one shop API. Here is a day of its
+responses:
+
+1. **Success.** The app sends `GET /orders/9001` and gets `200 OK` with
+   `{"id": "9001", "status": "shipped", "total": 1199}`. Nothing to decide.
+2. **A request the server cannot accept.** The app sends a payment with a negative amount. The answer
+   is `422`, with a body whose `type` field ends in `invalid-amount`. The app shows "the amount is
+   not valid" and does not send the request again: the same request would fail the same way.
+3. **A server that is busy.** The app sends `GET /orders/9001` and gets `503 Service Unavailable` with
+   the header `Retry-After: 2`. The app waits 2 seconds and sends the same request. This time it
+   gets `200`.
+4. **A value the app has never seen.** The shop adds a new order status, `on_hold`. Last month's app
+   knows `pending`, `paid` and `shipped`. If its code shows anything it does not recognise as
+   "other", the customer sees "Status: other" and the rest of the order. If its code treats it as
+   an error, the customer sees an error instead of their order.
+5. **Work that takes too long to wait for.** The app asks for an export of a year of orders, which
+   takes the server 40 seconds. The answer comes at once: `202 Accepted` and the address
+   `/operations/7`. The app asks at that address every few seconds until it says "done", with a link
+   to the file.
+6. **A list too long for one response.** The customer has 45 orders. The app asks for 20 at a time.
+   Each response holds 20 orders and a marker saying where the next 20 start.
+
+The picture below is that day on one screen. Look at each row: what arrived, and the one thing the
+app does next.
+
+<Figure caption="Four responses, four next steps. A busy server says when to come back; a rejected request says what is wrong and that resending will not help; a new status value is shown as 'other' rather than breaking the screen; long work hands back an address to ask at later.">
+  <MentalModel />
+</Figure>
+
+In every row the app decides from fields that a program can compare: a number, a header, a fixed
+string. Nothing depends on reading a sentence written for a person.
+
+## The building blocks
+
+Four ideas carry the rest of the page. Each gets a plain sentence, the reason it exists, a small
+example, and then its technical version.
+
+### Retry-After
+
+**What it is.** `Retry-After` is a response header in which the server says how long the client
+should wait before sending the request again.
+
+**Why it exists.** A client that retries at once hits a busy server again while it is still busy.
+Thousands of clients doing that keep it busy for longer.
+
+**Example.** `503` with `Retry-After: 2`. The client waits 2 seconds, then sends the same request.
+
+**The technical version.** RFC 9110 lets the value be a number of seconds or a date and time
+([RFC 9110, section 10.2.3](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3)). It is sent
+with `503` and with `429 Too Many Requests`, the code for "you are sending too fast"
+([RFC 6585](https://www.rfc-editor.org/rfc/rfc6585#section-4)). The
+[retries and backoff page](/resilience/retries-and-backoff/) covers how clients honour it, with
+**jitter**: a small random extra delay, so that thousands of clients told "2 seconds" do not all
+come back in the same instant.
+
+### Problem Details: an error body a program can read
+
+**What it is.** **Problem Details** is a standard JSON format for the body of an error response.
+
+**Why it exists.** A status code says what kind of thing went wrong, but `422` alone does not say
+which field was invalid, and `409` does not say what conflicted. Without a standard, every API
+invents its own error shape and every client parses each one differently.
+
+**Example.** The negative payment gets `422` with
+`{"type": "https://api.example.in/problems/invalid-amount", "title": "The amount is not valid", "status": 422}`.
+The app compares `type` with the values it knows and shows the matching message.
+
+**The technical version.** It is defined in [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)
+(2023, which replaced RFC 7807) and sent with `Content-Type: application/problem+json`. Part 2
+decodes every field.
+
+### An operation you can ask about later
+
+**What it is.** An **operation** is a small resource the server creates to stand for a piece of work
+that is still running, so the client can ask about it.
+
+**Why it exists.** Every server that a request passes through on its way, called a **hop**, stops waiting after its own timeout. Two common hops are a load balancer, which spreads
+requests across several servers, and a **gateway**, a server in front of your API that forwards
+requests to it. Work that takes longer than the shortest
+of those timeouts cannot finish inside one request.
+
+**Example.** `POST /reports` answers `202 Accepted` with `Location: /operations/7`. The app sends
+`GET /operations/7` and reads "40% done", then later "done, the result is at `/reports/91`".
+
+**The technical version.** Asking again and again whether something is finished is called
+**polling**. `202 Accepted` means "the request was accepted for processing, which has not finished"
+(RFC 9110). The operation's shape is up to the API; Part 2 shows Google's.
+
+### A page and a cursor
+
+**What it is.** A **page** is one slice of a long list, and a **cursor** is a marker in the response
+that says where the next slice starts.
+
+**Why it exists.** "Return all orders" works until a customer has a million. Every list endpoint needs
+a limit, and then a way to ask for the next part.
+
+**Example.** The customer's 45 orders, 20 at a time, take three requests: 20, 20 and 5 orders,
+because 20 + 20 + 5 = 45. The first response ends with `"next": "after_9026"`, and the app sends
+that marker back to get the next 20.
+
+**The technical version.** Splitting a list into pages is called **pagination**. The cursor is
+**opaque** to the client: the client sends it back as it is, and only the server knows what is
+inside. Part 2 compares it with the other common way, a page number or offset, and shows why the
+cursor is the safer default.
+
+:::tip[If you stop here]
+- A response is an instruction to a program. Group status codes by what the client does next: retry
+  later, read again, fix the request, or stop.
+- Errors carry a **Problem Details** body whose `type` field a program can compare. Never send `200`
+  with an error inside.
+- To keep old apps working, the server only adds fields and values, and the app shows what it does
+  not recognise as "other" instead of failing.
+- Work that outlasts a timeout answers `202` with an **operation** to poll; long lists come back in
+  **pages**, with a **cursor** to the next one.
+:::
+
+## Going deeper
+
+Part 1 gave each response a job. Production asks harder questions. Why is it wrong to tell a client
+"never retry a 4xx", when `409`, `412` and `429` are all 4xx and all retryable? Why must the client
+not resend a `POST` after a `504`, though it may resend a `GET`? Why does adding one value to a status
+field crash apps that a whole new field never crashed? And why does a page of orders sometimes show
+the same order twice?
+
+All of these come from one fact: the response is read by code written months or years ago, by
+people who will never see your changes. Part 2 takes the pieces in the order a client meets them:
+
+| Piece | The question it answers |
+|---|---|
+| Status codes | Which of five next steps should the client take? |
+| Problem Details | Which exact problem was it, in a form a program can compare? |
+| Changing responses | Which changes can old apps survive, and why are enumerations different? |
+| Long-running work | How does a client follow work that outlasts every timeout? |
+| Lists | How do pages stay correct while the list is changing? |
+
+## The obvious fix, and why it breaks
+
+The usual approach is a status-code cheat sheet: `200` good, `400` your fault, `500` our fault, and
+a free-text `"error"` message in the body. A client built on it retries on 5xx, gives up on 4xx and
+shows the message to the user.
+
+Each part of that breaks somewhere. A `412` is a 4xx, and giving up on it throws away an edit that
+would succeed after one fresh read. A `504` on a payment is a 5xx, and retrying it without an
+idempotency key can charge twice, because the server behind the gateway may have finished. And a
+client that branches on the message text breaks the day someone fixes a typo in it.
+
+The cheat sheet sorts codes by **whose fault** it was. A client needs them sorted by **what to do
+next**. That is the first section.
+
+## How it works, piece by piece
+
+### Status codes a program can act on
+
+A status code is the first thing a client program branches on, and so do proxies, load balancers,
+monitoring and **retry libraries** (code that resends failed requests for you). The useful way to
+group the codes is by what the client should do next:
+
+<Figure caption="The useful question about a status code is what the client should do next. Retrying a 422 or a 403 only repeats the mistake; giving up on a 503 or a 429 loses work that would have succeeded.">
+  <StatusActions />
+</Figure>
+
+Those five groups are the whole decision a client makes. Now run one setup through them. The app
+does three things all day: `GET /orders/9001` (safe), `PUT /products/42` with `If-Match` (idempotent),
+and `POST /payments` with no key (neither). Here is what two clients do with the same answers: one
+built on the "retry 5xx, give up on 4xx" cheat sheet, and one that groups by next step:
+
+| Answer | Cheat-sheet client | Grouping client | Who is right |
+|---|---|---|---|
+| `503` on the `GET` | retries | waits for `Retry-After`, then retries | both retry; only one waits |
+| `412` on the `PUT` | gives up; the edit is lost | reads the product again, redoes the edit, saves | grouping |
+| `429` on the `GET` | gives up | waits for `Retry-After`, then retries | grouping |
+| `422` on the `POST` | gives up | gives up and shows the problem | both |
+| `504` on the `GET` | retries | retries | both |
+| `504` on the `POST`, no key | retries: may charge twice | does not resend; checks whether the payment exists | grouping |
+
+What to notice: the cheat-sheet client gets three rows of six wrong. Two of them lose work that would
+have succeeded, and one charges a customer twice.
+
+The distinctions that matter most in practice:
+
+- **`409` vs `412` vs `422`.** `412` means "your precondition failed": the client's `If-Match` was
+  stale. `409` means "this conflicts with the current state" in some other way: a duplicate
+  username, or a request whose idempotency key is still in progress. `422` means "I understood the
+  request and it is invalid": a negative amount. A client reads again on the first two and fixes its
+  input on the third.
+- **`502` and `504` are safe to retry only for idempotent requests, or with a key.** Both come from a
+  gateway, the forwarding server from Part 1: `502` means the server
+  behind it gave a bad answer, `504` that it did not answer in time. In both cases the server behind
+  it may already have done the work.
+- **`404`, not `403`, for a resource the caller may not see**, when even revealing that it exists
+  leaks information: an order ID that belongs to someone else.
+
+:::caution[One thing beginners often confuse]
+"4xx means the client's fault, so never retry it" is half true. It means retrying the **same request
+unchanged and at once** will not help. `412` and `409` succeed after a fresh read, and `429` succeeds
+after a wait. The question is never "4xx or 5xx?" but "which of the five groups?"
+:::
+
+:::danger[A 200 that means failure]
+An API that returns `200 OK` with `{"success": false}` defeats every retry policy, cache rule, alert
+and dashboard built on status codes. Monitoring reports a perfect success rate during an outage.
+Errors are 4xx or 5xx, with a Problem Details body.
+:::
+
+The opposite mistake is as bad: a validation error answered with `500`. A `500` tells clients and
+retry libraries to try again later, and a missing field will be missing next time too. Validation
+is a 4xx, usually `422` or `400`.
+
+:::note[One sentence to remember]
+Sort status codes by what the client does next (retry later, read again, new credentials, fix the
+request, stop), not by whose fault it was.
+:::
+
+### Errors a program can read: Problem Details
+
+The status code chose the group. Within "fix the request", which field was wrong? Within "read
+again", what changed? That is the body's job, and it must be as readable by a program as the status.
+
+Here is the `412` that a stale save gets, as Problem Details:
+
+```json
+{
+  "type": "https://api.example.in/problems/stale-version",
+  "title": "The product changed since you read it",
+  "status": 412,
+  "detail": "You sent If-Match \"v3\"; the current ETag is \"v4\".",
+  "instance": "/products/42"
+}
+```
+
+| Field | What it holds | Who reads it |
+|---|---|---|
+| `type` | a **URI**, an identifier written like a URL that need not lead to a page, naming the kind of problem | programs: this is the field to branch on |
+| `title` | a short summary of that kind of problem, the same every time | people, in logs and screens |
+| `status` | the status code again, for code that sees only the body | programs |
+| `detail` | an explanation of this one occurrence | people |
+| `instance` | which request or resource it happened to | people tracing one case |
+
+You may add your own fields; the RFC calls them extension members. A `422` often adds a list of the
+invalid fields.
+
+**Same input, two error bodies.** Why insist on `type`? Run one change through two designs. The
+API's error for a stale save says `"The product changed since you read it"`. Next month someone
+rewrites it as `"This product was changed after you opened it"`:
+
+| | Free-text body: `{"error": "The product changed since you read it"}` | Problem Details with `type` ending `stale-version` |
+|---|---|---|
+| Client code | `if body.error == "The product changed since you read it"` | `if problem.type ends with "stale-version"` |
+| After the wording change | the comparison fails; the client shows a raw error instead of re-reading | `type` did not change; the client re-reads as before |
+
+What to notice: the text is for people and may change at any time; the `type` is part of the
+contract and must not.
+
+Two rules make errors useful. Keep `type` values stable, because they are part of the contract,
+like field names. And never put **stack traces** (the list of function calls at the moment of a
+crash) or SQL in `detail`, because error bodies are read by whoever made the request.
+
+:::note[One sentence to remember]
+The status code picks the group, and the `type` field picks the exact problem; programs compare
+those two and leave the sentences to people.
+:::
+
+### Changing a response without breaking clients
+
+Status codes and error types must keep their meaning for years. So must everything else in a
+response. Which changes can old apps survive?
+
+The [REST API Design](/networking/rest-api-design/) page gave the rule: servers only add, clients
+are tolerant readers. Here is the full map first, then the one case that surprises people.
+
+| Change made on the server | Safe for old clients? |
+|---|---|
+| A new endpoint | Yes |
+| A new optional request parameter | Yes |
+| A new field in a response | Yes, for clients that ignore fields they do not know |
+| A new value in a field that comes from a fixed list | **Only** for clients written to handle unknown values |
+| Removing or renaming a field | No |
+| Changing a field's type (number to string) | No |
+| Making a parameter required | No |
+| Changing what an existing value means | No |
+
+**One setup, scenarios that get harder.** Fix one response, last month's order:
+`{"id": "9001", "status": "shipped", "total": 1199}`. Last month's app reads it. Change one thing
+at a time:
+
+*Scenario 1: a new field.* The server adds `"gift_wrap": true`. Most **JSON decoders**, the
+libraries that turn JSON text into objects in the app's language, can skip fields they do not know,
+and apps are usually set up that way. The old app never looks at `gift_wrap`. Nothing breaks.
+
+*Scenario 2: a renamed field.* The server renames `total` to `amount`. The old app looks for `total`
+and finds nothing. Every client breaks, which is why renaming needs a new version.
+
+*Scenario 3: a new value in a known field.* The server sends `"status": "on_hold"`. The field is not
+new, so the decoder does not skip it. What happens next depends on how the app declared `status`.
+
+Many apps decode `status` into a **closed enum type**: in Kotlin (Android), Swift (iOS) or
+TypeScript, the code declares the three allowed values, and the decoder refuses any other. Here is
+scenario 3 through two decoders, the same input to both:
+
+| | Strict decoder: closed enum of three values | Tolerant decoder: three values plus "unknown" |
+|---|---|---|
+| Reads `"status": "on_hold"` | no such value: decoding fails | maps it to "unknown" |
+| What happens to the order | the **whole response** fails to decode, not one field | the order decodes; `total` is still 1199 |
+| What the customer sees | an error instead of their order | "Status: other" and the rest of the order |
+
+What to notice: a new field has a way out (skip it), but an unknown enum value has nothing to turn
+into. That is why adding a value is the trap between the two halves of the rule.
+
+:::caution[One thing beginners often confuse]
+"Adding never breaks anyone" is true for fields and false for values. From the server, `on_hold`
+looks like an addition. From a client with a closed enum, it is a value that cannot exist, and the
+decoder rejects the whole document.
+:::
+
+The guidelines of large API providers agree. Microsoft's classify adding a value to a fixed enum as
+a breaking change for responses, and recommend **extensible enums**, whose documentation says new
+values will appear ([Microsoft API guidelines](https://github.com/microsoft/api-guidelines)).
+Zalando's ask clients to implement a fallback for unknown values
+([Zalando](https://opensource.zalando.com/restful-api-guidelines/)). The fix has to ship in the
+client **before** the new value does, so document every enum as extensible from the first version.
+
+When a breaking change is unavoidable, it needs a new version and a **deprecation** period: a time
+during which the old behaviour still works but is announced as going away. The `Deprecation` response
+header ([RFC 9745](https://www.rfc-editor.org/rfc/rfc9745), March 2025) lets a server tell clients
+that an endpoint is deprecated, with a date. How to version (URL, header, dates) is the subject of
+the API versioning page (coming soon); how two large APIs do it is in "How real systems do it" below.
+
+:::note[One sentence to remember]
+Old apps survive what they can skip; a new field can be skipped, but a new value in a closed list
+cannot, so ship "unknown" handling before you ever need it.
+:::
+
+### Long-running work: 202 and an operation to poll
+
+Responses so far came back within a second or two. What if the work itself takes longer than
+anything on the way will wait?
+
+Start with a picture: a photo lab. You hand in a film. The counter does not make you stand there for
+an hour; it gives you a ticket. You come back and ask "is ticket 7 ready?" until it is. If you would
+rather not come back, you leave a phone number and they call you.
+
+| At the photo lab | In the API |
+|---|---|
+| handing in the film | `POST /reports` |
+| the ticket | `202 Accepted` with `Location: /operations/7` |
+| "is ticket 7 ready?" | `GET /operations/7`, called polling |
+| "not yet, half done" | `{"done": false}` with progress |
+| "ready, here are your prints" | `{"done": true}` with a link to `/reports/91` |
+| leaving a phone number | a **webhook**: the server calls a URL the client registered when the work completes |
+
+**Why it matters: the same export, two designs.** Fix the numbers: the export takes 40 seconds, and
+a gateway in front of the API stops waiting after 30 seconds (an illustrative value; every hop sets
+its own, and the [proxy and gateway page](/traffic/proxy-lb-gateway/) explains why each has one).
+
+| Second | Answer after the work finishes (`200` at 40 s) | `202` and an operation |
+|---|---|---|
+| 0 | `POST /reports` sent; the connection stays open | `POST /reports`; `202` with `/operations/7` at once |
+| 5 | still waiting | `GET /operations/7`: not done, 12% |
+| 30 | the gateway gives up: `504` | `GET /operations/7`: not done, 75% |
+| 40 | the export finishes; nobody is listening for the answer | the export finishes |
+| 45 | the app sees only the `504` from second 30 | `GET /operations/7`: done, at `/reports/91` |
+
+What to notice: in the left column the work succeeded and the client was told it failed. A client
+that retries the `504` starts a second 40-second export, which fails the same way.
+
+Here is the right column as a sequence:
+
+<Figure caption="The server answers at once with 202 Accepted and the URL of an operation. The client polls the operation, which reports progress and finally links to the result. No connection is held open, so no hop times out.">
+  <LongRunning />
+</Figure>
+
+The operation is an ordinary resource with a small, fixed shape. Google's guidelines define one used
+across their APIs ([AIP-151](https://google.aip.dev/151)):
+
+| Field | What it says |
+|---|---|
+| `name` | the operation's own ID, to poll |
+| `done` | `false` while running, `true` when finished |
+| `metadata` | progress and other details while it runs |
+| `error` | set when it finished and failed |
+| `response` | set when it finished and succeeded: the result |
+
+Two details finish the design. Make the initial `POST` idempotent with a key, so a retry after a
+lost `202` returns the same operation rather than starting a second export. And tell clients how
+often to poll, with a `Retry-After` on the operation, or offer a webhook. When should work move to
+this shape at all? Microsoft's guidelines use about one second as the line: work that cannot
+reliably finish in that time should be modelled as an operation
+([Microsoft API guidelines](https://github.com/microsoft/api-guidelines)).
+
+:::note[One sentence to remember]
+If the work can outlast a timeout, answer at once with `202` and something to ask about, instead of
+making every hop wait.
+:::
+
+### Lists: pagination and filtering
+
+The export was one big answer. Most lists are read page by page instead. How do pages stay correct
+while the list keeps changing underneath them?
+
+Start with a picture: a long printed list of orders, read across several sittings. One way to keep
+your place is to remember "I have read 2 entries; next time, skip 2 from the top". The other is a
+bookmark at the last entry you read: "next time, start after order 9005".
+
+| In the picture | In the API |
+|---|---|
+| "skip 2 from the top" | **offset** pagination: `?offset=2&limit=2` |
+| the bookmark at order 9005 | **cursor** pagination: `?after=<cursor>&limit=2` |
+| new orders written at the top of the list | inserts while the client is paging |
+| an order crossed out | a delete while the client is paging |
+
+**One setup, scenarios that get harder.** Six orders, newest first: 9006, 9005, 9004, 9003, 9002,
+9001. Pages of 2. The client reads page 1 and gets 9006 and 9005.
+
+*Scenario 1: nothing changes.* Offset 2 gives 9004 and 9003. A cursor after 9005 gives 9004 and 9003.
+Both are right.
+
+*Scenario 2: a new order arrives between pages.* Order 9007 is added at the top, so the list is now
+9007, 9006, 9005, 9004, and so on:
+
+| | Offset: skip 2, take 2 | Cursor: after 9005, take 2 |
+|---|---|---|
+| The 2 it skips or starts after | skips 9007 and 9006 | starts after 9005 |
+| Page 2 | 9005, 9004 | 9004, 9003 |
+| Result | 9005 shown **twice** | correct |
+
+*Scenario 3: an order is deleted between pages.* Start again from the six orders; after page 1, order
+9006 is deleted, so the list is 9005, 9004, 9003, 9002, 9001:
+
+| | Offset: skip 2, take 2 | Cursor: after 9005, take 2 |
+|---|---|---|
+| The 2 it skips or starts after | skips 9005 and 9004 | starts after 9005 |
+| Page 2 | 9003, 9002 | 9004, 9003 |
+| Result | 9004 **never shown** | correct |
+
+What to notice: an offset counts positions, and positions move when the list changes. A cursor names
+an item, and items do not move.
+
+There is a second cost, and it grows with the list. To answer offset 100,000, the database reads
+100,000 rows in order and throws them away before it returns the 20 you asked for. A cursor such as
+"after order 9005" lets the database jump straight to that order with an
+[**index**](/databases/database-indexing/), a sorted lookup structure kept next to the table, like
+the index at the back of a book. Here is the query a cursor turns into, decoded:
+
+```sql
+SELECT id, status, total FROM orders
+WHERE customer_id = 77 AND id < 9005
+ORDER BY id DESC
+LIMIT 2;
+```
+
+| Line | What it does |
+|---|---|
+| `WHERE customer_id = 77` | the filter: this customer's orders only |
+| `AND id < 9005` | the cursor: newest first, so "after 9005" means smaller IDs |
+| `ORDER BY id DESC` | newest first, the same order on every page |
+| `LIMIT 2` | one page |
+
+With an index on `(customer_id, id)`, the database finds order 9005's place directly and reads the
+next two rows, however deep into the list the page is.
+
+:::caution[One thing beginners often confuse]
+A cursor is not a page number in disguise. The client must not build one, change one or read meaning
+into it; it sends back exactly what the server gave it. That freedom lets the server change what is
+inside, for example adding a timestamp to break ties, without breaking any client.
+:::
+
+One line to remember each: **offset** says "skip this many", which is quick to build, lets users
+jump to page 50, and slips when the list changes; a **cursor** says "start after this one", which
+stays correct and fast but only moves forward and back. The trade-offs, and how cursors are encoded,
+are on the pagination page (coming soon).
+
+:::note[One sentence to remember]
+Page with a cursor that names the last item seen, because an offset counts positions and positions
+move.
+:::
+
+## Choosing between them
+
+| Problem | Mechanism | Cost |
+|---|---|---|
+| Clients must branch on outcomes | Status codes grouped by next step | Discipline in every handler |
+| Clients must branch on errors | Problem Details with stable `type` values | A shared, reviewed list of error types |
+| The response must change | Additive changes, extensible enums, tolerant clients | Some changes still need a new version |
+| Work outlives timeouts | `202` + operation resource | A polling endpoint and operation storage |
+| Lists grow without limit | Cursor pagination with a required limit | No jumping to page 50 |
+
+If you fix only two things in an existing API, make every error a real 4xx or 5xx with a Problem
+Details body, and document every enum as extensible before your next mobile release.
+
+## Build it yourself
+
+The example is a client, not a server: it shows the three decisions a client program makes about a
+response. It decides its next step from the status code and the problem `type`; it reads an order
+whose status it has never seen with a strict and a tolerant decoder; and it pages through orders
+with an offset and with a cursor while orders are added and deleted.
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="responses_demo.py"
+# runnable version: examples/rest-api-design-responses/python/responses_demo.py
+RETRY_LATER = {429, 503}          # wait (Retry-After), then send the same request
+RETRY_IF_IDEMPOTENT = {502, 504}  # the server behind the gateway may have done the work
+READ_AGAIN = {409, 412}           # the data changed: read it again, redo the change
+FIX_REQUEST = {400, 404, 405, 415, 422}
+
+def next_action(status: int, idempotent: bool, problem: dict | None = None) -> str:
+    """Decide what a client program does next. Branch on numbers and on problem['type'], never on text."""
+    if 200 <= status < 300:
+        return "done"
+    if status in RETRY_LATER:
+        return "wait, then retry"
+    if status in RETRY_IF_IDEMPOTENT:
+        return "wait, then retry" if idempotent else "do not resend; check what happened"
+    if status in READ_AGAIN:
+        return "read again, redo the change"
+    if status == 401:
+        return "get new credentials"
+    if status in FIX_REQUEST:
+        kind = (problem or {}).get("type", "").rsplit("/", 1)[-1]
+        return f"fix the request ({kind})" if kind else "fix the request"
+    if status in (403, 410):
+        return "stop"
+    return "retry later" if status >= 500 else "stop"
+
+def decode_tolerant(text: str) -> dict:
+    order = json.loads(text)
+    try:
+        order["status"] = Status(order["status"])
+    except ValueError:
+        order["status"] = Status.UNKNOWN  # show "other", keep going
+    return order
+
+def cursor_page(orders: list[int], after: int | None, limit: int) -> list[int]:
+    # Newest first, so "after order 9005" means "IDs smaller than 9005".
+    rest = orders if after is None else [o for o in orders if o < after]
+    return rest[:limit]
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="responses-demo.mjs"
+// runnable version: examples/rest-api-design-responses/js/responses-demo.mjs
+const RETRY_LATER = new Set([429, 503]); // wait (Retry-After), then send the same request
+const RETRY_IF_IDEMPOTENT = new Set([502, 504]); // the server behind the gateway may have done the work
+const READ_AGAIN = new Set([409, 412]); // the data changed: read it again, redo the change
+const FIX_REQUEST = new Set([400, 404, 405, 415, 422]);
+
+/** Decide what a client program does next. Branch on numbers and on problem.type, never on text. */
+function nextAction(status, idempotent, problem = null) {
+  if (status >= 200 && status < 300) return 'done';
+  if (RETRY_LATER.has(status)) return 'wait, then retry';
+  if (RETRY_IF_IDEMPOTENT.has(status)) {
+    return idempotent ? 'wait, then retry' : 'do not resend; check what happened';
+  }
+  if (READ_AGAIN.has(status)) return 'read again, redo the change';
+  if (status === 401) return 'get new credentials';
+  if (FIX_REQUEST.has(status)) {
+    const kind = (problem?.type ?? '').split('/').pop();
+    return kind ? `fix the request (${kind})` : 'fix the request';
+  }
+  if (status === 403 || status === 410) return 'stop';
+  return status >= 500 ? 'retry later' : 'stop';
+}
+
+function decodeTolerant(text) {
+  const order = JSON.parse(text);
+  if (!STATUSES.includes(order.status)) order.status = 'unknown'; // show "other", keep going
+  return order;
+}
+
+// Newest first, so "after order 9005" means "IDs smaller than 9005".
+const cursorPage = (orders, after, limit) =>
+  (after === null ? orders : orders.filter((o) => o < after)).slice(0, limit);
+```
+  </TabItem>
+</Tabs>
+
+Read it like this. `next_action` checks the five groups in order and looks at the problem's `type`
+only to say which fix is needed; it never reads `title` or `detail`. The same `504` gives two
+different answers depending on whether the request was idempotent. `decode_tolerant` turns any
+status it does not know into "unknown" instead of failing. `cursor_page` starts after a named order,
+so inserts and deletes before it cannot shift the page. The demo prints:
+
+```text title="python responses_demo.py (node responses-demo.mjs prints the same)"
+1. What to do next
+   POST /payments     201 -> done
+   POST /payments     422 -> fix the request (invalid-amount)
+   PUT /products/42   412 -> read again, redo the change
+   GET /orders/9001   503 -> wait, then retry
+   GET /orders/9001   504 -> wait, then retry
+   POST /payments     504 -> do not resend; check what happened
+   GET /orders/9999   404 -> fix the request
+2. The server adds status 'on_hold'
+   strict decoder:   error: 'on_hold' is not a valid Status   <- the whole order fails
+   tolerant decoder: status = unknown, total = 1199
+3. Pages of 2, newest first; order 9007 arrives after page 1
+   page 1: [9006, 9005]
+   offset=2: [9005, 9004]   <- 9005 again
+   after=9005: [9004, 9003]
+   Same start; order 9006 is deleted after page 1
+   offset=2: [9003, 9002]   <- 9004 skipped
+   after=9005: [9004, 9003]
+```
+
+The lists here are in memory; in a real API, `cursor_page` is the `WHERE id < 9005` query above.
+Full code and run instructions:
+[`examples/rest-api-design-responses/`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/rest-api-design-responses).
+
+## How real systems do it
+
+- **GitHub** sends new optional parameters and response fields to every API version, while removing
+  or renaming fields or adding required parameters ships only in a new version
+  ([GitHub breaking changes](https://docs.github.com/en/rest/about-the-rest-api/breaking-changes)).
+  Its REST API is versioned by calendar date in an `X-GitHub-Api-Version` header, defaulting to
+  `2022-11-28`, with each previous version supported for at least 24 months after a new one
+  ([GitHub API versions](https://docs.github.com/en/rest/about-the-rest-api/api-versions), as of
+  October 2026).
+- **Stripe** also versions its API by date: monthly releases contain only backward-compatible
+  changes, and breaking changes come in two major releases a year. It treats new optional
+  parameters, new response properties, reordered properties and changed ID formats as compatible
+  ([Stripe API versions](https://docs.stripe.com/api-versions), as of October 2026), so a Stripe
+  client must be a tolerant reader.
+- **Google's API Improvement Proposals** (AIPs) define one operation resource for long-running work
+  across Google Cloud ([AIP-151](https://google.aip.dev/151)).
+- **Microsoft's** and **Zalando's** public API guidelines both write the enum rule down: new values
+  will appear, and clients must handle values they do not know.
+
+## Gotchas and war stories
+
+:::caution[Large numbers in JSON]
+JSON itself has no size limit on numbers, but JavaScript stores every number in one format, called
+**floating point**, which holds whole numbers exactly only up to 2^53 − 1 = 9,007,199,254,740,991,
+about 9.0 × 10^15
+([MDN](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Number/MAX_SAFE_INTEGER)).
+Database IDs are often stored in a `BIGINT` column, which goes up to about 9.2 × 10^18 (9.2 billion
+billion). That is about a thousand times higher, because 9.2 × 10^18 ÷ 9.0 × 10^15 ≈ 1,000. An ID
+above the JavaScript limit arrives in a browser silently rounded to a neighbouring ID. Send IDs as
+strings.
+:::
+
+- **Money as floats.** Floating-point numbers store most decimal fractions approximately, so
+  `0.1 + 0.2` is `0.30000000000000004`, not `0.3`. Send amounts as whole numbers in the smallest
+  currency unit with an explicit currency: `{"amount": 119900, "currency": "INR"}` is 119,900
+  paise, which is ₹1,199, because 100 paise make a rupee. Stripe's API works this way. (The
+  examples on these pages use whole rupees to keep the numbers short.)
+- **Timestamps without zones.** `"2026-10-23 10:00"` means a different moment in Mumbai and in
+  Frankfurt. Use **RFC 3339**, the standard text format for a date and time with its offset from UTC
+  (the world's reference time), or `Z` for UTC itself. Mumbai is 5 hours 30 minutes ahead of UTC, so
+  10:00 in Mumbai is 10:00 − 5:30 = 04:30 UTC, written `"2026-10-23T04:30:00Z"`.
+- **Error types nobody reviews.** A new `type` value, or a `type` that quietly changes meaning, breaks
+  clients the same way a new enum value does. Keep the list of problem types in one place and review
+  changes to it like changes to field names.
+
+## Trade-offs and when not to use it
+
+Every mechanism on this page costs discipline more than code. Status codes and Problem Details need
+every handler to choose the right code and type, and reviewers who treat the list of error types and
+enum values as part of the contract. Operations need storage and a polling endpoint. Cursors give up
+"jump to page 50".
+
+Some of it is not worth it everywhere. An internal endpoint whose only client is deployed together
+with it can rename a field in one change, because both sides update at once. A list that can never
+hold more than a few dozen items does not need pagination. And work that reliably finishes in well
+under a second does not need an operation; making it one only adds a round trip. The rules pay for
+themselves on public, long-lived APIs read by apps you cannot update.
+
+## Interview corner
+
+**"Your API returns an error. How should the client decide whether to retry?"** A strong answer
+groups codes by next step rather than 4xx vs 5xx: `429` and `503` wait for `Retry-After`, `409` and
+`412` read again, `422` and `400` fix the request, `502` and `504` retry only idempotent or keyed
+requests. Follow-up: *"Why not retry a `504` on `POST`?"* The server behind the gateway may have
+finished.
+
+**"How do you add a field, or a new status value, without breaking clients?"** Additive changes are
+safe if clients are tolerant readers. The exception is enumerations: document enums as extensible
+and ship unknown-value handling in clients before you need it.
+
+**"Design an endpoint that exports a year of data."** `POST` with an idempotency key, `202` with an
+operation, polling with `Retry-After` or a webhook, and a link to the result when done.
+
+**"Offset or cursor pagination?"** Cursor by default: stable under inserts and deletes, and fast at
+any depth with an index. Offset when users need to jump to an arbitrary page and the data rarely
+changes.
+
+## Check yourself
+
+<details>
+<summary>1. The backend adds "status": "on_hold" to order responses. Which clients break, and what would have prevented it?</summary>
+
+Clients that decode `status` into a closed enum fail to decode the order, often the whole response.
+Clients that ignore or fall back on unknown values keep working. Prevention: document the enum as
+extensible from the first version, ship clients with an "unknown status" path, and treat new enum
+values as a reviewed contract change.
+
+</details>
+
+<details>
+<summary>2. A client's retry library retries every 5xx. It sends POST /payments without a key and gets 504. What can go wrong?</summary>
+
+A `504` means the gateway stopped waiting, not that the payment failed. The server behind it may
+have charged the card. A retry without a key charges again. The client should only retry with an
+idempotency key, or check whether the payment exists first.
+
+</details>
+
+<details>
+<summary>3. Your API answers validation errors with 500. What does that do to clients and to your monitoring?</summary>
+
+Retry libraries treat `500` as "try again later" and resend a request that will fail the same way
+every time, adding load. Dashboards count every bad input as a server failure, so real outages are
+hidden in the noise. Answer `422` or `400` with a Problem Details body.
+
+</details>
+
+<details>
+<summary>4. A customer scrolling their orders sees the same order twice. The app uses ?offset=20&limit=20. What happened?</summary>
+
+A new order arrived at the top of the list between the two page requests, so every older order moved
+down one position, and the order that had been 20th became 21st and appeared again on page 2. A
+cursor ("after order X") would have started from the last item seen, not from a position.
+
+</details>
+
+<details>
+<summary>5. An export endpoint holds the connection for 40 seconds and returns 200. It works in testing but fails in production. Why, and what is the fix?</summary>
+
+In production the request passes through hops (a load balancer, a gateway) whose timeouts are
+shorter than 40 seconds, so one of them answers `504` while the export keeps running. Return `202`
+with an operation at once, let the client poll it, and put an idempotency key on the `POST` so a
+retry does not start a second export.
+
+</details>
+
+## Recap
+
+- A response is an instruction to a program. Group status codes by next step: retry later, read
+  again, new credentials, fix the request, stop.
+- `502` and `504` may mean the work was done: retry only idempotent or keyed requests.
+- Errors use **Problem Details**; programs branch on `type`, people read `title` and `detail`. Never
+  `200` with an error inside, and never `500` for bad input.
+- **Servers only add, clients tolerate**; a new field is skipped, but a new enum value breaks closed
+  enums, so ship "unknown" handling first.
+- Work that outlasts a timeout returns **`202`** and an operation to poll.
+- Page with a **cursor** that names the last item, not an offset that counts positions.
+
+## Where to go next
+
+<NextTopics items={[
+  { slug: 'api-versioning', why: 'When an additive change is not enough: URL, header and date-based versions, and deprecation.' },
+  { slug: 'pagination', why: 'Offset vs cursor pagination in depth: stable ordering, ties and how cursors are encoded.' },
+  { slug: 'retries-and-backoff', why: 'What a client does after "wait, then retry": backoff, jitter and retry budgets.' },
+  { slug: 'rate-limiting', why: '429 and Retry-After from the server side: how an API decides a client is sending too fast.' },
+  { slug: 'webhooks', why: 'The other way to finish long-running work: the server calls the client.' },
+]} />
+
+## Further reading
+
+**Specs**
+
+- [RFC 9110, HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110) (2022) — status codes (§15), `202`, and `Retry-After` (§10.2.3).
+- [RFC 6585, Additional HTTP Status Codes](https://www.rfc-editor.org/rfc/rfc6585) (standard in force) — `429 Too Many Requests`.
+- [RFC 9457, Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457) (2023) — the error format.
+- [RFC 9745, The Deprecation HTTP Header Field](https://www.rfc-editor.org/rfc/rfc9745) (2025) — announcing deprecation in responses.
+- [RFC 3339, Date and Time on the Internet](https://www.rfc-editor.org/rfc/rfc3339) (standard in force) — timestamps with offsets.
+
+**Engineering docs and guidelines**
+
+- [GitHub: API versions](https://docs.github.com/en/rest/about-the-rest-api/api-versions) and [breaking changes](https://docs.github.com/en/rest/about-the-rest-api/breaking-changes) (living docs, checked October 2026), and [the 2022 versioning announcement](https://github.blog/developer-skills/github/to-infinity-and-beyond-enabling-the-future-of-githubs-rest-api-with-api-versioning/) (2022).
+- [Stripe: API versions](https://docs.stripe.com/api-versions) (living docs, checked October 2026) — date-based versions and what counts as compatible.
+- [Google AIP-151, long-running operations](https://google.aip.dev/151) (living, checked October 2026) — the operation resource.
+- [Microsoft REST API guidelines](https://github.com/microsoft/api-guidelines) and [Zalando RESTful API guidelines](https://opensource.zalando.com/restful-api-guidelines/) (living, checked October 2026) — compatibility rules, extensible enums and long-running operations.
+- [MDN: Number.MAX_SAFE_INTEGER](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Number/MAX_SAFE_INTEGER) (living reference) — why large IDs travel as strings.

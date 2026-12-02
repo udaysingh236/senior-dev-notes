@@ -128,3 +128,51 @@ returns its first answer instead of doing the work twice. If two people edit the
 save says 'only if still version v3' so a stale save is refused with 412 instead of erasing the
 other change, and to keep old apps working the server only adds to its responses while apps ignore
 what they do not recognise."
+
+## Reframe (2026-12-01, standing feedback 17-19)
+
+Split per standing feedback 19: the reframed page would have run past 75 minutes (old page 45 min;
+reframed content about 51 + 29 min), and "what the server sends back" stands on its own. Status
+codes, Problem Details, changing responses (enums, deprecation), long-running work and pagination
+moved to `rest-api-design-responses` (research in `research/rest-api-design-responses.md`), with
+the `StatusActions` and `LongRunning` diagrams. This page keeps a map of that part and links to it.
+
+What changed here:
+- Part 1 opens with a picture (a warehouse reached through a letter slot) and a mapping table to
+  client, server, resource, method, status code and representation; the restaurant slip moved to
+  the idempotency-key section, where it is the picture for that mechanism.
+- Safe/idempotent building block uses a lamp ("look", "set to on", "flip") before HTTP.
+- Each Part 2 mechanism now follows: picture and mapping table, one fixed setup, scenarios that get
+  harder with state tables, what the server stores and the steps it runs, a decoded real artefact
+  (the HTTP request, the conditional UPDATE), "one thing beginners often confuse", neighbours last
+  with a one-line way to remember each, and one sentence to remember.
+- Idempotency keys: six scenarios (normal, request lost, answer lost, retry during the first
+  attempt, crash between writes with and without a transaction, key reused with a different body),
+  then the five server steps.
+- Conditional requests: one editor, overlapping editors (blind PUT vs If-Match side by side), two
+  saves in the same millisecond (check-then-write vs one conditional UPDATE), then the variants
+  (If-Match, If-None-Match: *, 428), then the lock as the neighbour.
+- PATCH: all four formats mapped first, then five changes written in merge patch and JSON Patch
+  side by side; field mask as the neighbour.
+- REST vs RPC vs GraphQL moved from "the obvious fix" to the end (neighbours last).
+- Accuracy fix: RFC 9110 does not define PATCH; RFC 5789 does, and calls it neither safe nor
+  idempotent. RFC 9110's safe list includes TRACE.
+
+New facts and sources:
+- RFC 5789 (2010, standard in force): PATCH is neither safe nor idempotent.
+  https://www.rfc-editor.org/rfc/rfc5789
+- RFC 9110 §13.1.1 (2022): If-Match uses the strong comparison function, so a weak ETag never
+  matches. https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1
+- Express 5 application settings (living docs, checked December 2026): `etag` default is `weak`.
+  https://expressjs.com/en/5x/api/application
+- Google AIP-134 (living, checked December 2026): only fields in the update mask are updated; an
+  omitted mask means all populated fields. https://google.aip.dev/134
+
+## Fresher read (2026-12-01)
+
+Read top to bottom as a final-year student. Fixed: "fingerprint" now defined where first used
+(scenario 6) and referred back to in the code walk-through; "10% lost, so 1,000 × 0.9" now says
+"so 90% arrive" first; "turns the same 135 into double charges" made accurate ("almost all");
+"stale" defined in the ETag building block; payment amounts stated as whole rupees in Part 1.
+
+Open items: none.

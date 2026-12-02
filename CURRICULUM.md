@@ -49,7 +49,8 @@ function-calling-and-tools → eval-driven-development
 | 4 | TLS and encryption in transit | tls | 49, 51 | published (2026-12-01) |
 | 5 | TLS in production | tls-in-production | new | published (2026-12-01) |
 | 6 | HTTP/1.1 → HTTP/2 → HTTP/3 | http-evolution | 58 | planned |
-| 7 | REST API design | rest-api-design | new | published (2026-10-23) |
+| 7 | REST API design | rest-api-design | new | published (2026-12-01) |
+| 7 | REST API responses | rest-api-design-responses | new | published (2026-12-01) |
 | 8 | API versioning | api-versioning | 77 | planned |
 | 9 | Pagination | pagination | new | planned |
 | 10 | gRPC | grpc | 57 | planned |
