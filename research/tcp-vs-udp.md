@@ -328,3 +328,70 @@ as one packet, so nothing ever waits but a lost message is gone, which suits cal
 TCP numbers every byte, has the receiver acknowledge it, resends what is missing and delivers in
 order, so nothing is lost but everything behind a loss waits, which suits web pages, APIs and
 payments.
+
+## Reframe under standing feedback 17–19 (2026-12-01)
+
+Trigger: the owner's note that pages explain mechanisms too fast and through ideas the reader has not
+met yet. Changes:
+
+- **Split (feedback 19).** Flow control and congestion control (sliding window, BDP, slow start,
+  Reno and CUBIC, Mathis, idle restart, HyStart, BBR) stand alone, so they moved to a sub-page,
+  `networking/tcp-vs-udp-congestion-control` ("TCP Flow and Congestion Control"), with the
+  `CwndSim`, `SlidingWindow` and `RequestTimeline` visuals and a new `slow_start` calculator. This
+  page keeps a short "How fast TCP may send" map and links there. The "700 ms on any link" puzzle
+  moved with it. Min read 68 → 69 here (Part 1 about 15 min), 31 on the sub-page.
+- **Picture first, with mapping tables**: postcards vs numbered pages by courier (Part 1, now
+  before the call), a hose for the byte stream, the courier's repeated notes and kitchen timer for
+  loss repair, a minibus and a waiter for Nagle and delayed ACK, a rested phone number for
+  TIME-WAIT, a reception register for NAT idle timeouts, checkout lines for QUIC streams.
+- **One setup, harder scenarios, state tables**: the voice call now runs four scenarios (no loss,
+  UDP loss, TCP loss, repair lost too) with a time table each; framing has three timing scenarios;
+  loss repair a table from mid-stream loss to two lost resends; TIME-WAIT a table at 100, 400 and
+  500 connections a second; NAT idle at busy, 5 min and 6 min.
+- **Same input, two settings**: per-piece delay over UDP vs TCP; SYN loss on old vs new kernels;
+  Nagle's three settings; who closes first; keep-alive off vs `TCP_KEEPIDLE` 60 s; QUIC 1 vs 4
+  streams.
+- **Decode real configs**: sysctl output read on the Linux 6.18 container (2026-12-01):
+  `tcp_syn_retries 6`, `tcp_syn_linear_timeouts 4`, `tcp_retries2 15`, `ip_local_port_range
+  32768 60999`, `tcp_tw_reuse 2`, `tcp_keepalive_time 7200`, `_intvl 75`, `_probes 9`; the
+  `TCP_NODELAY` calls in Python and Node; the 4-byte length prefix in hex.
+- **Confusions named**: "UDP is faster"; "TCP means the other program got it"; HOL blocking bunches
+  delay rather than cutting throughput; Nagle only delays while data is unacknowledged; TIME-WAIT is
+  not a leak, CLOSE_WAIT is; QUIC is not unreliable.
+- **A sentence to remember** at the end of Part 1 and of every mechanism.
+- **Sources brought to the 2020 rule**: dropped Discord 2018, Uber 2019, Gaffer on Games 2008, HPBN
+  2013, RFC 896 (Nagle and delayed ACK now cited to RFC 9293), the SACK Panic gotcha (cut for
+  length). Added: Facebook, "How Facebook is bringing QUIC to billions", 21 October 2020 (API
+  requests: 6% fewer errors, 20% lower tail latency vs HTTP/2; video: 20% lower stall rate)
+  https://engineering.fb.com/2020/10/21/networking-traffic/how-facebook-is-bringing-quic-to-billions/ ;
+  RFC 8835 (January 2021), WebRTC transports: UDP assumed for media, TCP only as fallback, warns
+  of head-of-line blocking https://www.rfc-editor.org/rfc/rfc8835 ; Mirror networking docs on
+  snapshot interpolation over an unreliable channel (read December 2026)
+  https://mirror-networking.gitbook.io/docs/manual/components/network-transform/snapshot-interpolation .
+  Kept and labelled as history: Google QUIC SIGCOMM 2017, GitHub DDoS 2018, the Kubernetes
+  conntrack issue 2017–2019.
+- Kernel docs re-read 2026-12-01: `tcp_retries2` 15 gives a hypothetical 924.6 s lower bound;
+  `tcp_syn_linear_timeouts` default 4; `tcp_rto_min_us` 200000; keep-alive 7200/75/9 (about 11 min
+  of probes). Still to double-check: that `tcp_syn_linear_timeouts` first shipped in Linux 6.5.
+
+### Fresher read, 2026-12-01
+
+Read top to bottom as a final-year student. Found and fixed: TLS used in the QUIC section after the
+slow-start section (which defined it) moved away (now defined there); "interpolate" in real systems;
+IPv6 unexplained in the Kubernetes story; microseconds in the `tcp_rto_min_us` row; 640 KB a second
+without its working; "50 ms late" in the per-piece table read as lateness rather than normal travel
+time (now a delay column). Open items: none.
+
+### Reviewer fixes, 2026-12-02
+
+- Delayed ACK made consistent: Linux waits 40 to 200 ms (`TCP_DELACK_MIN` = HZ/25, `TCP_DELACK_MAX`
+  = HZ/5 in include/net/tcp.h, read 2026-12-02,
+  https://github.com/torvalds/linux/blob/master/include/net/tcp.h); RFC 9293 caps it at 500 ms. The
+  Windows 200 ms figure was dropped: its Microsoft sources are pre-2020.
+- `tcp_syn_linear_timeouts` confirmed in Linux 6.5: present in the v6.5 ip-sysctl docs, absent in
+  v6.4. https://www.kernel.org/doc/html/v6.5/networking/ip-sysctl.html
+- Scenario 3 timing aligned: fast retransmit is a little over one round trip (160 ms on a 100 ms
+  path), not one round trip.
+- "Rebuild on UDP" turned into one game scenario table; the TCP-in-TCP VPN paragraph cut, the
+  GitHub amplification story shortened to two sentences.
+- Slow-start summary now states the 100 ms round trip and shows 10 … 320 and 685 segments.
