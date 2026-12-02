@@ -1,12 +1,12 @@
 ---
 title: REST API Design
-description: REST API design explained from zero with one small shop API, then in depth. What a client may do after a timeout, how two editors avoid erasing each other with ETags and If-Match, PATCH formats, status codes a program can act on, Problem Details errors, changing responses without breaking old clients, and long-running operations.
-tagline: How to design an API that stays correct when requests get lost and retried, two people edit the same thing, or an old app is still in use.
+description: REST API design explained from zero with one small shop API, then in depth. Which requests a client may send again after a timeout, how an idempotency key stops a retried payment from charging twice, how ETags and If-Match stop two editors erasing each other's changes, and what the PATCH formats really mean.
+tagline: How to design an API that stays correct when an answer gets lost and the request is sent again, or when two people edit the same thing.
 difficulty: intermediate
 track: networking
 prerequisites: [how-the-web-works]
-next: [idempotency-keys, api-versioning, pagination, optimistic-vs-pessimistic-locking, rate-limiting, grpc]
-lastReviewed: 2026-11-07
+next: [rest-api-design-responses, idempotency-keys, optimistic-vs-pessimistic-locking, api-versioning, rate-limiting, grpc]
+lastReviewed: 2026-12-01
 sidebar:
   order: 5
 ---
@@ -17,18 +17,16 @@ import NextTopics from '../../../components/NextTopics.astro';
 import MentalModel from '../../../components/diagrams/rest-api-design/MentalModel.astro';
 import AfterTimeout from '../../../components/diagrams/rest-api-design/AfterTimeout.astro';
 import LostUpdate from '../../../components/diagrams/rest-api-design/LostUpdate.astro';
-import StatusActions from '../../../components/diagrams/rest-api-design/StatusActions.astro';
-import LongRunning from '../../../components/diagrams/rest-api-design/LongRunning.astro';
 import RetrySim from '../../../components/sims/rest-api-design/RetrySim.astro';
 import LostUpdateSim from '../../../components/sims/rest-api-design/LostUpdateSim.astro';
 
 ## The question
 
-Your shop's app sends `POST /payments` to charge a customer for order 9001. The server charges the
-card, but the phone's network drops before the answer gets back, and after 10 seconds the app stops
-waiting. Did the payment happen? The app cannot know. If it sends the request again, the customer may
-pay twice. If it does not, the customer is told the payment failed when it went through. What should
-the API let the app do?
+Your shop's app sends `POST /payments` to charge a customer ₹1,199 for order 9001. The server
+charges the card, but the phone's network drops before the answer gets back, and after 10 seconds
+the app stops waiting. Did the payment happen? The app cannot know. If it sends the request again,
+the customer may pay twice. If it does not, the customer is told the payment failed when it went
+through. What should the API let the app do?
 
 The short answer: design the API around the moments when the client cannot be sure what happened,
 and use the rules HTTP already has for each one. For the lost answer, the app puts a unique ticket
@@ -39,8 +37,36 @@ and when the server's responses have changed since the app was written.
 
 ## The idea in plain words
 
-Follow one small online shop's API through a month. The shop sells a kettle, and its data lives in a
-database on the server. The numbers below are the ones the page's runnable example uses.
+Start with a picture. Imagine a warehouse you can only deal with through a letter slot in its
+door. You never see inside. You push a note through the slot: "tell me what is on shelf 42",
+"replace everything on shelf 42 with this", "add one new box to the new-arrivals shelf". A clerk
+inside does what the note says and pushes a reply back out. The reply has one stamped word at the
+top, such as "done", "no such shelf" or "your note makes no sense", and often a written description
+of the shelf.
+
+That is a REST API. Here is what each part of the picture is called:
+
+| In the picture | In a REST API |
+|---|---|
+| you, outside the door | the **client**: the shop's phone app, the staff dashboard |
+| the warehouse and its clerk | the **server** and its database |
+| shelf 42, with its number | a **resource**, with its address: `/products/42` |
+| the kind of note: "tell me", "replace", "add new", "remove" | the **method**: `GET`, `PUT`, `POST`, `DELETE` |
+| the stamped word at the top of the reply | the **status code**: `200`, `404`, `400` |
+| the written description of the shelf | a **representation**: the JSON copy of the product |
+
+Three things go wrong with notes and slots, and they are the whole of this page. A reply never comes
+out: did the clerk do what the note said, or not? Someone else changed shelf 42 after you read it,
+and your "replace" note wipes out their change. And one day the replies carry a word your
+note-reading habits have never seen.
+
+The picture breaks in one useful place. A human clerk would notice the same note arriving twice,
+and would notice that your "replace" note was written from an old description. A server notices
+neither, unless the API is designed so that it can. The rest of this page is that design.
+
+Now the same three moments with a real API. Follow one small online shop's API through a month.
+The shop sells a kettle, and its data lives in a database on the server. The numbers below are the
+ones the page's runnable example uses; prices and amounts are in whole rupees.
 
 1. **The API.** The kettle has its own address, `/products/42`. A `GET /products/42` returns
    `{"name": "Kettle", "price": 1499, "stock": 10}`. Several programs use this API: the customers'
@@ -62,12 +88,13 @@ database on the server. The numbers below are the ones the page's runnable examp
    product. A minute later, Ravi changes the stock to 9 and saves his whole copy, which still says
    price 1499. The server stores what it was sent: the price is back to 1499. Both of them saw
    `200 OK`. Asha's change is gone, and nobody was told.
-5. **A version label on the kettle.** Now let the server label each version of the kettle; it has
-   been changed twice since it was created, so it is at version `v3`. Both editors read `v3`. Each save says "only if the kettle is still at `v3`". Asha's save
-   arrives first: the kettle is at `v3`, so it is saved and becomes `v4`. Ravi's save arrives: the
-   kettle is no longer at `v3`, so the server refuses with `412 Precondition Failed` and changes
-   nothing. Ravi's dashboard reads `v4` (price 1299, stock 10), applies his change again, and saves
-   "only if still `v4`". Both changes survive.
+5. **A version label on the kettle.** Now let the server label each version of the kettle. It has
+   been changed twice since it was created, so it is at version `v3`. Both editors read `v3`. Each
+   save says "only if the kettle is still at `v3`". Asha's save arrives first: the kettle is at
+   `v3`, so it is saved and becomes `v4`. Ravi's save arrives: the kettle is no longer at `v3`, so
+   the server refuses with `412 Precondition Failed` and changes nothing. Ravi's dashboard reads
+   `v4` (price 1299, stock 10), applies his change again, and saves "only if still `v4`". Both
+   changes survive.
 6. **A new value in an old app.** Orders have a `status` of `pending`, `paid` or `shipped`. Next month
    the shop adds a fourth, `on_hold`. Last month's version of the phone app is still on many phones,
    and its code knows only three values. If that code treats an unknown value as an error, the order
@@ -87,14 +114,8 @@ moment of doubt and the rule that settles it.
 </Figure>
 
 The top of the picture is the part every API tutorial covers: a request goes out, a response comes
-back. The three boxes are what decides whether the API survives real users, and each of them is a
-standard part of HTTP rather than something you invent.
-
-An everyday picture for the ticket number: a restaurant writes each order on a numbered slip. If a
-waiter is not sure the kitchen heard "order 57" and calls it again, the cook sees the same number and
-does not make a second plate. The picture stops working in one place. A cook remembers today's slips
-without trying; a server has to store every number it has seen, and someone has to decide how long
-to keep them. Part 2 comes back to that.
+back. The three boxes decide whether the API survives real users, and each of them uses a standard
+part of HTTP rather than something you invent.
 
 ## The building blocks
 
@@ -116,10 +137,10 @@ app holds a copy; the real kettle lives only in the server's database.
 **The technical version.** **REST** (Representational State Transfer) is the style in which an API
 is a set of resources with URLs, read and changed with HTTP's standard methods. `GET` reads a
 resource. `POST` creates a new one (a new product in the list at `/products`) or performs an
-action. `PUT` replaces a resource with the document you send, `PATCH` changes only part of it, and `DELETE` removes it. In the
-industry, "REST API" usually means resource-oriented HTTP with JSON bodies, and this page uses it
-that way. Because a client only ever holds copies, any copy can be out of date the moment it
-arrives: that is where the second moment of doubt comes from.
+action. `PUT` replaces a resource with the document you send, `PATCH` changes only part of it, and
+`DELETE` removes it. In the industry, "REST API" usually means resource-oriented HTTP with JSON
+bodies, and this page uses it that way. Because a client only ever holds copies, any copy can be
+out of date the moment it arrives: that is where the second moment of doubt comes from.
 
 ### Safe and idempotent methods
 
@@ -130,16 +151,19 @@ sending the same request twice has the same effect as sending it once.
 happens if I send it again?" These two words are HTTP's answer, given per method and written into
 the standard, so every program between the app and the server can rely on it.
 
-**Example.** `GET /products/42` twice: nothing changes, so it is safe. `DELETE /products/42` twice:
-after the first call the kettle is gone, and after the second it is still gone, so it is idempotent,
-though not safe, because it does change something. `POST /payments` twice: two payments, so it is
-neither.
+**Example.** Think of a lamp. "Look at the lamp" changes nothing: safe. "Set the lamp to on" can be
+said twice and the lamp is still on: idempotent, though not safe, because the first time it changes
+something. "Flip the switch" said twice puts the lamp back where it started: neither. HTTP methods
+fall into the same three groups. `GET /products/42` twice changes nothing, so it is safe.
+`DELETE /products/42` twice: after the first call the kettle is gone, and after the second it is
+still gone, so it is idempotent. `POST /payments` twice: two payments, so it is neither.
 
 **The technical version.** HTTP's methods are defined in **RFC 9110** (2022). An **RFC** ("request
 for comments") is one of the numbered documents in which the IETF, the group that standardises
-internet protocols such as HTTP, publishes its standards. RFC 9110 lists `GET`, `HEAD` and
-`OPTIONS` as safe; the safe methods plus `PUT` and `DELETE` as idempotent; and `POST` and `PATCH` as neither, unless the
-server does something extra. Part 2 shows why software acts on that difference by itself.
+internet protocols such as HTTP, publishes its standards. RFC 9110 lists `GET`, `HEAD`, `OPTIONS`
+and `TRACE` as safe; the safe methods plus `PUT` and `DELETE` as idempotent; and `POST` as neither.
+`PATCH` is defined separately, in RFC 5789, which says it is neither safe nor idempotent. Part 2
+shows why software acts on these labels by itself.
 
 ### A timeout
 
@@ -164,10 +188,9 @@ user means to do, and sends on every attempt at that action.
 **Why it exists.** `POST` is not idempotent, so the server needs a way to tell "the same payment
 again" from "a second payment". The key is that way.
 
-**Example.** The customer taps "Pay" for order 9001, and the app creates the key
-`8e03978e-40d5-43e8-bc93-6894a57f9324`. Attempt 1 charges the card; the server stores "key →
-`201 Created`, `pay_0003`". Attempt 2 carries the same key; the server finds it and returns the
-stored `201` with `pay_0003` without charging. Tomorrow's order gets a new key.
+**Example.** The ticket number in step 3 of the walk is an idempotency key. What the walk did not
+say is when it is made: once, when the customer taps "Pay" for order 9001, and never again for that
+payment, however many attempts follow. Tomorrow's order gets a new key.
 
 **The technical version.** The key travels in a request **header**, a name–value line sent with the
 request before its body, named `Idempotency-Key`. Its value is usually a **UUID** (universally unique
@@ -184,9 +207,9 @@ time the resource changes.
 **Why it exists.** To tell "the copy I read" from "what is on the server now", the client needs
 something it can send back that the server can compare.
 
-**Example.** `GET /products/42` at 10:00 returns the kettle and the header `ETag: "v3"`. After
-Asha's save the kettle is at version 4, so a fresh `GET` returns `ETag: "v4"`. Ravi's copy still says
-`"v3"`, and the two labels show that his copy is stale.
+**Example.** The version label in step 5 of the walk travels as an ETag: `GET /products/42`
+returns the kettle with the header `ETag: "v3"`. A client holding `"v3"` while the server is at
+`"v4"` knows its copy is out of date. An out-of-date copy is called **stale**.
 
 **The technical version.** ETag stands for "entity tag" (RFC 9110). It is **opaque**: the client
 must not read meaning into it, only send it back. The server can build it from a version counter, a
@@ -203,9 +226,9 @@ resource is still at the version I read".
 **Why it exists.** Without it, the server cannot know that a client's copy is stale, so it overwrites
 a newer change. With it, the server refuses the stale save, and the client finds out.
 
-**Example.** Ravi's `PUT /products/42` carries the header `If-Match: "v3"`. The kettle is at `"v4"`,
-so the server answers `412 Precondition Failed` and changes nothing. Ravi's dashboard reads `"v4"`,
-re-applies stock 9, and sends `If-Match: "v4"`. That save succeeds, and the kettle becomes `"v5"`.
+**Example.** Step 5's "only if the kettle is still at `v3`" is written as the header
+`If-Match: "v3"` on the `PUT`. When it does not hold, the answer is `412 Precondition Failed`, and
+the client's next move is always the same: read again, redo the change, send the new version.
 
 **The technical version.** `If-Match` is a **precondition** header defined in RFC 9110: the server
 must check it before doing the write, and answer `412` if it does not hold. The technique is called
@@ -230,8 +253,8 @@ it has never seen.
 **The technical version.** Compatibility has two halves: the server makes only additive changes,
 and the client is a **tolerant reader**, one that ignores unknown fields and handles unknown values.
 The hard case is the **enumeration**, a field whose value comes from a fixed list such as `pending`,
-`paid` and `shipped`. Part 2 shows why adding to that list breaks clients that adding a field never
-breaks.
+`paid` and `shipped`. The [REST API Responses](/networking/rest-api-design-responses/) page shows
+why adding to that list breaks clients that adding a field never breaks.
 
 :::tip[If you stop here]
 - An API is a contract between programs that never see each other's code. It is tested when
@@ -250,15 +273,26 @@ breaks.
 
 Part 1 gave each moment of doubt a rule. Production asks harder questions. Why does the HTTP
 standard let a client library resend a `PUT` on its own but not a `POST`, and what happens when your
-`PUT` handler quietly breaks that promise? How can an API answer `200 OK` to every save and still
-lose more than half the edits? Why is adding one value to a status field a breaking change, when
-adding a whole new field is not? And what should a client do when the work takes longer than any
-timeout on the way will wait?
+`PUT` handler quietly breaks that promise? What must the server store, and in what order, so that a
+key really does stop a double charge when the server crashes halfway? How can an API answer `200 OK`
+to every save and still lose more than half the edits? And why does "only if still `v3`" fail when
+two saves arrive in the same millisecond?
 
 Every answer is already in RFC 9110 or a later RFC. Most APIs do not use them, because none of the
-three moments of doubt shows up in a demo on a laptop: the network there never loses a response,
-only one person edits at a time, and every client runs the latest code. They show up with real
-traffic, on mobile networks and with apps that people do not update.
+moments of doubt shows up in a demo on a laptop: the network there never loses a response, only one
+person edits at a time, and every client runs the latest code. They show up with real traffic, on
+mobile networks and with apps that people do not update.
+
+Part 2 follows a write from the moment it is designed to the moment it lands:
+
+| Piece | The question it answers |
+|---|---|
+| Resources and URLs | What gets an address, and who picks the ID? |
+| What a method promises | Which requests may be sent again without anyone thinking? |
+| Retrying a `POST` safely | How does a key stop a double charge, even through a crash? |
+| Conditional requests | How does a save refuse to overwrite a change it never saw? |
+| What `PATCH` means | How do you send only the change, and what can each format say? |
+| What the server sends back | Status codes, errors, changing responses, long jobs and lists, on their own page |
 
 ## The obvious fix, and why it breaks
 
@@ -274,25 +308,13 @@ wrong. That behaviour is set by three things the checklist rarely mentions: the 
 method (what it means, and in particular what repeating it does), preconditions on writes, and
 compatibility rules for responses.
 
-REST is often confused with two neighbours that make different trade-offs:
-
-- **RPC-style APIs** (remote procedure call) expose actions instead of resources: the client calls
-  `chargeCard(...)` over the network as if it were a local function. **gRPC**, Google's RPC
-  framework, generates that client code from a **schema**, a file that describes every message and
-  its fields; it has its own page.
-- **GraphQL** is a query language in which the client describes the exact shape of the data it wants
-  in one request, and the server returns that shape.
-
-Both face the same three moments of doubt. REST is the style in which HTTP's own rules settle them,
-if you use those rules.
-
 ## How it works, piece by piece
 
 ### Resources and URLs, briefly
 
 Model the things that have an identity and a **lifecycle** (they are created, change state over
 time, and may end) as resources, each with a URL. A **collection** is a resource that holds a list of
-others, and it is their parent in the URL:
+others, and it is their parent in the URL. Here is the kettle's full set of routes, decoded:
 
 ```text
 GET    /products?category=kettles      list, filtered
@@ -308,18 +330,24 @@ Two decisions matter more than spelling. The first: **actions that are not creat
 delete still get a resource**, because the action itself usually has a lifecycle. Cancelling an
 order is better as `POST /orders/9001/cancellation`, a resource you can later `GET` to see who
 cancelled and when. The alternative, a `status` field the client sets to `"cancelled"`, leaves no
-record and invites the lost-update race below.
+record and invites the lost-update race later on this page.
 
 The second: **IDs belong to the server.** `POST /products` returns `201 Created` with a
 `Location: /products/43` header, which names the new resource's URL. Letting clients choose IDs
-creates collisions, unless the IDs are random UUIDs. Then `PUT /products/<uuid>` is a legitimate way
-to create, and an idempotent one: the second identical `PUT` replaces the product with the same
-content.
+creates collisions, unless the IDs are random UUIDs.
+
+:::caution[One thing beginners often confuse]
+"`POST` creates, `PUT` updates" is not the rule. The rule is about who knows the URL. `POST` goes to
+a collection, and the server picks the new item's URL. `PUT` goes to the item's own URL and means
+"make this URL hold exactly this". So when the client does know the URL, because it picked a random
+UUID, `PUT /products/<uuid>` is a legitimate way to create, and an idempotent one: a second
+identical `PUT` replaces the product with the same content.
+:::
 
 ### What a method promises: safe and idempotent
 
-Part 1 defined the two words. Here is what a client may do with each method when a request times
-out. Read the table from the right-hand column:
+Part 1 defined the two words with a lamp. Now apply them to the question that matters: a request
+timed out, so may the client send it again? Read the table from the right-hand column:
 
 <Figure caption="Safe methods change nothing, so repeating them is free. Idempotent methods can be repeated because the second call has the same effect as the first. POST and PATCH are neither, so after a timeout the client may only retry them if the request carries an Idempotency-Key the server honours.">
   <AfterTimeout />
@@ -330,27 +358,31 @@ A client that times out on a `GET` retries and moves on. A client that times out
 payment the customer believes failed. The rest of this page is the machinery that turns every row
 into "retry it".
 
-Idempotency is about the **effect on the server**, not the response. Take a cart, cart 7, holding
-three items, where item 3 has a quantity of 1:
+Before that machinery, one setup to test the definition on. Take a cart, cart 7, holding three
+items, where item 3 has a quantity of 1. Send each request once, then send the identical request a
+second time, and look at the cart after each:
 
-| Request | After the first call | After an identical second call | Idempotent? |
+| Request | Cart after the first call | Cart after an identical second call | Idempotent? |
 |---|---|---|---|
-| `DELETE /carts/7/items/3` | 2 items; `204` | still 2 items; `404` | Yes: same effect, different response |
-| `PUT /carts/7/items/3 {"qty": 2}` | qty 2 | qty 2 | Yes |
+| `PUT /carts/7/items/3 {"qty": 2}` | item 3 has qty 2 | item 3 still has qty 2 | Yes |
+| `DELETE /carts/7/items/3` | 2 items; answer `204 No Content` ("done, nothing to send back") | still 2 items; answer `404 Not Found` | Yes: same effect, different answer |
 | `POST /carts/7/items {"sku": "K1"}` (`sku` is a product code) | 4 items | 5 items | No |
-| `PATCH /carts/7/items/3 {"qty": +1}` (an increment) | qty 2 | qty 3 | No |
+| `PATCH /carts/7/items/3 {"qty": "+1"}` (an increment) | qty 2 | qty 3 | No |
 
-The first row is the one people get wrong: a second `DELETE` that answers `404` is still idempotent,
-because the cart ends in the same state.
+What to notice: the test is the cart, not the answer. The second row is the one people get wrong.
 
-"Safe" has a similar subtlety. The server may still log a safe request or count it toward a
-[rate limit](/resilience/rate-limiting/) (a cap on how many requests one client may send per second).
-"Safe" is about what the client asked for, not about the server doing nothing.
+:::caution[One thing beginners often confuse]
+Idempotent does not mean "the same response every time". It means "the same effect on the server".
+A second `DELETE` that answers `404` is still idempotent, because the cart ends in the same state.
+In the same way, "safe" does not mean the server does nothing: it may log a safe request or count it
+toward a [rate limit](/resilience/rate-limiting/) (a cap on how many requests one client may send
+per second). Safe is about what the client asked for.
+:::
 
-Why does any of this matter beyond tidiness? Because software retries idempotent requests **on its
-own**. RFC 9110 lets a client repeat an idempotent request automatically if the connection fails
-before the response is read, and says it should not do so for other methods unless it knows the
-request is safe to repeat
+So why does any of this matter beyond tidiness? Because software retries idempotent requests **on
+its own**, without asking you. RFC 9110 lets a client repeat an idempotent request automatically if
+the connection fails before the response is read, and says it should not do so for other methods
+unless it knows the request is safe to repeat
 ([RFC 9110, section 9.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2)).
 
 Several programs act on that rule. HTTP client libraries do, and so do browsers and **proxies**:
@@ -358,20 +390,47 @@ programs that sit between the client and the server and forward requests, such a
 balancer**, which spreads incoming requests across several servers. So the method you choose is a
 promise to every piece of software between the user and your database.
 
-Breaking the promise is a bug that this software will find for you. A `PUT` handler that also
-appends an audit row (a row recording who changed what), increments a counter or sends an email is
-not idempotent, whatever its method says. When a proxy repeats it after a dropped connection, the
-email goes out twice.
+What happens when a handler breaks the promise? Run the same input through two handlers. A
+dashboard sends one `PUT /products/42` with price 1299. The connection drops just after the server
+finished, so the load balancer in front sends the request again, as RFC 9110 allows for a `PUT`:
+
+| | A `PUT` handler that only saves the product | A `PUT` handler that saves and also emails the store manager |
+|---|---|---|
+| After the first copy | price 1299; no email | price 1299; 1 email |
+| After the repeat from the load balancer | price 1299; no email | price 1299; 2 emails |
+| Idempotent in fact? | Yes | No, whatever its method says |
+
+The same happens with a handler that appends an audit row (a row recording who changed what) or
+increments a counter. The method is a label; the handler decides whether the label is true.
+
+:::note[One sentence to remember]
+The method you choose is a promise that other software acts on without asking you, so a `PUT` or
+`DELETE` handler must have the same effect however many times it runs.
+:::
 
 ### Timeouts are ambiguous: retrying a POST safely
 
-Of the three stories from Part 1, the first (the request never arrived) is harmless: a retry does
-the work once. The other two are dangerous. If the server is still working, a retry now may run the
-payment twice in parallel. If the server finished and the answer was lost, a retry repeats a payment
-that already happened.
+The promise covers `GET`, `PUT` and `DELETE`. It leaves `POST`, which is exactly what creates
+payments and orders. So how do we make a `POST` safe to repeat?
 
-The idempotency key handles both, as long as the server treats it carefully. On the wire it looks
-like this:
+Start with a picture. A busy restaurant writes each order on a numbered slip. A waiter who is not
+sure the kitchen heard "order 57" calls it out again. The cook checks the spike of slips already
+made, sees 57 there, and does not make a second plate; the waiter gets "57 is already done". A
+waiter with a new order, 58, gets a new plate.
+
+| In the picture | In the API |
+|---|---|
+| the order number on the slip | the `Idempotency-Key` header |
+| the waiter calling the order again | the client retrying after a timeout |
+| the spike of slips already made | the server's key table |
+| "57 is already done" | the stored first response, sent again |
+| a new order with a new number | a new action, with a new key |
+
+The picture breaks in one place. A cook remembers today's slips without trying; a server must store
+every key on purpose, write it at exactly the right moment, and decide how long to keep it. Those
+three decisions are this section.
+
+On the wire, the payment with its key looks like this:
 
 ```http
 POST /payments
@@ -381,25 +440,105 @@ Content-Type: application/json
 {"amount": 1199, "currency": "INR", "order": "9001"}
 ```
 
-The server keeps a table from key to the outcome of the first request. Three details make this
-correct, rather than approximately correct.
+| Line | What it says |
+|---|---|
+| `POST /payments` | create a new payment in the payments collection; not idempotent on its own |
+| `Idempotency-Key: 8e03…9324` | "this is the action I mean, however many times you see it" |
+| `Content-Type: application/json` | the body below is JSON |
+| the body | the payment itself: ₹1,199 for order 9001 |
 
-**Store the key with the work, in one transaction.** A **database transaction** is a group of writes
-that the database applies all together or not at all. Say the server inserts the payment row, then
-crashes before inserting the key row. The next retry finds no key and charges again. If both rows go
-into one transaction, a crash in between undoes the payment row too, so there is never a payment
-without its key. When the work is a call to another system that your database cannot undo, such as the
-card company's payment system, write the key first with the state "in progress", and mark it finished after the call.
+**One setup, scenarios that get harder.** Keep this fixed: one payment of ₹1,199 for order 9001,
+one key (call it K), and an app that gives up after 10 seconds and then retries with the same K.
+The server's key table starts empty. Each scenario changes one thing.
 
-**Compare the request too.** A key reused with a different body is a client bug, and the server
-should reject it (`422`) rather than answer with a stale response. Stripe stores the first result for
-each key, including errors, compares the parameters of later requests with it, and may delete keys
-once they are at least 24 hours old ([Stripe](https://docs.stripe.com/api/idempotent_requests), as of
-October 2026).
+*Scenario 1: nothing goes wrong.* Attempt 1 arrives, the card is charged, the server stores
+"K → done, `201`, `pay_0003`", and the answer arrives. The app never retries. The key cost one row.
 
-**Handle the repeat that arrives during the first attempt.** If the retry arrives while the first
-attempt is still running (the second story), the key is found in its "in progress" state. Answer
-`409 Conflict` and let the client retry later, rather than running both.
+*Scenario 2: the request is lost.* Attempt 1 never reaches the server, so the table stays empty.
+At 10 seconds the app retries with K. The server has never seen K, so this is the first attempt as
+far as it knows: it charges once and stores K. One charge.
+
+*Scenario 3: the answer is lost.* This is the opening question.
+
+| Moment | What arrives at the server | Key table after | Charges | What the app sees |
+|---|---|---|---|---|
+| 0 s | attempt 1, with K | K → in progress | 0 (the card call is running) | waiting |
+| 2 s | the card company says "charged" | K → done, `201`, `pay_0003` | 1 | nothing; the answer is lost |
+| 10 s | nothing; the app times out | unchanged | 1 | a timeout |
+| 10 s | attempt 2, with K | unchanged: K is found, so nothing runs | 1 | `201`, `pay_0003`, the stored answer |
+
+What to notice: the second attempt never reaches the card company. It is answered from the table.
+(The "in progress" row in the first line is explained by the next scenario.)
+
+*Scenario 4: the retry arrives while the first attempt is still running.* Now the card company is
+slow and takes 15 seconds. The app gives up at 10 seconds and retries while attempt 1 is still
+waiting on the card company. If the server only wrote K at the end, attempt 2 would find nothing and
+charge a second time. So the server writes K first, marked "in progress":
+
+| Moment | What arrives at the server | Key table after | Charges | What the app sees |
+|---|---|---|---|---|
+| 0 s | attempt 1, with K | K → in progress | 0 (the card call is running) | waiting |
+| 10 s | attempt 2, with K | K → in progress, unchanged | 0 | `409 Conflict`: "still working, try later" |
+| 15 s | the card company answers attempt 1 | K → done, `201`, `pay_0003` | 1 | (attempt 1's answer goes nowhere; the app stopped listening) |
+| 20 s | attempt 3, with K | unchanged | 1 | `201`, `pay_0003`, the stored answer |
+
+What to notice: `409` here does not mean failure. It means "the first attempt is still running; ask
+again". The app sends attempt 3 a few seconds later and gets the real answer.
+
+*Scenario 5: the server crashes in the middle.* Saving a payment is two writes: the payment row and
+the key row. Say the server writes the payment row, then crashes before writing the key row. A
+**database transaction** is a group of writes that the database applies all together or not at all.
+Run the same crash through two designs:
+
+| | Two separate writes | One transaction for both writes |
+|---|---|---|
+| Before the crash | payment row saved | payment row written, not yet final |
+| The crash | key row never written | the database undoes the payment row |
+| The retry with K | K not found, so it charges again | K not found, so it charges, for the first time |
+| Charges in the end | 2 | 1 |
+
+What to notice: with one transaction there is never a payment without its key. When the work is a
+call to another system that your database cannot undo, such as the card company, scenario 4's
+"in progress" row is the answer: write K first, call out, then mark K done.
+
+That leaves one gap. If the server crashes after the card company charged but before K is marked
+done, K stays "in progress", and every retry gets `409` for ever. The server needs a recovery step:
+a job that finds keys stuck "in progress" for too long, asks the card company whether that charge
+went through, and then marks K done or deletes it so a retry can run. How to build that step is on
+the [idempotency keys page](/messaging/idempotency-keys/).
+
+*Scenario 6: the same key with a different request.* A buggy app reuses K for order 9002, for
+₹999. Replaying the answer for order 9001 would tell the app that a ₹999 payment succeeded when it
+never happened. So the server stores a **fingerprint** of the first request with K: the request
+body turned into one fixed piece of text, so that two identical requests always give the same text.
+It compares the new request's fingerprint with the stored one, sees ₹999 where it stored ₹1,199,
+and rejects the reuse with `422 Unprocessable Content`, the code for "I understood this request,
+and it is not valid". Nothing is charged.
+
+:::caution[One thing beginners often confuse]
+The key belongs to the action the user meant, not to the HTTP request. An app that makes a fresh key
+for every retry has turned every retry into a new payment, which is exactly the bug the key was
+meant to stop. Create the key when the user taps "Pay", keep it until that payment is settled, and
+send it on every attempt.
+:::
+
+**What the server stores, and the steps it runs.** With the scenarios seen, the design fits in one
+list. The server keeps one row per key: the key, the request's fingerprint, a state (in progress or
+done) and, once done, the stored status and body. On every `POST` with a key, it runs these steps:
+
+1. Look up the key. If it is not there, insert it as "in progress" with the fingerprint, then do the
+   work. Where the work is in the same database, insert the key and the payment in one transaction.
+2. If it is there with a different fingerprint, answer `422`: the key was reused for a different
+   request.
+3. If it is there and "in progress", answer `409`: the first attempt is still running.
+4. If it is there and "done", send the stored status and body again. Do no work.
+5. When the work finishes, store the status and body with the key and mark it "done".
+
+Keys cannot be kept forever. Stripe accepts an `Idempotency-Key` on every `POST` without requiring
+one, stores the first result for each key, including errors, compares the parameters of later
+requests with it, and may delete keys once they are at least 24 hours old
+([Stripe](https://docs.stripe.com/api/idempotent_requests), as of October 2026). That sets the
+contract: a retry must come within a day.
 
 The idea is not specific to Stripe. AWS builds it into its APIs as a client token supplied by the
 caller, such as the `ClientToken` on calls to EC2, Amazon's service for renting virtual servers
@@ -407,113 +546,239 @@ caller, such as the `ClientToken` on calls to EC2, Amazon's service for renting 
 The IETF is standardising the `Idempotency-Key` header. As of October 2026 it is still an
 **Internet-Draft**, a proposal that has not yet become an RFC
 ([draft-ietf-httpapi-idempotency-key-header](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)).
-How long to keep keys, how to recover after a crash, and how to handle operations of several steps
-are the subject of the [idempotency keys page](/messaging/idempotency-keys/).
+How long to keep keys and how to handle operations of several steps are covered there too.
 
-Now the whole thing under load. The sim below runs three clients side by side on the same network.
-A user makes one payment every 250 ms (1,000 ÷ 250 = 4 a second). The two loss sliders set how often a request
+**Why it matters at scale.** The scenarios show one payment. What does it look like with thousands?
+The sim below runs three clients side by side on the same network. A user makes one payment every
+250 ms, which is 1,000 ÷ 250 = 4 payments a second. The two loss sliders set how often a request
 never reaches the server, and how often the server's response never reaches the client. One client
 never retries, one retries after a timeout with no key, and one retries with a key:
 
 <RetrySim />
 
-The lesson of the sim is that **"never retry" is not the safe choice it looks like.** With the
-default settings, 90% of requests arrive (10% are lost), and 15% of those lose their response:
-0.9 × 0.15 ≈ 13.5%, about one payment in seven. The "never retry" client never double-charges, but
-each of those payments ends with a customer who paid and was told it failed. That customer taps
-"Pay" again: a retry with no key, made by a human. Only the key removes both problems.
+The lesson of the sim is that **"never retry" is not the safe choice it looks like.** Here is how
+often the trouble happens with the default settings. Out of every 1,000 payments, 10% of requests
+are lost, so 90% arrive: 1,000 × 0.9 = 900. Of those 900, 15% lose their response: 900 × 0.15 = 135.
+So 135 payments in every 1,000, or 13.5%, end with the money taken and no answer; that is about one
+payment in seven, because 1,000 ÷ 135 ≈ 7.4.
+
+The "never retry" client never double-charges, but each of those 135 payments ends with a customer
+who paid and was told it failed. That customer taps "Pay" again: a retry with no key, made by a
+human. The retry-without-key client turns almost all of the same 135 into double charges, because its
+retry usually gets through and is charged again. Only the key removes
+both problems.
+
+:::note[One sentence to remember]
+After a timeout the client cannot know what happened, so it sends the same key again, and the
+server, which wrote the key with the work, answers from its table instead of doing the work twice.
+:::
 
 ### Two editors, one resource: conditional requests
 
-Part 1's Asha and Ravi story has a name: the **lost update**. Two clients read the same version, each
-changes something, and each sends back a whole representation. The server applies both, and the
-second overwrites the first. Both clients got `200 OK`, so nobody knows. It is the same race the
-[IRCTC page](/case-studies/irctc-tatkal-booking/#what-exactly-gets-locked) solves inside a database;
-here the race happens through the API instead, and the time between the read and the write is a
-person looking at a form for thirty seconds.
+The key settles "did my request happen?". The second moment of doubt is different: the request did
+happen, and it erased someone else's work. How does a save know it is based on an old copy?
 
-Here is that story as two timelines, time running downwards, first without a precondition and then
-with `If-Match`:
+Start with a picture. An office keeps its stock list on a whiteboard. To change it, people
+photograph the board, go back to their desk, work out the change, then come back and rewrite the
+whole board from their photo. If someone else rewrote it while they were at their desk, that
+person's change disappears. The fix: a number in the corner of the board, raised by one at every
+rewrite, and a rule that you may rewrite the board only if the corner number still matches your
+photo.
+
+| In the picture | In the API |
+|---|---|
+| the whiteboard | the resource, `/products/42` |
+| your photo of the board | the representation you got from `GET` |
+| the number in the corner | the ETag, `"v3"` |
+| rewriting the whole board from your photo | a `PUT` of the whole product |
+| "only if the corner still says 3" | the header `If-Match: "v3"` |
+| "the number has changed, look again" | `412 Precondition Failed` |
+
+**Why it matters: the setup without the rule.** Keep one setup for the whole section: the kettle at
+`v3`, price 1499, stock 10. Asha will change the price to 1299; Ravi will change the stock to 9.
+
+*Scenario 1: one editor at a time.* Asha reads `v3`, saves with `If-Match: "v3"`, and the kettle
+becomes `v4`. Ravi opens the dashboard later, reads `v4`, saves with `If-Match: "v4"`, and the
+kettle becomes `v5`. Nothing conflicts, and the condition cost nothing.
+
+*Scenario 2: the two edits overlap.* Both read at 10:00, before either saves. Run the same steps
+through both ways of saving:
+
+| Moment | What happens | Kettle with blind `PUT` | Kettle with `If-Match` |
+|---|---|---|---|
+| 10:00 | Asha and Ravi both `GET` | `v3`: 1499, stock 10 | `v3`: 1499, stock 10 |
+| 10:01 | Asha saves price 1299 from her copy | `v4`: 1299, stock 10; `200` | `If-Match: "v3"` holds: `v4`: 1299, stock 10; `200` |
+| 10:02 | Ravi saves stock 9 from his copy, which still says 1499 | `v5`: **1499**, stock 9; `200` | `If-Match: "v3"` fails: still `v4`; **`412`** |
+| 10:02 | Ravi's dashboard reads again and redoes stock 9 | (nothing to do; it saw `200`) | `If-Match: "v4"` holds: `v5`: 1299, stock 9; `200` |
+| End | | Asha's price is lost; nobody was told | both changes kept |
+
+A **blind** `PUT` is one with no precondition. What to notice: in the left column every save was
+answered `200`. The loss is invisible to both editors, to the server's logs and to its monitoring.
+This race is called the **lost update**. It is the same race the
+[IRCTC page](/case-studies/irctc-tatkal-booking/#what-exactly-gets-locked) solves inside a database;
+here it happens through the API, and the gap between the read and the write is a person looking at
+a form for thirty seconds.
+
+Here are those two columns as timelines, time running downwards:
 
 <Figure caption="Blind PUTs: both editors get 200 and Asha's price change vanishes. With If-Match, Ravi's stale write is refused with 412; he reads version 4, re-applies his change, and both edits survive.">
   <LostUpdate />
 </Figure>
 
-The difference is one header on each write, and one status code the client must handle. Besides
-`If-Match`, two related rules are worth knowing:
+*Scenario 3: two saves at the same instant.* Now make it hard. Asha and Ravi both hold `v3`, and
+both saves, each with `If-Match: "v3"`, arrive in the same millisecond. The server handles them on
+two **threads**: separate lines of execution inside one program, which let it handle several
+requests at the same time. Run that through two ways of writing the handler:
 
-- `If-None-Match: *` on a `PUT` means "only if nothing exists at this URL yet": a way to create at a
-  known URL without overwriting someone else's resource.
-- A server that wants to force clients to send a precondition can answer a write without one with
-  **`428 Precondition Required`** ([RFC 6585](https://www.rfc-editor.org/rfc/rfc6585#section-3)).
+| Step | Check first, then write | Check and write in one step |
+|---|---|---|
+| 1 | Asha's thread: kettle is `v3`, check passes | Asha's update runs: version was 3, now 4 |
+| 2 | Ravi's thread: kettle is still `v3`, check passes | Ravi's update runs: version is 4, not 3, so nothing changes |
+| 3 | Asha's thread writes 1299, version 4 | Asha gets `200` |
+| 4 | Ravi's thread writes his copy: 1499, stock 9 | Ravi gets `412` |
+| End | Asha's price is lost, though both sent `If-Match` | both changes survive after Ravi re-reads |
 
-**The rule that makes it work: check and write in one step.** Picture two saves that both carry
-`If-Match: "v3"`, arriving at the same moment on two **threads** of the server: separate lines of
-execution inside one program, which let it handle several requests at the same time. If the server
-first checks the version, then writes, both can pass the check before either writes, and one edit is
-lost anyway. The check and the write must be **atomic**: one indivisible step that no other request can
-run in the middle of.
+What to notice: the header alone does not protect anything. The check and the write must be
+**atomic**: one indivisible step that no other request can run in the middle of.
 
-In a database, that step is a conditional update. The server sends
-`UPDATE products SET ..., version = 4 WHERE id = 42 AND version = 3`. If the database reports one row
-updated, the save happened and the new ETag is `"v4"`. If it reports zero rows, someone else saved
-first, and the server answers `412`. The database guarantees that only one of the two racing updates
-can match `version = 3`.
+**What the server stores, and the steps it runs.** The server keeps a version number in each
+product's row, a **version column**, and builds the ETag from it. Then:
 
-This is **optimistic locking**, the optimistic concurrency control from Part 1, with the ETag playing
-the role of a version number stored in each row (a **version column**). The alternative is a **lock**: a marker one request holds on the row so that others
-must wait until it is released. Holding a lock while a person thinks for thirty seconds would block
-every other editor for those thirty seconds; the optimistic version blocks nobody, and the loser
-finds out at save time. The optimistic vs pessimistic locking page (coming soon) compares the two.
+1. On `GET`, read the row and send `ETag: "v<version>"` with it.
+2. On `PUT` with `If-Match: "v3"`, run one conditional update in the database.
+3. If the database reports one row changed, the save happened: answer `200` with `ETag: "v4"`.
+4. If it reports zero rows, someone else saved first: answer `412` and change nothing.
 
-One more rule: the ETag must change on **every** write path, including batch jobs and admin tools.
-A script that updates prices directly in the database without bumping the version makes every ETag
-a lie.
+Here is the conditional update from step 2, decoded line by line:
 
-The same idea appears under other names. **Kubernetes**, a system that runs programs across many
-machines and is controlled entirely through a REST API, gives every object a `resourceVersion`; an
-update with a stale one is rejected with `409 Conflict`
-([Kubernetes API concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/)). Google's
-API guidelines put an `etag` field on resources and fail a mismatched write with an `ABORTED` error,
-Google's code for "conflict", which maps to HTTP `409` ([AIP-154](https://google.aip.dev/154)).
+```sql
+UPDATE products
+SET price = 1299, stock = 10, version = 4
+WHERE id = 42
+  AND version = 3;
+```
 
-Now the race at scale. In the sim, several editors keep repeating one cycle: read the product, think
-for a while (300 ms by default), then write one field back as "what I read, plus one". Because every
-edit adds exactly one, a lost edit shows up as a missing +1. The product has one field everybody
-edits (stock) and one field per editor. Three lanes write back three ways: a **blind** `PUT` of the whole
-product (one with no precondition), a `PUT` with `If-Match`, and a `PATCH` that sends only the changed field:
+| Line | What it does |
+|---|---|
+| `UPDATE products` | change a row in the products table |
+| `SET price = 1299, stock = 10, version = 4` | write Asha's copy and raise the version by one |
+| `WHERE id = 42` | only the kettle's row |
+| `AND version = 3` | only if nobody has raised the version since Asha read it |
+| result: 1 row or 0 rows | 1 means "saved"; 0 means "someone was first", so the API answers `412` |
+
+The database runs the check and the write as one step, so only one of two racing updates can match
+`version = 3`. That one line turns scenario 3's left column into its right column.
+
+**The variants.** HTTP has three tools around this idea. Here they are from the one this section
+taught to the ones that build on it:
+
+- **`If-Match: "v3"`**: write only if the resource is still at this version. The one above.
+- **`If-None-Match: *`** on a `PUT`: write only if nothing exists at this URL yet. A way to create at
+  a known URL without overwriting someone else's resource.
+- **`428 Precondition Required`** ([RFC 6585](https://www.rfc-editor.org/rfc/rfc6585#section-3)):
+  a server that wants to force every client to send a precondition answers a write without one with
+  `428`, so no client can save blindly by forgetting the header.
+
+One rule keeps all three honest: the version must change on **every** write path, including batch
+jobs and admin tools. A script that updates prices directly in the database without raising the
+version makes every ETag a lie.
+
+**Why it matters at scale.** Two editors and one race show the mechanism. How often does it bite
+when editors keep working all day? The sim below answers that. Here is its setup in words before you
+press Play.
+
+- **The product** has five number fields, all starting at 0, when there are four editors. One field,
+  stock, is **shared**: any editor may change it. The other four belong one to each editor, like
+  four people who each look after the description in one language. So two editors can collide on
+  stock, or each change their own field of the same product.
+- **Each editor** repeats one cycle: read the product, think for a while, then write one field back
+  as "what I read, plus one". Because every edit adds exactly one, the fields should add up to the
+  number of edits answered `200 OK`. Every missing +1 is a lost edit.
+- **The sliders** set the number of editors (4 by default), the thinking time between the read and
+  the write (300 ms by default, about a third of a second), and how often an edit goes to the shared
+  stock field instead of the editor's own field (25% by default, one edit in four).
+- **The three lanes** run the same editors three ways: a blind `PUT` of the whole product, a `PUT`
+  with `If-Match`, and a `PATCH` that sends only the changed field (the next section explains
+  `PATCH`).
 
 <LostUpdateSim />
 
-Three things to take away. Blind `PUT` loses a large share of edits under ordinary conditions (four
-editors, a third of a second between read and write), and **every one of those writes answered
-`200 OK`**. `If-Match` loses nothing, but because the ETag covers the whole product, it also rejects
-edits to *different* fields, so its retries grow with the number of editors. And a `PATCH` that sends
-only the changed field avoids conflicts between different fields for free, but gives no protection
-when two clients change the same field from a stale read. In practice: `PATCH` for independent
-fields, plus `If-Match` where a field is read, changed and written back.
+Three things to take away. First, blind `PUT` loses more than half of its edits, and **every one
+of those writes answered `200 OK`**. Here are the numbers from one 30-second run at the defaults:
+the blind lane answered about 160 writes with `200 OK`, and about 100 of those edits were missing
+from the product at the end. 100 ÷ 160 ≈ 0.62, so about 62% were lost. Five runs with different
+random seeds gave 56% to 64%. It is that high because each blind `PUT` writes back the whole
+product as it was read, so it undoes every other editor's write from the last 300 ms, not only
+writes to the same field.
+
+Second, `If-Match` loses nothing, but because the ETag covers the whole product, it also rejects
+edits to *different* fields, so its retries grow with the number of editors. In the same run it
+answered about 120 saves with `412` and made the editors read again.
+
+Third, a `PATCH` that sends only the changed field avoids conflicts between different fields for
+free, but gives no protection when two clients change the same field from a stale read. In the same
+run it lost about 7% of its edits, all on the shared stock field.
+
+Those `412`s on different fields have one more fix: a **finer-grained version**, meaning one version
+number per field, or per group of fields, instead of one for the whole product. Say stock has its
+own version and each editor's field has its own. An edit to one editor's field is then checked only
+against that field's version, so it no longer collides with an edit to stock. The cost is more
+versions to store and send. In practice: `PATCH` for independent fields, plus `If-Match` where a
+field is read, changed and written back, and a finer-grained version when one ETag for everything
+causes too many `412`s.
+
+**The neighbour: a lock.** Now that the optimistic version is clear, compare it with the other way
+to stop a lost update. A **lock** is a marker one request holds on the row so that others must wait
+until it is released. Holding a lock while a person thinks for thirty seconds would block every
+other editor for those thirty seconds. The optimistic version blocks nobody, and the loser finds
+out at save time. One line to remember each: a **lock** makes the second editor wait before they
+start; **`If-Match`** lets everyone start and refuses the second save. The optimistic vs
+pessimistic locking page (coming soon) compares the two in the database.
+
+:::note[One sentence to remember]
+Send back the version you read, and have the server check it and write in one step; then a save
+based on an old copy gets `412` instead of quietly winning.
+:::
 
 ### Partial updates: what PATCH actually means
 
-`PATCH` says "change part of this resource", but not how the change is described. The format is a
-choice. The client names it in the **`Content-Type`** header, the header that says what format the
-body is in, and the two standard formats behave differently.
+The sim's third lane hinted at another way to avoid conflicts: send only the field you changed. That
+is `PATCH`. But "change part of this resource" leaves a question open: how do you describe the
+change?
 
-**JSON Merge Patch** (`application/merge-patch+json`, [RFC 7396](https://www.rfc-editor.org/rfc/rfc7396))
-sends a partial document. Fields present are set, fields absent are left alone, and a field set to
-`null` is **removed**. Applied to `{"name": "Kettle", "price": 1499, "tags": ["steel", "1.5L"]}`:
+Start with a picture. You need to correct a paper form held at an office. You can fill in a fresh
+copy of the whole form and ask them to swap it in. You can send a sticky note with only the boxes
+you want changed, and cross a box out to empty it. Or you can send numbered instructions: "check
+that box 4 says 10; if it does, write 9 in it".
 
-| Patch | Result | Note |
+| In the picture | In the API |
+|---|---|
+| a fresh copy of the whole form | `PUT` with the whole representation |
+| a sticky note with only the changed boxes | **JSON Merge Patch** |
+| crossing a box out | `null` in a merge patch, which removes the field |
+| numbered instructions | **JSON Patch**, a list of operations |
+| "check that box 4 says 10" | JSON Patch's `test` operation |
+
+**All the variants first.** There are four ways to describe an update, and the client names the one
+it uses in the **`Content-Type`** header, the header that says what format the body is in:
+
+| Format | `Content-Type` | What the body is |
 |---|---|---|
-| `{"price": 1299}` | price 1299, the rest unchanged | the common case |
-| `{"tags": ["steel"]}` | tags is now `["steel"]` | arrays are replaced whole; you cannot remove one element |
-| `{"price": null}` | the `price` field is gone | there is no way to *set* a field to null |
+| Whole replacement | `application/json` with `PUT` | the entire resource |
+| JSON Merge Patch ([RFC 7396](https://www.rfc-editor.org/rfc/rfc7396)) | `application/merge-patch+json` | a partial document: the fields to set |
+| JSON Patch ([RFC 6902](https://www.rfc-editor.org/rfc/rfc6902)) | `application/json-patch+json` | a list of operations |
+| Field mask (Google's APIs) | `application/json`; the field names travel beside the body, as an `update_mask` parameter | the new values, and the names of the fields that may change |
 
-**JSON Patch** (`application/json-patch+json`, [RFC 6902](https://www.rfc-editor.org/rfc/rfc6902))
-sends a list of operations: `add`, `remove`, `replace`, `move`, `copy` and `test`. Each operation
-names its target with a **path** into the document, with `/` between levels: `/stock` is the
-top-level `stock` field, and `/tags/0` is the first element of `tags`. JSON Patch can remove one
-array element or set an explicit null, and its `test` operation is a precondition inside the patch:
+You already know the first. We go from there to the cleverest.
+
+**JSON Merge Patch** sends a partial document. Fields present are set, fields absent are left
+alone, and a field set to `null` is **removed**. It is the sticky note.
+
+**JSON Patch** sends a list of operations: `add`, `remove`, `replace`, `move`, `copy` and `test`.
+Each operation names its target with a **path** into the document, with `/` between levels:
+`/stock` is the top-level `stock` field, and `/tags/1` is the second element of `tags`, because
+counting starts at 0. If any operation fails, nothing is applied. Here is "if stock is still 10,
+make it 9":
 
 ```json
 [
@@ -522,151 +787,70 @@ array element or set an explicit null, and its `test` operation is a preconditio
 ]
 ```
 
-That patch means "if stock is still 10, make it 9"; if the test fails, nothing is applied.
+**Same input, two formats.** One setup: the kettle is
+`{"name": "Kettle", "price": 1499, "stock": 10, "tags": ["steel", "1.5L"]}`. Now five changes, each
+harder than the last, written in both formats:
 
-Merge patch is simpler and covers most product APIs. JSON Patch earns its complexity when clients
-edit lists, or when an explicit null means something. Either way, **`PATCH` is not idempotent by
-default** (an `add` to an array applied twice adds two elements), so it needs `If-Match` or a key to
-be retried safely. Google's guidelines take a third route: a **field mask**, a list of field names
-such as `price,stock` that says exactly which fields an update may touch.
+| The change | JSON Merge Patch | JSON Patch |
+|---|---|---|
+| Set the price to 1299 | `{"price": 1299}` | `[{"op": "replace", "path": "/price", "value": 1299}]` |
+| Remove the field `price` | `{"price": null}` | `[{"op": "remove", "path": "/price"}]` |
+| Remove the tag `1.5L` only | `{"tags": ["steel"]}`: the whole list again | `[{"op": "remove", "path": "/tags/1"}]` |
+| Add a field `discount` whose value is `null` | not possible: `null` means "remove" | `[{"op": "add", "path": "/discount", "value": null}]` |
+| Stock 10 to 9, only if it is still 10 | not possible | the `test` and `replace` pair above |
 
-### Status codes a program can act on
+What to notice: merge patch handles the first two rows with less to type, and runs out of words from
+the third. Its lists are replaced whole, so if someone added a tag between your read and your patch,
+sending `["steel"]` deletes their tag too.
 
-A status code is not decoration for humans. It is the first thing a client program branches on, and
-so do proxies, load balancers, monitoring and **retry libraries** (code that resends failed requests
-for you). The useful way to group status codes is by what the client should do next:
+:::caution[One thing beginners often confuse]
+"I used `PATCH`, so I can retry it." A merge patch that sets the price to 1299 does give the same
+result twice. But HTTP promises nothing for `PATCH` (RFC 5789 calls it neither safe nor idempotent),
+so no library will retry it for you, and many patches really are not repeatable: a JSON Patch
+`add` to the end of a list, applied twice, adds two elements. A `PATCH` needs `If-Match` or a key to
+be retried safely, like a `POST`.
+:::
 
-<Figure caption="The useful question about a status code is what the client should do next. Retrying a 422 or a 403 only repeats the mistake; giving up on a 503 or a 429 loses work that would have succeeded.">
-  <StatusActions />
-</Figure>
+**The neighbour: a field mask.** Google's API guidelines take a fourth route. The client sends the
+new values in ordinary JSON, plus a **field mask**: a list of field names, such as `price,stock`,
+that says exactly which fields the update may touch. Only the fields named are updated, and a
+request with no mask at all updates every field the body contains
+([AIP-134](https://google.aip.dev/134), as of December 2026).
 
-The five groups are the whole decision a client makes. The distinctions that matter most in practice:
+One line to remember each: **`PUT`** sends the whole thing; **merge patch** sends the changed fields,
+with `null` meaning "delete"; **JSON Patch** sends instructions, and can test before it writes; a
+**field mask** sends values plus the list of fields allowed to change. Merge patch covers most
+product APIs. JSON Patch earns its complexity when clients edit lists, or when an explicit `null`
+means something.
 
-- **`409` vs `412` vs `422`.** `412` means "your precondition failed": the client's `If-Match` was
-  stale. `409` means "this conflicts with the current state" in some other way: a duplicate
-  username, or a request whose idempotency key is still in progress. `422` means "I understood the
-  request and it is invalid": a negative amount. A client reads again on the first two and fixes its
-  input on the third.
-- **`429` and `503` carry `Retry-After`**, a response header that says how many seconds to wait before
-  trying again. The [retries and backoff page](/resilience/retries-and-backoff/) covers how clients
-  should honour it, with **jitter** (a small random extra delay, so thousands of clients do not all
-  come back in the same second).
-- **`502` and `504` are safe to retry only for idempotent requests.** Both come from a **gateway**, a
-  server in front of your API that forwards requests to it: `502` means the server behind it gave a
-  bad answer, `504` that it did not answer in time. In both cases the server behind it may already
-  have done the work.
-- **`404`, not `403`, for a resource the caller may not see**, when even revealing that it exists
-  leaks information: an order ID that belongs to someone else.
+:::note[One sentence to remember]
+`PATCH` means "change part of this", and the `Content-Type` decides what the body can say; neither
+format makes a `PATCH` safe to retry on its own.
+:::
 
-### Errors a program can read: Problem Details
+### What the server sends back
 
-The body of an error should be as readable by a program as its status. **Problem Details**
-([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457), 2023, which replaced RFC 7807) is the standard
-format for it, sent with `Content-Type: application/problem+json`. Here is the `412` that Ravi's
-stale save would get:
+Everything so far has been about getting a write to land exactly once and on the right version. The
+other half of an API is what comes back, and it has a page of its own. Here is the map of it:
 
-```json
-{
-  "type": "https://api.example.in/problems/stale-version",
-  "title": "The product changed since you read it",
-  "status": 412,
-  "detail": "You sent If-Match \"v3\"; the current ETag is \"v4\".",
-  "instance": "/products/42"
-}
-```
+| Piece | The question it answers | In one line |
+|---|---|---|
+| Status codes | What should the client program do next? | group codes by action: retry later, read again, fix the request, stop |
+| Problem Details | How does a program read an error? | a standard JSON error body with a stable `type` to branch on |
+| Changing responses | How do old apps survive a new field or value? | servers only add; clients tolerate; enumerations are the trap |
+| Long-running work | What if the work outlasts every timeout? | answer `202` with an operation the client asks about later |
+| Lists | How do you return a million orders? | in pages, with a cursor rather than an offset |
 
-`type` is a **URI**, an identifier written like a URL that need not lead to a page. It names the kind
-of problem, and it is the field programs branch on. `title` is a short human summary of that type,
-`detail` explains this occurrence, and `instance` identifies it. You may add your own fields (the RFC calls
-them members), for example a list of invalid fields for a `422`.
-
-Two rules make errors useful. Keep `type` values stable, because they are part of the contract, like
-field names. And never put **stack traces** (the list of function calls at the moment of a crash) or
-SQL in `detail`, because error bodies are read by whoever made the request.
-
-### Changing a response without breaking clients
-
-Part 1's rule was: servers only add, clients tolerate. In detail, these server changes are safe: new
-optional request parameters, new response fields, new endpoints. These are breaking: removing or
-renaming a field, changing its type, making a parameter required, and changing what an existing
-value means.
-
-The trap between the two halves is the enumeration. Adding `on_hold` to
-`pending | paid | shipped` looks additive from the server. But many apps decode `status` into a
-**closed enum type**: in Kotlin (Android), Swift (iOS) or TypeScript, the code declares the three
-allowed values, and the **JSON decoder**, the library that turns JSON text into typed objects,
-refuses any other value. One unknown value then fails the parsing of the whole response, not one
-field. A new field rarely causes this: most JSON decoders can skip fields they do not know, and apps
-are usually set up that way. A closed enum has no such way out, because an unknown value has nothing
-to turn into.
-
-The guidelines of large API providers agree. Microsoft's classify adding a value to a fixed enum as a
-breaking change for responses, and recommend **extensible enums**, whose documentation says new
-values will appear ([Microsoft API guidelines](https://github.com/microsoft/api-guidelines)).
-Zalando's ask clients to implement a fallback for unknown values
-([Zalando](https://opensource.zalando.com/restful-api-guidelines/)). GitHub sends new optional
-parameters and response fields to every API version, while removing or renaming fields or adding
-required parameters ships only in a new dated version
-([GitHub](https://docs.github.com/en/rest/about-the-rest-api/breaking-changes), as of October 2026).
-
-When a breaking change is unavoidable, it needs a new version and a **deprecation** period: a time
-during which the old behaviour still works but is announced as going away. The `Deprecation` response
-header ([RFC 9745](https://www.rfc-editor.org/rfc/rfc9745), March 2025) lets a server tell clients
-that an endpoint is deprecated, with a date. How to version (URL, header, dates) is the subject of
-the API versioning page (coming soon).
-
-### Long-running work: 202 and an operation to poll
-
-Some requests take longer than anything on the way will wait: generating a report, exporting a year
-of data, setting up a server. Every server a request passes through, called a **hop** (a load
-balancer, a gateway), has its own timeout. A client that holds the connection open for 40 seconds
-fails behind any hop with a shorter one; the [proxy and gateway page](/traffic/proxy-lb-gateway/)
-explains why every hop has one.
-
-The standard shape is to accept the work and hand back something to watch. The client then
-**polls**: it asks again every few seconds whether the work is done:
-
-<Figure caption="The server answers at once with 202 Accepted and the URL of an operation. The client polls the operation, which reports progress and finally links to the result. No connection is held open, so no hop times out.">
-  <LongRunning />
-</Figure>
-
-The operation is an ordinary resource with a small, fixed shape. Google's guidelines define one used
-across their APIs: a name, a `done` flag, metadata such as progress, and either an `error` or a
-`response` once done ([AIP-151](https://google.aip.dev/151)).
-
-Two details finish the design. Make the initial `POST` idempotent with a key, so a retry returns the
-same operation rather than starting a second export. And tell clients how often to poll, with a
-`Retry-After` on the operation, or offer a **webhook**: the server calls a URL the client registered
-when the work completes. Microsoft's guidelines use about one second as the threshold: work that
-cannot reliably finish in that time should be modelled this way.
-
-### Lists: pagination and filtering
-
-Every list endpoint needs a limit, because "return all orders" works until a customer has a million.
-Splitting a list into pages is called **pagination**, and there are two common ways.
-
-**Offset pagination** (`?offset=40&limit=20`) means "skip 40 items, return the next 20". It is quick
-to build, but it skips or repeats items when rows change while a client is paging. Example: a client
-reads the newest orders 1 to 20; a new order arrives at the top; the client asks for offset 20, and
-what was order 20 is now at position 21, so it appears again. Large offsets are also slow: to answer
-offset 100,000, the database reads 100,000 rows and throws them away.
-
-**Cursor pagination** (`?after=<opaque token>&limit=20`) returns a token that encodes where the last
-page ended, such as "after order 9001". The next page starts from that item, so inserts do not shift
-it, and the database can jump straight to it using an [**index**](/databases/database-indexing/), a sorted lookup structure kept
-next to the table, like the index at the back of a book. The trade-offs, and how cursors are encoded, are
-on the pagination page (coming soon).
+Read it next: [REST API Responses](/networking/rest-api-design-responses/).
 
 ## Choosing between them
 
 | Problem | Mechanism | Cost |
 |---|---|---|
 | A client times out on a write | Idempotent methods; `Idempotency-Key` on `POST` | A key table, written in the same transaction as the work |
-| Two clients edit one resource | `ETag` + `If-Match`, `412` | Every write path bumps the version; clients handle `412` |
+| Two clients edit one resource | `ETag` + `If-Match`, `412` | Every write path raises the version; clients handle `412` |
 | Clients edit different fields | `PATCH` (merge patch) | No protection when one field is read, changed and written back |
-| Clients must branch on errors | Correct status codes + Problem Details | Discipline; a shared list of error types |
-| The response must change | Additive changes, extensible enums, tolerant clients | Some changes still need a new version |
-| Work outlives timeouts | `202` + operation resource | A polling endpoint and operation storage |
+| A client must react to an answer | Status codes, Problem Details, `202` ([REST API Responses](/networking/rest-api-design-responses/)) | Discipline; a shared list of error types |
 
 If you add only two things to an existing API, add **idempotency keys on every `POST` that moves
 money or sends messages**, and **`If-Match` on every update a person makes through a form**. Those
@@ -675,8 +859,9 @@ two cover the bugs that cost real money and real trust.
 ## Build it yourself
 
 The example is a small products and payments API with an `ETag` on every product, `If-Match` on
-`PUT`, merge `PATCH`, an `Idempotency-Key` on `POST /payments`, and Problem Details errors. These are
-the two handlers that matter; the rest of the file is plumbing and a demo client.
+`PUT`, merge `PATCH`, an `Idempotency-Key` on `POST /payments`, and Problem Details errors (a
+standard JSON error format, explained on the [responses page](/networking/rest-api-design-responses/)).
+These are the two handlers that matter; the rest of the file is plumbing and a demo client.
 
 <Tabs syncKey="lang">
   <TabItem label="Python">
@@ -746,11 +931,11 @@ if (req.method === 'POST') {
 </Tabs>
 
 Read it like this. The `PUT` handler builds the current ETag from a version counter, compares it with
-the `If-Match` the client sent, and answers `412` with a Problem Details body if they differ;
-otherwise it saves the product and bumps the counter. The `POST` handler turns the request body into
-a **fingerprint**, the body as JSON text with its keys sorted, so the same request always gives the
-same text. If the key is already in the table, it compares fingerprints and either rejects the reuse
-with `422` or replays the stored answer. Only a new key creates a payment.
+the `If-Match` the client sent, and answers `412` if they differ; otherwise it saves the product and
+raises the counter. The `POST` handler builds the fingerprint from scenario 6 by writing the body
+as JSON text with its keys sorted, so the same request always gives the same text. If the key is already in
+the table, it compares fingerprints and either rejects the reuse with `422` or replays the stored
+answer. Only a new key creates a payment.
 
 The demo client runs four scenarios against it:
 
@@ -772,84 +957,83 @@ The demo client runs four scenarios against it:
 
 The Python server handles each request on its own thread, so two requests can run at the same
 moment. `with lock:` lets only one thread at a time run the code inside it, which makes the check
-and the write one step: the in-memory version of the conditional `UPDATE`. Node runs all of your JavaScript on one thread, so the version above needs no
-lock, but only because there is no `await` between the check and the write. Move the data into a
-real database and both need a conditional `UPDATE ... WHERE version = $expected` instead.
+and the write one step: the in-memory version of the conditional `UPDATE`. Node runs all of your
+JavaScript on one thread, so the version above needs no lock, but only because there is no `await`
+between the check and the write.
 
-The example keeps idempotency keys in memory; production keeps them in the same database as the
-payment, written in the same transaction. Full code and run instructions:
+The lock is also why the example has no "in progress" state: a repeat that arrives during the first
+attempt waits for the lock, then finds the key done. A real server cannot hold a lock while it waits
+seconds for a card company, so it needs the steps listed earlier. Move the data into a real database
+and both versions need the conditional `UPDATE ... WHERE version = $expected`, and the key table in
+the same database as the payment, written in the same transaction. Full code and run instructions:
 [`examples/rest-api-design/`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/rest-api-design).
 
 ## How real systems do it
 
-- **Stripe** requires nothing but accepts an `Idempotency-Key` on every `POST`, stores the first
-  response for each key (including errors) and replays it, and rejects a reused key with different
-  parameters ([Stripe](https://docs.stripe.com/api/idempotent_requests)). It versions its API by date:
-  monthly releases contain only backward-compatible changes, and breaking changes come in two major
-  releases a year. It treats new optional parameters, new response properties, reordered properties
-  and changed ID formats as compatible ([Stripe API versions](https://docs.stripe.com/api-versions),
+- **GitHub** sends an `ETag` on most responses and uses it the caching way. A client can poll with
+  `If-None-Match: "<etag>"`, and if nothing changed the answer is `304 Not Modified` with no body.
+  GitHub does not count such an answer to an authorised request against its main rate limit, which
+  makes polling this way nearly free
+  ([GitHub](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api),
   as of October 2026).
-- **GitHub** sends an `ETag` on most responses. A client can poll with `If-None-Match: "<etag>"`, and
-  if nothing changed the answer is `304 Not Modified` with no body. GitHub does not count such an
-  answer to an authorised request against its main rate limit, which makes polling this way nearly
-  free ([GitHub](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api)).
-  Its REST API is versioned by calendar date in an `X-GitHub-Api-Version` header, defaulting to
-  `2022-11-28`, with each previous version supported for at least 24 months after a new one
-  ([GitHub API versions](https://docs.github.com/en/rest/about-the-rest-api/api-versions), as of
-  October 2026).
-- **Kubernetes** gives every object a `resourceVersion` for optimistic concurrency. Its
+- **Kubernetes**, a system that runs programs across many machines and is controlled entirely
+  through a REST API, gives every object a `resourceVersion`; an update with a stale one is rejected
+  with `409 Conflict` rather than `412`
+  ([Kubernetes API concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/)). Its
   **server-side apply** goes a step further and records which client owns which field of an object,
   so two programs can each manage their own fields of one object without overwriting each other
   ([server-side apply](https://kubernetes.io/docs/reference/using-api/server-side-apply/)). That is
   the field-level `PATCH` lane from the sim, made explicit.
-- **Google's API Improvement Proposals** (AIPs) turn these patterns into rules applied across Google
-  Cloud: `etag` for freshness ([AIP-154](https://google.aip.dev/154)) and an operation resource for
-  long-running work ([AIP-151](https://google.aip.dev/151)).
+- **Google's API Improvement Proposals** (AIPs), the rules applied across Google Cloud's APIs, put an
+  `etag` field on resources and fail a mismatched write with an `ABORTED` error, Google's code for
+  "conflict", which maps to HTTP `409` ([AIP-154](https://google.aip.dev/154)).
 
 ## Gotchas and war stories
 
-:::caution[Large numbers in JSON]
-JSON itself has no size limit on numbers, but JavaScript stores every number in one format, called
-**floating point**, which holds whole numbers exactly only up to 2^53 − 1 = 9,007,199,254,740,991
-([MDN](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Number/MAX_SAFE_INTEGER)).
-Database IDs are often stored in a `BIGINT` column, which goes up to about 9.2 × 10^18 (9.2 billion billion), about a
-thousand times higher (9.2 × 10^18 ÷ 9.0 × 10^15 ≈ 1,000). An ID above that limit arrives in a
-browser silently rounded to a neighbouring ID. Send IDs as strings.
-:::
-
-- **Money as floats.** Floating-point numbers store most decimal fractions approximately, so
-  `0.1 + 0.2` is `0.30000000000000004`, not `0.3`. Send amounts as whole numbers in the smallest
-  currency unit with an explicit currency: `{"amount": 1199, "currency": "INR"}` is 1,199 paise, or
-  ₹11.99, the way Stripe's API does it.
-- **Timestamps without zones.** `"2026-10-23 10:00"` means a different moment in Mumbai and in
-  Frankfurt. Use **RFC 3339**, the standard text format for a date and time with its offset from UTC
-  (the world's reference time), or `Z` for UTC itself: `"2026-10-23T04:30:00Z"` is 10:00 in Mumbai,
-  which is 5 hours 30 minutes ahead of UTC.
 - **ETags that do not change.** An ETag built from an `updated_at` column that only stores whole
   seconds gives two writes in the same second the same ETag. The second writer's `If-Match` then
   succeeds against a version it never read. Use a version counter.
-- **Validation errors as `500`.** A `500` tells clients and retry libraries to try again later; a
-  missing field will be missing next time too. Validation is a `4xx`, usually `422` or `400`.
+- **Weak ETags never match `If-Match`.** An ETag that starts with `W/`, such as `W/"5-abc"`, is a
+  **weak** ETag: it promises only that two versions are equivalent, not identical. RFC 9110 says
+  `If-Match` compares ETags strongly, so a weak one never matches and every conditional write fails
+  with `412` ([RFC 9110, section 13.1.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1)).
+  Express, a popular Node web framework, adds weak ETags to responses by default
+  ([Express `etag` setting](https://expressjs.com/en/5x/api/application), as of December
+  2026). Build the ETag for writes yourself, from the version column.
+- **One write path without the check.** `If-Match` on `PUT` but not on `PATCH`, or an admin endpoint
+  that saves blindly, reopens the lost update through the side door. The runnable example has exactly
+  this gap: its `PATCH` ignores `If-Match`.
 
-:::danger[A 200 that means failure]
-An API that returns `200 OK` with `{"success": false}` defeats every retry policy, cache rule, alert
-and dashboard built on status codes. Monitoring reports a perfect success rate during an outage.
-Errors are 4xx or 5xx, with a Problem Details body.
+:::danger[A retry without a key on money]
+A mobile client that retries `POST /payments` after a timeout, with no key, charges twice on every
+lost response. Nothing fails in testing, because a laptop on office Wi-Fi rarely loses a response.
+Add the key before adding the retry.
 :::
 
 ## Trade-offs and when not to use it
 
 Every mechanism on this page has a cost. ETags require every write path, including admin scripts and
-migrations, to bump the version, and every client to handle `412`. Idempotency keys need storage, an
-expiry policy and a decision about what "the same request" means. Problem Details and extensible
-enums need reviewers who treat the list of error types and enum values as part of the contract.
+migrations, to raise the version, and every client to handle `412`. Idempotency keys need storage, an
+expiry policy and a decision about what "the same request" means.
 
-REST over HTTP is not the right shape for everything. Between your own services, where both sides
-are deployed together and calls are frequent and small, **gRPC** gives generated clients, a compact
-format that is not text, instead of JSON, and **streaming** (many messages over one open connection), and
-it makes compatibility a property of the schema. When many different clients need different slices
-of a large web of connected data, **GraphQL** lets each client choose the shape of its response. When
-the server needs to tell the client something, webhooks or a message stream replace polling.
+REST is also not the only shape for an API, and it is often confused with two neighbours. Now that
+you have seen what REST does with HTTP's rules, here they are:
+
+- **RPC-style APIs** (remote procedure call) expose actions instead of resources: the client calls
+  `chargeCard(...)` over the network as if it were a local function. **gRPC**, Google's RPC
+  framework, generates that client code from a **schema**, a file that describes every message and
+  its fields. Between your own services, where both sides are deployed together and calls are
+  frequent and small, gRPC gives generated clients, a compact format that is not text, and
+  **streaming** (many messages over one open connection), and it makes compatibility a property of
+  the schema.
+- **GraphQL** is a query language in which the client describes the exact shape of the data it wants
+  in one request, and the server returns that shape. It suits many different clients that each need
+  a different slice of a large web of connected data.
+
+Both face the same moments of doubt: a retried call and a stale edit happen over gRPC and GraphQL
+too, and each has to solve them on its own. One line to remember each: **REST** names things and
+lets HTTP's rules settle retries and conflicts; **RPC** names actions; **GraphQL** lets the client
+name the shape of the answer.
 
 REST's strength is the public, long-lived API that many unknown clients use for years, and whose
 responses can be cached by standard HTTP software. That is exactly where the rules on this page pay
@@ -860,23 +1044,19 @@ for themselves.
 **"Design the API for placing an order."** A strong answer goes past the URL list to the failure
 cases: `POST /orders` with an `Idempotency-Key`, so a mobile retry cannot create two orders; a
 `201` response with `Location`; `PATCH` with `If-Match` for editing the shipping address; a
-cancellation as its own resource; Problem Details for errors. The follow-up: *"What happens if the
-client retries while the first request is still running?"* The key is found in its "in progress"
-state, and the server answers `409` so the client retries later.
+cancellation as its own resource. The follow-up: *"What happens if the client retries while the
+first request is still running?"* The key is found in its "in progress" state, and the server
+answers `409` so the client retries later.
 
-**"PUT vs PATCH vs POST?"** `PUT` replaces the resource with the representation sent and is
-idempotent; `PATCH` changes part of it and is not idempotent by default; `POST` creates or performs
-an action and is neither. Strong answers mention merge patch's `null` rule, and that idempotency is
-about the effect, not the response.
+**"PUT vs PATCH vs POST?"** `PUT` replaces the resource at a URL the client knows and is idempotent;
+`PATCH` changes part of it and is not idempotent by default; `POST` creates in a collection or
+performs an action and is neither. Strong answers mention merge patch's `null` rule, and that
+idempotency is about the effect, not the response.
 
 **"How do you stop two users overwriting each other's changes?"** An ETag on `GET`, `If-Match` on the
 write, `412` on a stale version, an atomic check-and-write on the server, and `428` to force clients
 to send the precondition. Follow-up: *"Isn't that a lot of conflicts?"* Only if the ETag covers far
 more than the edit; field-level `PATCH` or a finer-grained version reduces them.
-
-**"How do you add a field without breaking clients?"** Additive changes are safe if clients are
-tolerant readers. The exception is enumerations, so document enums as extensible and ship
-unknown-value handling in clients before you need it.
 
 ## Check yourself
 
@@ -900,7 +1080,16 @@ answers `409` (retry later), and one that never arrived is processed once.
 </details>
 
 <details>
-<summary>3. You add If-Match to product updates, and your support team's bulk-edit tool starts failing with 412 on nearly every request. What is going on, and what are your options?</summary>
+<summary>3. An app creates a new Idempotency-Key inside its retry loop, one per attempt. What goes wrong?</summary>
+
+Every attempt carries a key the server has never seen, so every attempt is treated as a new payment.
+A lost response followed by a retry charges twice, exactly as with no key at all. The key must be
+created once, when the user starts the action, and reused on every attempt.
+
+</details>
+
+<details>
+<summary>4. You add If-Match to product updates, and your support team's bulk-edit tool starts failing with 412 on nearly every request. What is going on, and what are your options?</summary>
 
 The tool reads many products, then writes them minutes later, while other edits keep changing the
 products' ETags. Each stale write is correctly refused. Options: make the tool read again and retry
@@ -911,7 +1100,7 @@ being edited.
 </details>
 
 <details>
-<summary>4. A merge patch <code>&#123;"discount": null&#125;</code> is meant to set the discount to null, meaning "no discount". What happens, and how do you fix the API?</summary>
+<summary>5. A merge patch <code>&#123;"discount": null&#125;</code> is meant to set the discount to null, meaning "no discount". What happens, and how do you fix the API?</summary>
 
 Under RFC 7396 a null removes the `discount` field. If the API treats a missing field as "use the
 default", the product may get a default discount instead of none. Either represent "no discount" as a
@@ -920,39 +1109,27 @@ an explicit null.
 
 </details>
 
-<details>
-<summary>5. The backend adds "status": "on_hold" to order responses. Which clients break, and what would have prevented it?</summary>
-
-Clients that decode `status` into a closed enum fail to parse the order, often the whole response.
-Clients that ignore or fall back on unknown values keep working. Prevention: document the enum as
-extensible from the first version, ship clients with an "unknown status" path, and treat new enum
-values as a reviewed contract change.
-
-</details>
-
 ## Recap
 
 - Design for the moments of doubt: a timeout, a concurrent editor, an old client.
-- **Safe** means no change requested; **idempotent** means repeating has the same effect. Software
-  retries idempotent requests on its own, so the method is a promise.
-- A timeout on `POST` is ambiguous; an **`Idempotency-Key`** stored with the result, in the same
-  transaction, makes retries safe.
-- **ETag + `If-Match`** turns lost updates into `412`s; the check and the write must be atomic.
+- **Safe** means no change requested; **idempotent** means repeating has the same effect.
+  Software retries idempotent requests on its own, so the method is a promise the handler must keep.
+- A timeout on `POST` is ambiguous. An **`Idempotency-Key`**, created once per action and stored
+  with the work (in progress first, then done), makes retries safe.
+- **ETag + `If-Match`** turns lost updates into `412`s; the check and the write must be one atomic
+  step, such as `UPDATE ... WHERE version = 3`.
 - **Merge patch** sets fields and uses `null` to remove; **JSON Patch** is a list of operations with
-  a `test` precondition. Neither makes `PATCH` idempotent.
-- Status codes and **Problem Details** are for programs: group codes by what the client does next.
-- **Servers only add, clients tolerate**; enums are the trap. Long work returns **`202`** and an
-  operation to poll.
+  a `test` precondition. Neither makes `PATCH` safe to retry.
+- Status codes, error bodies, changing responses, long jobs and lists are on
+  [REST API Responses](/networking/rest-api-design-responses/).
 
 ## Where to go next
 
 <NextTopics items={[
+  { slug: 'rest-api-design-responses', why: 'The other half of the contract: status codes a program acts on, Problem Details errors, changing responses without breaking old apps, long-running work and pagination.' },
   { slug: 'idempotency-keys', why: 'The storage design behind the key: expiry, in-progress states, crash recovery and multi-step operations.' },
-  { slug: 'api-versioning', why: 'When an additive change is not enough: URL, header and date-based versions, and deprecation.' },
-  { slug: 'pagination', why: 'Offset vs cursor pagination, stable ordering and how cursors are encoded.' },
   { slug: 'optimistic-vs-pessimistic-locking', why: 'The database side of If-Match: version columns, conditional updates and when to lock instead.' },
-  { slug: 'caching-strategies', why: 'Serving repeated reads without the database: cache-aside, write paths, and the races between them.' },
-  { slug: 'latency-vs-throughput', why: 'What happens to an API\'s latency as traffic grows, and how batching and queues trade one for the other.' },
+  { slug: 'api-versioning', why: 'When an additive change is not enough: URL, header and date-based versions, and deprecation.' },
   { slug: 'rate-limiting', why: '429, Retry-After and what clients should do when an API says "slow down".' },
   { slug: 'grpc', why: 'The alternative for service-to-service calls: schemas, generated clients and streaming.' },
 ]} />
@@ -961,20 +1138,19 @@ values as a reviewed contract change.
 
 **Specs**
 
-- [RFC 9110, HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110) (2022) — methods, safe and idempotent (§9.2), conditional requests and ETags (§8.8, §13), status codes.
-- [RFC 6585, Additional HTTP Status Codes](https://www.rfc-editor.org/rfc/rfc6585) (standard in force) — `428 Precondition Required` and `429 Too Many Requests`.
+- [RFC 9110, HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110) (2022) — methods, safe and idempotent (§9.2), conditional requests, ETags and strong comparison (§8.8, §13).
+- [RFC 5789, PATCH Method for HTTP](https://www.rfc-editor.org/rfc/rfc5789) (standard in force) — defines `PATCH`, neither safe nor idempotent.
+- [RFC 6585, Additional HTTP Status Codes](https://www.rfc-editor.org/rfc/rfc6585) (standard in force) — `428 Precondition Required`.
 - [RFC 7396, JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396) and [RFC 6902, JSON Patch](https://www.rfc-editor.org/rfc/rfc6902) (standards in force) — the two PATCH formats.
-- [RFC 9457, Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457) (2023) — the error format.
-- [RFC 9745, The Deprecation HTTP Header Field](https://www.rfc-editor.org/rfc/rfc9745) (2025) — announcing deprecation in responses.
 - [RFC 9562, Universally Unique IDentifiers](https://www.rfc-editor.org/rfc/rfc9562) (2024) — the UUID formats, including the random version 4 used for keys.
 - [IETF draft: The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) (draft -07, 2025) — the header being standardised.
 
 **Engineering docs and guidelines**
 
-- [Stripe: Idempotent requests](https://docs.stripe.com/api/idempotent_requests) and [API versions](https://docs.stripe.com/api-versions) (living docs, checked October 2026) — keys, replay, and date-based versions.
+- [Stripe: Idempotent requests](https://docs.stripe.com/api/idempotent_requests) (living docs, checked October 2026) — keys, replay and the 24-hour window.
 - [AWS Builders' Library: Making retries safe with idempotent APIs](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-apis/) (2021) — client tokens in AWS APIs.
-- [GitHub: API versions](https://docs.github.com/en/rest/about-the-rest-api/api-versions), [breaking changes](https://docs.github.com/en/rest/about-the-rest-api/breaking-changes) and [best practices](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api) (living docs, checked October 2026), and [the 2022 versioning announcement](https://github.blog/developer-skills/github/to-infinity-and-beyond-enabling-the-future-of-githubs-rest-api-with-api-versioning/) (2022).
+- [GitHub: best practices for the REST API](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api) (living docs, checked October 2026) — conditional requests and `304`.
 - [Kubernetes: API concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/) and [server-side apply](https://kubernetes.io/docs/reference/using-api/server-side-apply/) (living docs, checked October 2026) — `resourceVersion` and field ownership.
-- [Google AIP-154, resource freshness](https://google.aip.dev/154) and [AIP-151, long-running operations](https://google.aip.dev/151) (living, checked October 2026).
-- [Microsoft REST API guidelines](https://github.com/microsoft/api-guidelines) and [Zalando RESTful API guidelines](https://opensource.zalando.com/restful-api-guidelines/) (living, checked October 2026) — compatibility rules and extensible enums.
-- [MDN: Number.MAX_SAFE_INTEGER](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Number/MAX_SAFE_INTEGER) (living reference) — why large IDs travel as strings.
+- [Google AIP-154, resource freshness](https://google.aip.dev/154) (living, checked October 2026) — `etag` fields and `ABORTED`.
+- [Google AIP-134, standard methods: Update](https://google.aip.dev/134) (living, checked December 2026) — field masks on updates.
+- [Express 5 API reference, application settings](https://expressjs.com/en/5x/api/application) (living docs, checked December 2026) — the `etag` setting and its weak default.
