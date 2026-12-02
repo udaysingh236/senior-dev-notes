@@ -1,12 +1,12 @@
 ---
 title: Latency vs Throughput
-description: What latency and throughput measure, explained from zero with one server and one queue, then in depth. Why latency explodes long before a server is full, Little's law for sizing pools and threads, why one shared queue beats many, how batching trades latency for throughput and when it buys both, and how load tests hide all of it.
+description: What latency and throughput measure, explained from zero with one server and the line of requests in front of it, then in depth. Why a server gets slow long before it is full, Little's law for sizing pools and threads, why one shared line beats many, how batching trades latency for throughput and when it buys both, and how load tests hide all of it.
 tagline: A server gets slow long before it is full. The reason is a line of waiting requests you cannot see.
 difficulty: beginner
 track: foundations
 prerequisites: [how-the-web-works]
 next: [percentiles-and-tail-latency, back-of-the-envelope-estimation, load-balancing, connection-pooling, caching-strategies, load-shedding, backpressure, autoscaling]
-lastReviewed: 2026-11-18
+lastReviewed: 2026-12-01
 sidebar:
   order: 3
 ---
@@ -31,59 +31,146 @@ server is busy 90% of the time, with some room still to spare, a request takes a
 5 ms of work. The code has not changed. Why does a server get slow long before it is full?
 
 The short answer: requests do not arrive evenly. Sometimes several arrive close together, and all
-but one of them must wait in line. The busier the server, the more often that happens and the longer
-the line gets, and the waiting grows much faster than the traffic. The two words in this page's title
-are the two sides of that line: **latency** is how long one request takes, **throughput** is how many
-requests the server finishes per second.
+but one of them must wait in line. The busier the server, the less free time it has to clear that
+line before the next group arrives, so the waiting grows much faster than the traffic. The two words
+in this page's title are the two sides of that line: **latency** is how long one request takes,
+**throughput** is how many requests the server finishes per second.
 
 ## The idea in plain words
 
-Follow one server through the morning. It runs a small API, and every request needs
-5 ms of work on average. Call that the **work** per request.
+### The picture: one ticket counter
 
-1. **What the server can carry.** One request takes 5 ms, and a second has 1,000 ms, so the server can
-   finish at most 1,000 ÷ 5 = 200 requests a second. That is its **capacity**.
-2. **A quiet hour: 100 requests a second.** The server is asked for 100 × 5 ms = 500 ms of work in
-   every second, so it is busy half the time and idle half the time.
-3. **If requests arrived on a timetable**, one every 10 ms, each would find the server free, get its
-   5 ms of work, and leave. Every user would wait exactly 5 ms.
-4. **But requests arrive at random.** Users do not coordinate. In some stretches three requests
-   arrive within 2 ms of each other; in others nothing arrives for 30 ms. Take three requests arriving
-   at 0, 1 and 2 ms. The first is served from 0 to 5 ms. The second must wait until 5 ms, so it waits
-   4 ms and finishes at 10. The third waits until 10, so it waits 8 ms and finishes at 15. The server
-   then sits idle until the next request arrives.
-5. **The rule for random traffic.** Averaged over many requests, the total time a request takes
-   (waiting plus work) is about the work divided by the fraction of time the server is free. Part 2
-   shows where the rule comes from and checks it with a simulation.
-6. **Back to the quiet hour.** The server is free half the time, 0.5. So a request takes about
-   5 ÷ 0.5 = 10 ms: 5 ms of waiting plus 5 ms of work.
-7. **A busy hour: 180 requests a second.** Now the server is busy 180 × 5 ms = 900 ms of every
-   second: 90% of the time, so it is free 10%, or 0.1. Bunches still arrive, but there is very little
-   idle time between them to work off the line. A request takes about 5 ÷ 0.1 = 50 ms: 45 ms of
-   waiting plus 5 ms of work. That is ten times the work, the number in the opening question.
-8. **The pattern.** Free a twentieth of the time (0.05): 5 ÷ 0.05 = 100 ms. As the server approaches
-   full, the fraction free approaches zero, and the time per request has no upper limit.
+Picture a railway ticket counter with one clerk. Each passenger needs about a minute at the window.
+Passengers walk in whenever they like; nobody arranges for them to come one at a time. When the clerk
+is busy, a new passenger joins the line and waits.
 
-<Figure caption="One server and the line in front of it. Latency is the waiting plus the work; throughput is how many finish each second; utilisation is how busy the server is. At 180 requests a second the server is 90% busy, and a request waits 45 ms for 5 ms of work.">
+If passengers arrived exactly one every two minutes, nobody would ever wait. They do not. Three walk
+in together, then nobody comes for five minutes. The three wait in line even though the clerk is idle
+half the hour. A server is that counter:
+
+| At the ticket counter | On a server |
+|---|---|
+| The clerk, serving one passenger at a time | The server, working on one request at a time |
+| One passenger | One request |
+| The minute at the window | The work one request needs: 5 ms here |
+| The line | Requests waiting their turn |
+| From joining the line to walking away with a ticket | How long the request takes, as the user feels it |
+| Passengers served per hour | Requests finished per second |
+| The share of the hour the clerk is busy | How busy the server is |
+| Everyone in the hall, in line or at the window | Every request the server is holding right now |
+
+The picture stops working in one place. A passenger can see a long line and walk out. A request
+cannot see anything: it waits its turn, and it holds memory and an open connection the whole time.
+
+### One small setup
+
+Fix the numbers once. One server works on one request at a time, and every request needs exactly
+5 ms of work. A second is 1,000 ms, so the server can finish at most 1,000 ÷ 5 = 200 requests a
+second. Each scenario below changes one thing and records, for every request, when it arrived, when
+the server started on it, when it finished, and how long it waited.
+
+**Scenario 1: 100 requests a second, on a timetable.** One request arrives every 10 ms. Each finds
+the server free.
+
+| Request | Arrives | Starts | Finishes | Waited |
+|---|---|---|---|---|
+| 1 | 0 ms | 0 ms | 5 ms | 0 ms |
+| 2 | 10 ms | 10 ms | 15 ms | 0 ms |
+| 3 | 20 ms | 20 ms | 25 ms | 0 ms |
+| 4 | 30 ms | 30 ms | 35 ms | 0 ms |
+| 5 | 40 ms | 40 ms | 45 ms | 0 ms |
+
+Nobody waits, and every request takes exactly its 5 ms of work. The server works 5 × 5 ms = 25 ms out
+of these 50 ms: busy half the time.
+
+**Scenario 2: the same 100 a second, at random.** Same five requests in the same 50 ms, so the server
+is still busy half the time. Only the arrival times change: three arrive together at the start.
+
+| Request | Arrives | Starts | Finishes | Waited |
+|---|---|---|---|---|
+| 1 | 0 ms | 0 ms | 5 ms | 0 ms |
+| 2 | 1 ms | 5 ms | 10 ms | 4 ms |
+| 3 | 2 ms | 10 ms | 15 ms | 8 ms |
+| 4 | 30 ms | 30 ms | 35 ms | 0 ms |
+| 5 | 41 ms | 41 ms | 46 ms | 0 ms |
+
+Request 2 arrives while request 1 is being worked on, so it waits until 5 ms. Request 3 waits behind
+both, until 10 ms. Then the server sits idle from 15 ms to 30 ms. Total waiting: 0 + 4 + 8 + 0 + 0 =
+12 ms over five requests, so 12 ÷ 5 = 2.4 ms each on average. Notice what helped: the quiet
+gap after the bunch, in which the line emptied.
+
+**Scenario 3: 180 a second, at random.** Now nine requests arrive in the same 50 ms. The first three
+come together exactly as before; the difference is that more keep arriving before the line can empty.
+
+| Request | Arrives | Starts | Finishes | Waited |
+|---|---|---|---|---|
+| 1 | 0 ms | 0 ms | 5 ms | 0 ms |
+| 2 | 1 ms | 5 ms | 10 ms | 4 ms |
+| 3 | 2 ms | 10 ms | 15 ms | 8 ms |
+| 4 | 9 ms | 15 ms | 20 ms | 6 ms |
+| 5 | 14 ms | 20 ms | 25 ms | 6 ms |
+| 6 | 18 ms | 25 ms | 30 ms | 7 ms |
+| 7 | 25 ms | 30 ms | 35 ms | 5 ms |
+| 8 | 33 ms | 35 ms | 40 ms | 2 ms |
+| 9 | 40 ms | 40 ms | 45 ms | 0 ms |
+
+The server works 9 × 5 ms = 45 ms of the 50 ms: busy 90% of the time. The bunch at the start is not
+cleared until request 9, 40 ms later, because there is no quiet gap to clear it in. Total waiting:
+0 + 4 + 8 + 6 + 6 + 7 + 5 + 2 + 0 = 38 ms over nine requests, about 4.2 ms each, against 2.4 ms in
+scenario 2. Almost twice the traffic, and the same bunch now makes seven requests wait instead of two.
+
+**Scenario 4: 250 a second, more than the server can carry.** One request every 4 ms, on a perfect
+timetable. Each request needs 5 ms, but the next one arrives after only 4 ms, so the server falls 1 ms
+further behind with every request.
+
+| Request | Arrives | Starts | Finishes | Waited |
+|---|---|---|---|---|
+| 1 | 0 ms | 0 ms | 5 ms | 0 ms |
+| 2 | 4 ms | 5 ms | 10 ms | 1 ms |
+| 3 | 8 ms | 10 ms | 15 ms | 2 ms |
+| 4 | 12 ms | 15 ms | 20 ms | 3 ms |
+| 5 | 16 ms | 20 ms | 25 ms | 4 ms |
+
+The waiting grows by 1 ms with every request and never comes back down. After one second, 250
+requests have arrived, 200 have been finished, and 250 − 200 = 50 are in line; the last request of
+that second waits 249 ms. After ten seconds the line holds 500. No randomness is needed here: when
+more arrives than the server can do, the line grows for as long as the overload lasts.
+
+### Over a whole hour
+
+Four short traces show the mechanism; a long run shows the size of the effect. Simulate hundreds of
+thousands of requests arriving at random, with work that also varies around its 5 ms average (some
+requests take 2 ms, some 12 ms), and average how long each one takes from arrival to answer. Part 2
+runs that simulation with 10 ms of work; here its results are halved to fit our 5 ms:
+
+| Server busy | Free | Average time per request | Of which waiting |
+|---|---|---|---|
+| 50% | 0.5 of the time | 10 ms | 5 ms |
+| 80% | 0.2 | 25 ms | 20 ms |
+| 90% | 0.1 | 50 ms | 45 ms |
+| 95% | 0.05 | 100 ms | 95 ms |
+
+What to notice: each number in the third column is the 5 ms of work divided by the fraction of time
+the server is free. At 50% busy: 5 ÷ 0.5 = 10 ms. At 90% busy: 5 ÷ 0.1 = 50 ms, which is ten times the
+work, the number in the opening question. As the server gets close to full, the fraction free gets
+close to zero, and the time per request has no upper limit.
+
+The reason is the one scenario 3 showed. The line empties only in the server's free time. At 50% busy,
+half of every second is free time to clear bunches; at 90% busy, only one millisecond in ten is.
+
+<Figure caption="One server and the line in front of it. Latency is the waiting plus the work; throughput is how many finish each second; utilisation is how busy the server is. At 180 requests a second the server is 90% busy, and on average a request waits 45 ms for 5 ms of work.">
   <MentalModel />
 </Figure>
 
-So the two measures pull against each other through the line. Pushing throughput towards the
-server's capacity (from 100 towards 200 a second) makes the line longer, and latency climbs: slowly
-at first, then steeply. A server that is "only 90% busy" is not 10% away from trouble; it is already
-making most requests wait.
-
-An everyday picture: a railway ticket counter with one clerk who takes a minute per passenger. If one
-passenger arrives every two minutes on average, the clerk is busy half the time, but passengers do not
-arrive every two minutes exactly: sometimes three walk up together and two of them wait. Make it
-nine passengers every ten minutes on average: the clerk now works 9 minutes out of every 10, 90%
-busy, and a bunch that forms at 10 AM can still be working through at 10:20. The picture stops working in one place: a passenger can see the line and leave,
-while a request cannot see anything and waits its turn, holding memory and a connection the whole time.
+So the two measures pull against each other through the line. Pushing the number finished per second
+towards the server's limit, from 100 towards 200, makes the line longer, and the time per request
+climbs: slowly at first, then steeply. A server that is "only 90% busy" is not 10% away from trouble;
+it is already making most requests wait.
 
 ## The building blocks
 
-Five ideas carry the rest of the page. Each gets a plain sentence, the reason it exists, a small
-example, and then its precise version.
+The story above used five ideas in plain words. Here each one gets its name, the reason it exists, a
+small example, and then its precise version. The rest of the page uses the names.
 
 ### Latency
 
@@ -97,7 +184,8 @@ the server is handling thousands of other people perfectly well.
 work has a latency of 2 + 45 + 5 = 52 ms.
 
 **The precise version.** Latency has three parts: time on the network, **waiting time** (in a line for
-a free worker, a free thread, a free database connection), and **service time**, the time a worker
+a free worker, a free thread, a free database connection; a thread is one line of work a program can
+run alongside others), and **service time**, the time a worker
 spends actually doing the work. On this page "work" and "service time" mean the same thing, written S.
 Most of what makes latency surprising is the waiting part.
 
@@ -109,27 +197,35 @@ second, 2 GB an hour.
 **Why it exists as a measure.** The business feels throughput: it is how many customers, orders or
 messages the system actually serves.
 
-**Example.** Our server finishes 180 requests a second in the busy hour. Its **capacity**, the most it
+**Example.** In scenario 3 the server finishes 180 requests a second. Its **capacity**, the most it
 could ever finish, is 200 a second, because each takes 5 ms.
 
-**The precise version.** Throughput is what got done; capacity is the ceiling. A neighbour word gets
-mixed in: **bandwidth** is the capacity of a network link (1 Gbit/s), while throughput is what actually
-went through it. When more arrives than the capacity, throughput stays at the capacity and the extra
-waits, so the line grows for as long as the overload lasts.
+**The precise version.** Throughput is what got done; capacity is the ceiling. When more arrives than
+the capacity, as in scenario 4, throughput stays at the capacity and the extra waits.
+
+One thing beginners often confuse: throughput is not "1 divided by latency". A single worker with no
+line finishes 1 ÷ 0.005 s = 200 requests a second at 5 ms each, so the two look linked. Add a second
+worker and throughput doubles to 400 while latency stays 5 ms. Make requests wait in line and latency
+rises while throughput stays put. They are two separate numbers, connected through the line.
 
 ### Utilisation
 
 **What it is.** **Utilisation** is the fraction of time a worker is busy.
 
-**Why it exists as a measure.** It is the number that predicts waiting. CPU graphs show it, and
-autoscaling rules use it.
+**Why it exists as a measure.** It is the number that predicts waiting, as the hour-long table showed.
+CPU graphs show it, and rules that add servers automatically are set on it.
 
 **Example.** At 180 requests a second, each needing 5 ms, the server is asked for 180 × 5 ms =
 900 ms of work every second. 900 ms out of 1,000 ms is 0.9: 90% utilisation.
 
-**The precise version.** Utilisation u = arrival rate × service time, divided by the number of workers
-if there are several. It must stay below 1 (100%): at 1 or above, work arrives faster than it can be
-done, and the line grows without end.
+**The precise version.** Utilisation, written u, is the arrival rate times the service time, divided
+by the number of workers if there are several. It must stay below 1 (100%): at 1 or above, work arrives
+faster than it can be done, and the line grows without end, as in scenario 4 where u is 250 × 5 ms =
+1,250 ms of work a second, 1.25.
+
+This does not mean "10% from full is 10% from trouble". Utilisation says how much of the time the
+server works; it says nothing about how long requests wait. The waiting depends on how little free
+time is left, and at 90% very little is.
 
 ### A queue
 
@@ -137,16 +233,20 @@ done, and the line grows without end.
 arrived.
 
 **Why it exists.** A worker can do one thing at a time. When a request arrives while the worker is
-busy, the system has two choices: reject it, or keep it until the worker is free. Keeping it is the
-queue.
+busy, the system has two choices: reject it, or keep it until the worker is free. Without a queue,
+scenario 2 would have rejected requests 2 and 3, two of five requests refused by a server that was
+idle half the time. With a queue they wait 4 ms and 8 ms instead.
 
-**Example.** At 10:00:00.000 the server is busy with request A. Requests B and C arrive 1 ms apart and
-join the queue: B is first in line, C second. When A finishes, B starts.
+**Example.** In scenario 3 at 9 ms, the server is working on request 2, request 3 is waiting, and
+request 4 arrives and joins the queue behind it. When request 2 finishes at 10 ms, request 3 starts;
+request 4 starts when request 3 finishes, at 15 ms.
 
-**The precise version.** Queues hide everywhere, not only in message brokers: the accept queue of a
-socket, a thread pool's task queue, requests waiting for a database connection, a lock that other
-transactions wait on. Each one turns "too busy right now" into waiting time, which shows up as
-latency. The order "first come, first served" is called **FIFO** (first in, first out).
+**The precise version.** Queues hide everywhere, not only in message systems: the list of new
+connections waiting for a server program to accept them, the task list in front of a pool of threads,
+requests waiting for a free database connection, transactions (groups of database changes that succeed
+or fail together) waiting for a lock (a flag that lets only one of them change a row at a time). Each
+one turns "too busy right now" into waiting time, which shows up as latency. "First come, first
+served" is called **FIFO** (first in, first out).
 
 ### Requests in flight
 
@@ -157,20 +257,33 @@ waits in the queue and while it is being worked on.
 an open connection, maybe a database connection. Servers run out of those, so the number in flight is
 what you size pools and limits for.
 
-**Example.** At one instant our busy server is working on one request and has four waiting: five
-requests in flight.
+**Example.** In scenario 3 at 9 ms, request 2 is being worked on and requests 3 and 4 wait: three
+requests in flight. At 42 ms, only request 9 is in the server, being worked on: one in flight.
 
 **The precise version.** The count goes up and down all the time; what matters is the average over
 time, written L. Part 2 shows a law that links it to throughput and latency, so you can work out any
 one of the three from the other two.
 
+### Words that get mixed up
+
+Five words sit close to these and are often swapped. One line each to tell them apart:
+
+| Word | What it measures | Way to remember it |
+|---|---|---|
+| Latency | Time for one request, waiting included | What one user feels |
+| Service time | Time a worker spends on it, waiting excluded | What the code costs |
+| Throughput | Requests finished per second | What the business gets |
+| Capacity | The most that could be finished per second | The ceiling on throughput |
+| Bandwidth | The capacity of a network link, such as 1 Gbit/s | The width of the pipe, not its length |
+
 :::tip[If you stop here]
 - **Latency** is how long one request takes: waiting in line plus the work. **Throughput** is how many
   requests finish per second.
 - Requests arrive at random, so they bunch up, and the ones in a bunch wait in a **queue**.
-- The busier the server (its **utilisation**), the less idle time it has to clear the line, so waiting
-  grows much faster than traffic: a request takes about work ÷ (fraction of time free). At 90% busy,
-  that is ten times the work.
+- The line empties only in the server's free time. The busier the server (its **utilisation**), the
+  less free time it has, so waiting grows much faster than traffic: a request takes about work ÷
+  (fraction of time free). At 90% busy, that is ten times the work.
+- Above 100%, the line grows for as long as the overload lasts.
 - So "the server is only 80 or 90% busy" already means slow answers. To keep latency low, keep
   anything users wait on well below full.
 :::
@@ -178,15 +291,24 @@ one of the three from the other two.
 ## Going deeper
 
 Part 1 used one server, one queue and a rule of thumb. Real systems raise harder questions. Why does
-an autoscaling rule of "add servers at 80% CPU", which sounds conservative, leave users with answers
+an autoscaling rule of "add servers at 80% CPU", which sounds careful, leave users with answers
 five times slower than they could be? Why does a load test that sends ever more traffic report flat
 latency right up to the point where production falls over? And how can batching, which makes each
 request wait on purpose, triple throughput and make latency *drop*?
 
-The rest of this page builds the tools to answer those: the curve behind the rule of thumb, a law that
-links throughput, latency and requests in flight, what makes waiting worse besides utilisation, why
-shared queues and pipelines behave as they do, when batching helps, and how to measure all of it
-honestly.
+Part 2 answers them in this order, from the idea you already have to the less obvious ones:
+
+| Section | The question it answers |
+|---|---|
+| The curve | Where does "work ÷ fraction free" come from, and how steep does it get? |
+| Little's law | How many threads or connections does a load need, and what is the most a pool can do? |
+| Variability | Why do two servers equally busy have different waits? |
+| One shared queue | Why do four servers with one line beat four servers with a line each? |
+| Pipelines | When a request passes several stages, which one sets the speed? |
+| More servers | Why does adding servers eventually stop helping, or even hurt? |
+| Batching | How can making requests wait on purpose speed everything up? |
+| The network | When does a faster line help, and when does distance win? |
+| Measuring | Why do load tests and dashboards hide all of the above? |
 
 ## The obvious fix, and why it breaks
 
@@ -197,81 +319,33 @@ answer, and then sends the next one, imitating one person.
 Each rule quietly assumes latency stays close to the service time until the server is full, and each
 breaks because of the waiting from Part 1. At 80% utilisation the server is free 20% of the time,
 0.2, so the rule from Part 1 says a request takes S ÷ 0.2 = 5 times its service time: four parts
-waiting, one part work. The CPU graph says "20% headroom";
-users see a service five times slower than it could be.
+waiting, one part work. The CPU graph says "20% to spare"; users see a service five times slower than
+it could be.
 
 The 50-virtual-user test never sees this, because each virtual user waits for its answer before
 sending the next request. When the server slows down, the test automatically sends fewer requests, at
 the exact moment real users, who do not wait for each other, would keep arriving. "Measuring them
-honestly" below comes back to this.
+honestly" below runs both kinds of test on the same slowdown.
 
 ## How it works, piece by piece
 
 ### The curve: latency is work divided by the time left free
 
-Part 1's rule of thumb is a real formula. For one server, with requests arriving independently at
-random and service times that also vary randomly around their average, the average latency is:
+**Why the curve has this shape.** Part 1 showed half of it: bunches make requests wait. The other half
+is that free time cannot be saved up. A server cannot do work ahead of time for requests that have not
+arrived yet, so a quiet 10 ms gap does nothing for a bunch that arrives after it. Bunches create
+waiting; gaps waste capacity; random arrivals produce both. The busier the server, the fewer gaps it
+has to catch up in.
+
+**The formula.** For one server, with requests arriving independently at random and service times that
+also vary at random around their average, the average latency is:
 
 **latency = S ÷ (1 − u)**
 
-Here S is the average service time and u is the utilisation as a fraction (0.9 for 90%), so 1 − u is
-the fraction of time the server is free. Plotting it shows its shape:
-
-<Figure caption="Mean latency for one server with random arrivals, in multiples of the work a request needs. The green band is the work itself; the amber area is waiting. Latency doubles at 50% utilisation, is five times the work at 80% and ten times at 90%, and has no limit as utilisation approaches 100%.">
-  <HockeyStick />
-</Figure>
-
-Read it left to right. Up to about 50% busy, the waiting is at most as long as the work. Between 50%
-and 80%, it grows to four times the work. Past 80% the curve turns almost straight up: going from 90%
-to 95% busy doubles latency again. At 90% the server is free 0.1 of the time, so latency is 1 ÷ 0.1 =
-10 times the work; at 95% it is free 0.05, so latency is 1 ÷ 0.05 = 20 times. Engineers call this a "hockey stick"
-for its shape. It is why "the server is only 80% busy" and "the service is five times slower than it
-should be" are both true at the same time.
-
-### Little's law: the one equation that links them
-
-**What it says.** **Little's law**: the average number of requests in flight equals throughput times
-average latency, L = throughput × latency.
-
-**Why it matters.** It ties together the three numbers from Part 1, so knowing any two gives you the
-third, and it holds for almost any system that is not piling up work, whatever the order of service,
-the number of servers or the shape of the traffic.
-
-**Example.** Picture a toll plaza. If 20 cars arrive a minute and each spends 3 minutes in the queue
-and at the booth, then at any moment about 20 × 3 = 60 cars are somewhere in the plaza. Nothing about
-the booths' speed or the order of service changes that arithmetic. The analogy breaks in one place: a
-toll plaza's queue is visible, while a server's "cars" are threads, connections and memory, invisible
-until they run out.
-
-<Figure caption="Little's law: what is inside the box equals what goes through per second times how long each stays. Read one way, it tells you how many threads a load needs; read the other way, the most a fixed pool can do.">
-  <LittlesLaw />
-</Figure>
-
-**The precise version.** The law needs the system to be in a **steady state**: on average, requests
-leave as fast as they arrive. Three uses, each one line of arithmetic:
-
-- **Sizing.** 1,000 requests a second at 200 ms (0.2 s) each means 1,000 × 0.2 = 200 requests in flight, so 200
-  threads, 200 coroutines (lightweight threads managed by the program) or 200 database connections busy on average, and more at peaks.
-- **Ceilings.** A pool of 50 database connections, with queries taking 20 ms (0.020 s) each, can
-  finish at most 50 ÷ 0.020 = 2,500 queries a second (throughput = L ÷ latency). Past that, requests wait for a
-  connection, and the waiting shows up as latency, not as an error.
-- **Cost.** Requests in flight hold memory and connections, so latency *is* capacity: double the
-  latency at the same traffic and you need twice the threads. Marc Brooker uses this to show that in
-  typical services the slowest 1% of requests can account for about half of the average latency, and
-  so for about half of the threads and connections you pay for
-  ([Brooker, 2026](https://brooker.co.za/blog/2026/07/29/lorenz-and-little.html)).
-
-Little's law is also a sanity check for dashboards: if your metrics say 1,000 requests a second at
-50 ms but 400 requests in flight, one of the three numbers is wrong: 50 ms is 0.05 s, and
-1,000 × 0.05 = 50 in flight, not 400.
-
-### Queues, measured
-
-Part 1 showed bunches making requests wait. There is a second half to the story that makes high
-utilisation so costly: the idle time between bunches is lost for good. A server cannot do work ahead
-of time for requests that have not arrived yet, so a quiet 10 ms gap does not help the bunch that
-arrives after it. Bunches create waiting; gaps waste capacity; random arrivals produce both. The busier
-the server, the fewer gaps it has to catch up in.
+S is the average service time and u is the utilisation as a fraction (0.9 for 90%), so 1 − u is the
+fraction of time the server is free. Take away the work and the waiting alone is S × u ÷ (1 − u). With
+Part 1's numbers at 90%: the waiting is 5 ms × 0.9 ÷ 0.1 = 5 ms × 9 = 45 ms, and latency is
+45 + 5 = 50 ms, which is the same as 5 ÷ 0.1.
 
 To check the formula, the example code simulates 200,000 requests with 10 ms of average work at
 different utilisations and measures the average latency:
@@ -286,103 +360,259 @@ utilisation   measured  formula S/(1-u)  fixed-time work
         95%    198.6 ms         200.0 ms         104.5 ms
 ```
 
-The "measured" column lands on the formula. Ignore the last column for a moment; the next section is
-about it. Here is the same queue running. Move utilisation and watch the measured point ride the curve:
+The "measured" column lands on the formula: at 90%, 10 ÷ 0.1 = 100 ms, and the run measured 99.9 ms.
+Leave the last column for the next section. Plotting the formula shows its shape:
 
-<QueueSim />
+<Figure caption="Mean latency for one server with random arrivals, in multiples of the work a request needs. The green band is the work itself; the amber area is waiting. Latency doubles at 50% utilisation, is five times the work at 80% and ten times at 90%, and has no limit as utilisation approaches 100%.">
+  <HockeyStick />
+</Figure>
+
+Read it left to right. Up to about 50% busy, the waiting is at most as long as the work. Between 50%
+and 80%, it grows to four times the work. Past 80% the curve turns almost straight up: going from 90%
+to 95% busy doubles latency again. At 90% the server is free 0.1 of the time, so latency is 1 ÷ 0.1 =
+10 times the work; at 95% it is free 0.05, so latency is 1 ÷ 0.05 = 20 times. Engineers call this a
+"hockey stick" for its shape. It is why "the server is only 80% busy" and "the service is five times
+slower than it should be" are both true at the same time.
+
+**To remember:** the last 20% of a server's capacity costs most of its latency.
+
+### Little's law: the one equation that links them
+
+**What it says.** **Little's law**: the average number of requests in flight equals throughput times
+average latency. In symbols, L = throughput × latency.
+
+**The picture.** A toll plaza on a highway. Count how many cars come through per minute, and how long
+each car spends in the plaza, queueing and paying. Multiply the two and you know how many cars are in
+the plaza at any moment, without counting them.
+
+| At the toll plaza | In a service |
+|---|---|
+| Cars coming through per minute | Throughput, requests per second |
+| Minutes each car spends in the plaza | Latency |
+| Cars in the plaza at any moment | Requests in flight, L |
+| Lanes and space in the plaza | Threads, connections, memory |
+
+If 20 cars come through a minute and each spends 3 minutes, then about 20 × 3 = 60 cars are in the
+plaza at any moment. The speed of the booths and the order of service do not change that arithmetic.
+The picture stops working in one place: you can see a full plaza, while a server's "cars" are threads,
+connections and memory, invisible until they run out.
+
+**Why it matters.** It ties together the three numbers from Part 1, so knowing any two gives you the
+third. It holds for almost any system, whatever the order of service, the number of servers or the
+shape of the traffic, as long as the system is in a **steady state**: on average, requests leave as fast
+as they arrive. Scenario 4 in Part 1 was not in a steady state; its line grew without end.
+
+<Figure caption="Little's law: what is inside the box equals what goes through per second times how long each stays. Read one way, it tells you how many threads a load needs; read the other way, the most a fixed pool can do.">
+  <LittlesLaw />
+</Figure>
+
+**One setup, three scenarios.** A service handles 1,000 requests a second, each takes 200 ms, and it
+has a pool of 250 threads. Each scenario changes one thing.
+
+| Scenario | Throughput | Latency | In flight needed | Pool of 250 |
+|---|---|---|---|---|
+| 1. Normal day | 1,000/s | 0.2 s | 200 | 50 threads to spare |
+| 2. A database it calls slows down | 1,000/s | 0.4 s | 400 | 150 short |
+| 3. What the pool can really do at 0.4 s | 625/s | 0.4 s | 250 | all busy, the rest wait |
+
+The working, row by row:
+
+1. 200 ms is 0.2 s, so 1,000 × 0.2 = 200 requests in flight on average. With 250 threads, 50 are
+   spare for peaks.
+2. The traffic has not changed, but each request now takes 0.4 s, so 1,000 × 0.4 = 400 are in flight.
+   That is 400 − 250 = 150 more than the pool has. Those 150 wait for a thread, which adds waiting on
+   top of the 0.4 s.
+3. Turn the law around: throughput = L ÷ latency. A pool of 250 threads, each request holding one for
+   0.4 s, can finish at most 250 ÷ 0.4 = 625 requests a second. The other 1,000 − 625 = 375 a second
+   pile up, as in scenario 4 of Part 1.
+
+So a slow dependency fills your pools even when traffic is flat. The same arithmetic gives the
+ceiling of a database connection pool: 50 connections, with queries taking 20 ms (0.020 s) each, can
+finish at most 50 ÷ 0.020 = 2,500 queries a second. Past that, requests wait for a connection, and the
+waiting shows up as latency, not as an error.
+
+One thing beginners often confuse: L is not the number of users, and it is not the pool size. Ten
+thousand people logged in may produce 200 requests in flight, because most of them are reading, not
+waiting. The pool size is what you allow; L is what you use on average, and peaks go above it.
+
+**Latency is capacity.** Requests in flight hold memory and connections, so double the latency at the
+same traffic and you need twice the threads. Marc Brooker uses this to show that in typical services
+the slowest 1% of requests can account for about half of the average latency, and so for about half of
+the threads and connections you pay for
+([Brooker, 2026](https://brooker.co.za/blog/2026/07/29/lorenz-and-little.html)).
+
+Little's law is also a sanity check for dashboards. If your metrics say 1,000 requests a second at
+50 ms but 400 requests in flight, one of the three numbers is wrong: 50 ms is 0.05 s, and
+1,000 × 0.05 = 50 in flight, not 400.
+
+**To remember:** in flight = throughput × latency, so slower answers fill your pools even when traffic
+is flat.
 
 ### Variability: same load, different waits
-
-The last column of that table is the same server with **fixed** service times: every request takes
-exactly 10 ms instead of 10 ms on average. At every utilisation it waits about half as long. Take
-the 90% row: random work takes 99.9 ms, which is about 90 ms of waiting plus 10 ms of work; fixed
-work takes 55.1 ms, about 45 ms of waiting plus 10 ms of work. Half the waiting. So waiting
-depends on utilisation *and* on how unpredictable the arrivals and the service times are.
 
 **What variability is.** How much individual values spread around their average. Three requests taking
 10, 10 and 10 ms have no spread; three taking 1, 2 and 27 ms have the same 10 ms average and a large
 spread.
 
-**Why it matters.** A long request in front of the line makes everyone behind it wait; a predictable
-stream lets the server keep up with fewer surprises.
+**Why it matters.** A long request at the front of the line makes everyone behind it wait. It is the
+person at the supermarket checkout with a full trolley, in front of four people holding one item each.
 
-**Example.** A queue serving 5 ms reads and one 5-second export: the export takes the worker for 5
-seconds, and every read that arrives meanwhile waits behind it, even though the average service time
-barely moved.
+**Same input, two settings.** One server, four requests arriving at 0, 1, 2 and 3 ms, 20 ms of work in
+total, so 5 ms each on average. On the left every request takes exactly 5 ms. On the right the first
+takes 17 ms and the other three take 1 ms each (17 + 1 + 1 + 1 = 20 ms, the same total).
+
+| Request | Arrives | Fixed work: starts | Fixed: waited | Spread work: starts | Spread: waited |
+|---|---|---|---|---|---|
+| 1 | 0 ms | 0 ms | 0 ms | 0 ms | 0 ms |
+| 2 | 1 ms | 5 ms | 4 ms | 17 ms | 16 ms |
+| 3 | 2 ms | 10 ms | 8 ms | 18 ms | 16 ms |
+| 4 | 3 ms | 15 ms | 12 ms | 19 ms | 16 ms |
+
+Same arrivals, same total work, same utilisation. Fixed work waits 0 + 4 + 8 + 12 = 24 ms in total;
+spread work waits 0 + 16 + 16 + 16 = 48 ms, twice as much. Had the 17 ms request come last, nobody
+would have waited for it; but you do not choose when the big one arrives, and over many requests the
+spread costs waiting.
+
+The long simulation shows the same thing. The last column of the table in "The curve" is the same
+server with every request taking exactly 10 ms instead of 10 ms on average. At every utilisation it
+waits about half as long. Take the 90% row: random work takes 99.9 ms, which is about 90 ms of waiting
+plus 10 ms of work; fixed work takes 55.1 ms, about 45 ms of waiting plus 10 ms of work. Half the
+waiting.
 
 **The precise version.** Variability is measured as the **coefficient of variation**: the standard
 deviation (the typical distance of a value from the average) divided by the average. Fully random
 arrivals or service times score 1; perfectly regular ones score 0. Kingman's formula, a common
-approximation, combines them:
+approximation, combines the two. It squares each score; a number squared is the number times itself,
+so 1² = 1 × 1 = 1 and 0² = 0 × 0 = 0:
 
 ```text
 waiting ≈ (variability of arrivals² + variability of service²) / 2  ×  u / (1 − u)  ×  S
 ```
 
-With random arrivals (1) and fixed service (0), the first factor is (1 + 0) / 2 = 0.5: half the waiting
-of the fully random case, which is the last column of the table. The formula says two things the curve
-alone does not. First, at high utilisation, halving variability is worth about as much as a large
-capacity increase. Second, whatever makes service times erratic in real systems (garbage-collection
-pauses, when the language runtime stops briefly to free unused memory; cache misses, when data is not
-in fast memory and must be fetched from slower storage; a few huge requests among small ones; a slow
-disk) costs latency for *everyone*
-behind them, not only for the slow request. Splitting big and small work into separate queues, so a
-5-second export never sits in front of a 5 ms read, removes variability without adding a single server.
+With random arrivals (1) and fixed service (0), the first factor is (1 + 0) ÷ 2 = 0.5: half the waiting
+of the fully random case, where it is (1 + 1) ÷ 2 = 1. That half is the last column of the table. The
+formula says two things the curve alone does not. First, at high utilisation, halving variability is
+worth about as much as a large capacity increase. Second, whatever makes service times erratic in real
+systems costs latency for *everyone* behind it, not only for the slow request. Common causes:
+garbage-collection pauses, when the language runtime stops briefly to free unused memory; cache misses,
+when data is not in fast memory and must be fetched from slower storage; a few huge requests among small
+ones; a slow disk.
+
+The fix follows from the supermarket: give the big jobs their own line. Splitting big and small work
+into separate queues, so a 5-second export never sits in front of a 5 ms read, removes variability
+without adding a single server.
+
+Here is the same queue running. Move utilisation and watch the measured point ride the curve; then
+lower the variability and watch the waiting shrink at the same utilisation:
+
+<QueueSim />
+
+**To remember:** waiting depends on how busy the server is *and* on how uneven the work is.
 
 ### One shared queue beats many
 
-Four servers can be fed in two ways. With **a queue per server**, a load balancer (a component that
-spreads incoming requests over several servers) picks a server for each request, and the request waits
-in that server's queue. With **one shared queue**, every request waits in a single line and goes to
-whichever server frees up first. Same servers, same load:
+**The picture.** An airport check-in hall with two desks. In one hall each desk has its own line, and
+you pick one at the door. In the other there is one snaking line, and whoever is at the front goes to
+whichever desk frees up first.
+
+| At check-in | In a service |
+|---|---|
+| A desk | A server |
+| A line per desk, picked at the door | **A queue per server**: a load balancer (a component that spreads incoming requests over several servers) picks a server for each request, and the request waits in that server's queue |
+| One snaking line | **One shared queue**: every request waits in a single line and goes to whichever server frees up first |
+
+**Same input, two settings.** Two servers. Request A arrives at 0 ms and needs 10 ms; B, C and D need
+2 ms each and arrive at 0, 1 and 2 ms. With a queue per server, requests are handed out in turn: A and C
+to server 1, B and D to server 2. With one shared queue, each request goes to whichever server is free
+first.
+
+| Request | Arrives | Work | Queue per server | Waited | Shared queue | Waited |
+|---|---|---|---|---|---|---|
+| A | 0 ms | 10 ms | server 1, 0–10 ms | 0 ms | server 1, 0–10 ms | 0 ms |
+| B | 0 ms | 2 ms | server 2, 0–2 ms | 0 ms | server 2, 0–2 ms | 0 ms |
+| C | 1 ms | 2 ms | server 1, 10–12 ms | 9 ms | server 2, 2–4 ms | 1 ms |
+| D | 2 ms | 2 ms | server 2, 2–4 ms | 0 ms | server 2, 4–6 ms | 2 ms |
+
+With a queue per server, C is stuck behind A for 9 ms while server 2 sits idle from 4 ms onwards. With
+the shared queue, total waiting falls from 9 ms to 0 + 0 + 1 + 2 = 3 ms on the same servers and the same
+work. The same happens at scale:
 
 <Figure caption="Four servers at 80% each. With a queue per server, one server can sit idle while another has five waiting. With one shared queue, no server is idle while work waits anywhere, and mean latency falls from 49.6 ms to 17.4 ms.">
   <SharedQueue />
 </Figure>
 
 The shared queue never lets a server sit idle while work waits elsewhere, so the gaps of one server
-absorb the bunches of another. It is the single snaking line at an airport check-in counter instead
-of one line per desk. It is also why a load balancer that sends each request to the least busy server
-(the [proxy and load balancer page](/traffic/proxy-lb-gateway/) covers the algorithms) beats **round
-robin**, which hands requests to servers in turn regardless of how busy they are: least-busy behaves
-almost like one shared queue. For the same reason one big pool usually beats several small ones, and
-splitting a service's capacity across too many isolated partitions raises latency even at the same
-total utilisation.
+absorb the bunches of another. This does not make any server faster; it removes idle time while work is
+waiting. It is also why a load balancer that sends each request to the least busy server (the
+[proxy and load balancer page](/traffic/proxy-lb-gateway/) covers the algorithms) beats **round
+robin**, which hands requests to servers in turn regardless of how busy they are, as in the table:
+least-busy behaves almost like one shared queue. For the same reason one big pool usually beats several
+small ones, and splitting a service's capacity across too many isolated parts raises latency even at the
+same total utilisation.
+
+**To remember:** never let a server sit idle while a request waits somewhere else.
 
 ### Pipelines: throughput is the slowest stage
 
-A request rarely meets one server. It passes through **stages**, each with its own workers and its own
-queue: the load balancer, the application, a cache, the database. The two measures combine differently
+**The picture.** A canteen with three counters in a row: one takes your order, one cooks, one bills.
+If the cook manages 30 plates an hour, the canteen serves 30 plates an hour, however fast the other two
+counters are, and the crowd stands in front of the cook.
+
+| In the canteen | In a service |
+|---|---|
+| A counter | A **stage**: its own workers and its own queue (the load balancer, the application, a cache, the database) |
+| The cook, the slowest counter | The **bottleneck**, named after the narrow neck that limits how fast a bottle pours |
+| The crowd in front of the cook | The queue that builds in front of the bottleneck |
+
+A request rarely meets one server; it passes through stages, and the two measures combine differently
 along that path:
 
 <Figure caption="Throughput of a pipeline is the throughput of its slowest stage. Latency is the sum of the stages, plus the queue that builds in front of the slowest one. Speeding up any other stage changes neither.">
   <Bottleneck />
 </Figure>
 
-The slowest stage is called the **bottleneck**, after the narrow neck that limits how fast a bottle
-pours. Optimising any other stage is the most common performance mistake: making parsing twice as fast
-in the figure saves 0.25 ms of latency and adds nothing to throughput. Find the stage with the highest
-utilisation first; that is where the queue is.
+**Same pipeline, four changes.** Start from the figure: parse handles 2,000 a second at 0.5 ms each,
+the database 300 a second at 3 ms, render 900 a second at 1 ms.
+
+| Change | Throughput | Latency before any queue |
+|---|---|---|
+| None | 300/s, the database | 0.5 + 3 + 1 = 4.5 ms |
+| Parse twice as fast (0.25 ms) | still 300/s | 0.25 + 3 + 1 = 4.25 ms |
+| Render twice as fast (0.5 ms) | still 300/s | 0.5 + 3 + 0.5 = 4 ms |
+| Database doubled to 600/s | 600/s, still the database, now with render at 900/s close behind | 4.5 ms |
+
+What to notice: the first two changes save a fraction of a millisecond and add nothing to throughput;
+only the change at the bottleneck moves it. Optimising a stage that is not the bottleneck is the most
+common performance mistake. Find the stage with the highest utilisation first; that is where the queue
+is.
 
 Two lessons follow. **Adding workers** raises throughput only for the stage they are added to, and only
 until that stage stops being the slowest; past that point, extra workers only add more requests waiting
 at the next bottleneck, often the database. And **parallelism does not lower the latency of one
 request** unless that request is itself split into parts that run at once, in which case its latency
-becomes that of its slowest part (the [percentiles page](/foundations/percentiles-and-tail-latency/) covers why that makes the slowest
-requests matter so much).
+becomes that of its slowest part (the [percentiles page](/foundations/percentiles-and-tail-latency/)
+covers why that makes the slowest requests matter so much).
+
+**To remember:** throughput is set by the slowest stage, latency is the sum of all of them.
 
 ### Why more servers stop helping
 
-Doubling the servers doubles throughput only if the servers never wait for each other. Real systems
-share things: a lock (a flag that lets only one worker touch something at a time), a database row, a cache that must stay consistent, a leader that every write goes
-through. The **Universal Scalability Law** (USL) names two costs that grow as you add servers:
+**The picture.** A kitchen with more cooks. Two cooks make nearly twice the food. Ten cooks queue for
+the one stove, and spend half their time telling each other which orders are done.
 
-- **Contention** (written α): the fraction of the work that must happen one server at a time, such as
-  holding a shared lock. Like the slowest stage of a pipeline, it caps the speed-up.
-- **Coherence** (written β): the cost of keeping servers in agreement, such as telling each other to
-  drop stale cache entries. With N servers there are N × (N − 1) ÷ 2 pairs that may need to talk
-  (4 servers: 4 × 3 ÷ 2 = 6 pairs; 8 servers: 8 × 7 ÷ 2 = 28), so
-  this cost grows roughly with N²: past some point, adding a server makes the whole system *slower*.
+| In the kitchen | In a cluster of servers |
+|---|---|
+| Waiting for the one stove | **Contention** (written α): the fraction of the work that must happen one server at a time, such as holding a lock |
+| Telling each other what is done | **Coherence** (written β): the cost of keeping servers in agreement, such as telling each other to drop stale cache entries |
+
+Doubling the servers doubles throughput only if the servers never wait for each other. Real systems
+share things: a lock, a database row, a cache that must stay consistent, a leader that every write goes
+through. The **Universal Scalability Law** (USL) puts both kitchen costs into one formula.
+
+Contention behaves like the slowest stage of a pipeline: it caps the speed-up. Coherence grows faster.
+With N servers there are N × (N − 1) ÷ 2 pairs that may need to talk (4 servers: 4 × 3 ÷ 2 = 6 pairs;
+8 servers: 8 × 7 ÷ 2 = 28), so this cost grows roughly with N × N: past some point, adding a server
+makes the whole system *slower*.
 
 Throughput relative to one server is N ÷ (1 + α(N − 1) + βN(N − 1)). With a modest 5% contention
 (α = 0.05) and 0.1% coherence cost (β = 0.001):
@@ -396,56 +626,138 @@ Work out one column to see where the numbers come from. For 8 servers: contentio
 1 + 0.35 + 0.056 = 1.406, and 8 ÷ 1.406 ≈ 5.7. Eight servers do the work of 5.7.
 
 Thirty-two servers give nine times one server, and sixty-four give less than thirty-two. The peak sits
-at √((1 − α) ÷ β): here (1 − 0.05) ÷ 0.001 = 950, and the square root of 950 is about 31 servers. You find α and β by measuring throughput at a few cluster
-sizes and fitting the curve. The practical lesson: remove shared state from the busy path (split it,
-cache it locally, make it read-only) before buying more servers to fight it. Aravindh Sampathkumar's
-SREcon25 talk walks through fitting it to production data
-([USENIX, 2025](https://www.usenix.org/conference/srecon25emea/presentation/sampathkumar)).
+at √((1 − α) ÷ β): here (1 − 0.05) ÷ 0.001 = 950, and the square root of 950 is about 31 (31 × 31 = 961), so about 31 servers. You
+find α and β by measuring throughput at a few cluster sizes and fitting the curve. The practical lesson:
+remove shared state from the busy path (split it, cache it locally, make it read-only) before buying
+more servers to fight it. Aravindh Sampathkumar's SREcon25 talk walks through fitting it to production
+data ([USENIX, 2025](https://www.usenix.org/conference/srecon25emea/presentation/sampathkumar)).
+
+**To remember:** servers that wait for each other add less than they cost, and past a point they
+subtract.
 
 ### Batching: paying latency to buy throughput
 
 **What batching is.** Collecting several items and handling them in one operation instead of one at a
 time.
 
-**Why it exists.** Many operations have a large **fixed cost** per call and a small cost per item. Three
-common ones: `fsync`, which forces data from memory onto the disk so it survives a crash; a network round
-trip; and a database **commit**, which makes a transaction permanent.
+**Why it exists.** Many operations have a large **fixed cost** per call and a small cost per item.
+Three common ones: `fsync`, which forces data from memory onto the disk so it survives a crash; a
+network round trip; and a database **commit**, which makes a transaction permanent.
 
 **Example.** If one disk flush costs 2 ms whatever it carries, then flushing after every write caps you
 at 1,000 ÷ 2 = 500 writes a second. One flush for 100 writes costs about the same 2 ms, so the same
 500 flushes a second could carry 500 × 100 = 50,000 writes a second.
 
-**The precise version.** A batcher waits a short **window** to collect items, or until a size limit, and
-sends them together. The price is latency, but only some of the time. At low load, a write that arrives
-alone waits for company that may not come, so it is slower than it needed to be. Near capacity, the
-unbatched writer is queueing anyway, and the batch takes everything waiting in one call, so the queue
-disappears and latency *falls*. Above the unbatched writer's capacity there is no contest: it cannot
-keep up at all. All three cases on the same stream of writes:
+**The picture.** A shared jeep from the station to the town. One trip costs the same fuel with one
+passenger or ten. The driver does not leave the moment one passenger sits down; he waits a little for
+others, and leaves when the jeep is full or his waiting time is up. If a crowd is already waiting, he
+fills up and goes at once.
+
+| The shared jeep | A batcher |
+|---|---|
+| Passengers | Writes |
+| The fuel for one trip | The fixed cost of one call: 2 ms here |
+| Seats in the jeep | The most items one call carries (the batch size) |
+| How long the driver waits for more passengers | The batch **window** |
+| Leaving at once when a crowd is waiting | Sending immediately when enough writes are queued |
+
+**One setup, three scenarios.** A backend handles one call at a time, and each call costs 2 ms however
+many writes it carries (the small cost per item is left out to keep the tables short). Unbatched, each
+write is its own call. Batched, the batcher sends everything waiting when the backend is free; if fewer
+than three writes are waiting, it first waits a 2 ms window for company.
+
+*Scenario 1, quiet: one write every 10 ms (100 a second).*
+
+| Write | Arrives | Unbatched: call | Latency | Batched: call | Latency |
+|---|---|---|---|---|---|
+| 1 | 0 ms | 0–2 ms | 2 ms | 2–4 ms | 4 ms |
+| 2 | 10 ms | 10–12 ms | 2 ms | 12–14 ms | 4 ms |
+| 3 | 20 ms | 20–22 ms | 2 ms | 22–24 ms | 4 ms |
+
+Every lone write waits the full 2 ms window for company that never comes. Batching doubles latency
+here and saves nothing.
+
+*Scenario 2, a bunch near capacity: five writes in 2 ms.*
+
+| Write | Arrives | Unbatched: call | Latency | Batched: call | Latency |
+|---|---|---|---|---|---|
+| 1 | 0 ms | 0–2 ms | 2 ms | 2–4 ms | 4 ms |
+| 2 | 0.5 ms | 2–4 ms | 3.5 ms | 2–4 ms | 3.5 ms |
+| 3 | 1 ms | 4–6 ms | 5 ms | 2–4 ms | 3 ms |
+| 4 | 1.5 ms | 6–8 ms | 6.5 ms | 2–4 ms | 2.5 ms |
+| 5 | 2 ms | 8–10 ms | 8 ms | 2–4 ms | 2 ms |
+
+Unbatched, the writes queue behind each other: average latency (2 + 3.5 + 5 + 6.5 + 8) ÷ 5 = 25 ÷ 5 =
+5 ms, in five calls. Batched, one call carries all five: average (4 + 3.5 + 3 + 2.5 + 2) ÷ 5 = 15 ÷ 5 =
+3 ms. The batch removed the queue, so latency fell.
+
+*Scenario 3, over the unbatched limit: one write every 1 ms (1,000 a second).*
+
+| Write | Arrives | Unbatched: call | Latency | Batched: call | Latency |
+|---|---|---|---|---|---|
+| 1 | 0 ms | 0–2 ms | 2 ms | 2–4 ms (writes 1–3) | 4 ms |
+| 2 | 1 ms | 2–4 ms | 3 ms | 2–4 ms | 3 ms |
+| 3 | 2 ms | 4–6 ms | 4 ms | 2–4 ms | 2 ms |
+| 4 | 3 ms | 6–8 ms | 5 ms | 6–8 ms (writes 4–7) | 5 ms |
+| 5 | 4 ms | 8–10 ms | 6 ms | 6–8 ms | 4 ms |
+
+Unbatched, the backend can do 500 calls a second but 1,000 writes arrive, so each write waits 1 ms
+longer than the one before, as in Part 1's scenario 4: after one second, 1,000 − 500 = 500 writes are
+still in line. Batched, every call from then on carries four writes, and latency stays between 2 and
+5 ms for as long as the load lasts.
+
+So the price of batching is latency, but only at low load. Near capacity the unbatched writer is
+queueing anyway, and the batch takes everything waiting in one call, so the queue disappears and
+latency *falls*. Above the unbatched writer's capacity there is no contest. All three cases on a
+continuous stream of writes, with the per-item cost back in:
 
 <BatchSim />
 
-Real systems expose this as a setting. Kafka, a widely used message broker, has its producers wait up to
-`linger.ms` to fill a batch, and Kafka 4.0 (2025) changed the default from 0 ms to 5 ms, trading a few
-milliseconds per message for fewer, fuller requests ([KIP-1030](https://cwiki.apache.org/confluence/display/KAFKA/KIP-1030%3A+Change+constraints+and+default+values+for+various+configurations)).
-The cost showed up exactly where the sim predicts: a follow-up proposal, KIP-1224, reports latency
-regressions for low-traffic internal writes after the upgrade and makes the wait adaptive.
+**Decoding real settings.** Real systems expose the jeep driver's choices as settings. Kafka is a widely
+used message broker: a system that stores messages from the programs that send them until the
+programs that read them pick them up. Its producers (the sending side) batch like this
+([KIP-1030](https://cwiki.apache.org/confluence/display/KAFKA/KIP-1030%3A+Change+constraints+and+default+values+for+various+configurations),
+as of October 2026):
 
-PostgreSQL's `commit_delay` does the same for commits: it waits up to that many microseconds so several
-commits can share one flush of the write-ahead log (the file every change is written to before it
-counts as committed), and only when at least `commit_siblings` other transactions are active, so a lone
-commit does not wait for nobody ([PostgreSQL docs](https://www.postgresql.org/docs/current/runtime-config-wal.html),
-as of October 2026). That condition is the "wait only if others are around" rule the sim's batcher
-uses. TCP's Nagle algorithm is the same trade inside the operating system, with the same cost at low
-load (the [TCP page](/networking/tcp-vs-udp/) measures it).
+| Kafka producer setting | Default | In the jeep picture |
+|---|---|---|
+| `linger.ms` | 5 ms since Kafka 4.0 (2025); 0 ms before | How long the driver waits for more passengers |
+| `batch.size` | 16,384 bytes (16 KB) | How many seats the jeep has, counted in bytes |
+| Send rule | Whichever comes first | Leave when full or when the waiting time is up |
+
+The change from 0 ms to 5 ms traded a few milliseconds per message for fewer, fuller requests. The cost
+showed up exactly where scenario 1 predicts: a follow-up proposal, KIP-1224, reports latency regressions
+for low-traffic internal writes after the upgrade and makes the wait adaptive.
+
+PostgreSQL does the same for commits. Before a commit counts, its changes are written to the
+write-ahead log (the file every change is written to before it counts as committed), and that write is
+forced to disk with a flush. Two settings let several commits share one flush
+([PostgreSQL docs](https://www.postgresql.org/docs/current/runtime-config-wal.html), as of
+October 2026):
+
+| PostgreSQL setting | Default | In the jeep picture |
+|---|---|---|
+| `commit_delay` | 0, meaning off; set in microseconds | How long the driver waits for more passengers |
+| `commit_siblings` | 5 | Wait only if at least this many other transactions are active, so a lone commit does not wait for nobody |
+
+`commit_siblings` is the fix for scenario 1: the driver waits only when there are people around who
+might get in. TCP's Nagle algorithm is the same trade inside the operating system, with the same cost at
+low load (the [TCP page](/networking/tcp-vs-udp/) measures it).
+
+**To remember:** batching costs latency when traffic is quiet and buys both latency and throughput when
+it is busy, so wait for company only when company is likely.
 
 ### On the network: latency-bound or bandwidth-bound?
 
-The same two words apply to moving data, and which one limits you depends on the size. Two terms first:
-the **round-trip time** (RTT) is how long a message takes to reach the other side and an answer to come
-back, set mostly by distance; **bandwidth** (B) is how many bytes per second the link can carry.
-Sending S bytes takes roughly **a few RTTs + S ÷ B**: a few round trips to set up the connection and to
-let TCP's **slow start** (TCP sends a little at first and speeds up as acknowledgements come back) open
-up, plus the time to push the bytes through. The
+The same two words apply to moving data, and which one limits you depends on the size. Picture a
+highway: the number of lanes is the bandwidth, and the distance is the latency. More lanes let more
+lorries through per hour; they do not make any one lorry's trip shorter.
+
+Two terms first. The **round-trip time** (RTT) is how long a message takes to reach the other side and
+an answer to come back, set mostly by distance. **Bandwidth** (B) is how many bytes per second the link
+can carry. Sending S bytes takes roughly **a few RTTs + S ÷ B**: a few round trips to set up the
+connection and to let TCP's **slow start** (TCP sends a little at first and speeds up as
+acknowledgements come back) open up, plus the time to push the bytes through. The
 [page on what happens when you type a URL](/foundations/how-the-web-works/) counts those round trips.
 
 | Transfer, 100 ms RTT, 1 Gbit/s link | Round trips (about 3 × 100 ms) | Pushing bytes (S ÷ B) | Limited by |
@@ -458,19 +770,36 @@ Where the middle column comes from: 1 Gbit/s is 1,000 million bits a second, and
 so the link carries 1,000 ÷ 8 = 125 MB a second. 10 KB is 0.01 MB, which takes 0.01 ÷ 125 =
 0.00008 s, or 0.08 ms. 10 MB is a thousand times more, 80 ms; 10 GB a thousand times more again, 80 s.
 
-For small responses, a 10 Gbit/s upgrade changes nothing users can feel; moving the server closer,
-reusing connections or removing round trips does. For bulk transfers it is the opposite. Most API
-traffic is in the first row, which is why latency work pays off for it and bandwidth upgrades do not.
+What to notice: for small responses, a 10 Gbit/s upgrade changes nothing users can feel; moving the
+server closer, reusing connections or removing round trips does. For bulk transfers it is the opposite.
+Most API traffic is in the first row, which is why latency work pays off for it and bandwidth upgrades
+do not.
+
+**To remember:** a faster plan widens the pipe; it does not shorten it.
 
 ### Measuring them honestly
 
 Most bad conclusions about latency come from how it was measured. Three traps.
 
 **Closed load tests.** The virtual users from "The obvious fix" make a **closed** test: each waits for
-its answer before sending the next request, so the load depends on how fast the server answers. When
-the server slows down, the tool sends less: it backs off at the exact moment it should be applying
-pressure, and the latency it reports stays deceptively low. An **open** test sends requests on a
-schedule (say, 500 a second), whatever happened to earlier ones, as real users do.
+its answer before sending the next request, so the load depends on how fast the server answers. An
+**open** test sends requests on a schedule (say, 100 a second), whatever happened to earlier ones, as
+real users do. The picture: a restaurant that seats a new customer only when one leaves, against a
+street where people walk in whenever they are hungry. The first one never sees a crowd at the door.
+
+**Same slowdown, two tests.** A server answers in 10 ms, except for one pause of a full second in the
+middle of a 10-second test (a long garbage-collection pause, say). Both tests send 100 requests a second
+while the server is healthy. Assume the server catches up within a few milliseconds after the pause.
+
+| | Closed: 1 virtual user | Open: 100 requests a second |
+|---|---|---|
+| Normal 9 seconds | 9 ÷ 0.010 = 900 requests at 10 ms | 900 requests at 10 ms |
+| During the 1-second pause | sends 1 request, which waits about 1,000 ms, so 1,010 ms with its 10 ms of work | 100 requests arrive and wait between 1,000 ms and almost 0 ms, about 500 ms on average, so 510 ms with the work |
+| Slow requests recorded | 1 out of 901 | 100 out of 1,000, one in ten |
+| Average latency | (900 × 10 + 1,010) ÷ 901 = 10,010 ÷ 901 ≈ 11 ms | (900 × 10 + 100 × 510) ÷ 1,000 = 60,000 ÷ 1,000 = 60 ms |
+
+The same pause looks like a rounding error to the closed test and like one request in ten being slow
+to the open one. Real users behave like the open test: they kept arriving during that second.
 
 <Figure caption="When the server slows down, a closed test (each virtual user waits for its answer) sends fewer requests and reports gentle latency. An open test keeps arriving on schedule, so the queue and the real latency show up.">
   <OpenClosed />
@@ -478,9 +807,20 @@ schedule (say, 500 a second), whatever happened to earlier ones, as real users d
 
 The k6 load-testing documentation describes the closed model's slowdown and names the effect
 **coordinated omission**: the slow moments are left out because the test coordinated with the server
-instead of ignoring it. Its "arrival-rate" executors give an open model
-([k6 docs](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/), as of
-October 2026).
+instead of ignoring it ([k6 docs](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/),
+as of December 2026). Its scenario settings show the two models plainly:
+
+| k6 scenario setting | Closed model | Open model | What it means |
+|---|---|---|---|
+| `executor` | `constant-vus` | `constant-arrival-rate` | Keep a fixed number of virtual users, or start requests at a fixed rate |
+| `vus` | e.g. 1 | — | How many loops wait for their own answers |
+| `rate` and `timeUnit` | — | e.g. 100 per `1s` | How many requests to start per time unit, whatever earlier ones are doing |
+| `duration` | e.g. `1m` | e.g. `1m` | How long the test runs |
+| `preAllocatedVUs` | — | e.g. 20 | Workers prepared in advance to send the scheduled requests |
+
+`preAllocatedVUs` is Little's law again: during the 1-second pause above, 100 requests a second each
+waiting 1 s means 100 × 1 = 100 requests in flight, so a test with only 20 workers prepared could not
+keep its schedule. Size it for the slowdown you want to see.
 
 **Averages.** The average hides the shape. A service with a 20 ms average can have one request in a
 hundred taking two seconds, and those are the ones users remember. Report **percentiles** instead: the
@@ -488,28 +828,31 @@ p50 is the latency half of all requests beat, and the p99 is the latency 99 in 1
 shows the slowest 1%. Percentiles have [their own page](/foundations/percentiles-and-tail-latency/).
 
 **Averaged utilisation.** "60% CPU over the last minute" can be 100% for 30 seconds and 20% for the
-other 30. The queue built up in the 100% half; the one-minute average hides it. Look at utilisation over
-the same short window as your latency target.
+other 30: (100 + 20) ÷ 2 = 60. The queue built up in the 100% half; the one-minute average hides it.
+Look at utilisation over the same short window as your latency target.
+
+**To remember:** test the way users arrive, and report the slow requests, not the average.
 
 ## Choosing between them
 
-| You want | Lever | What it costs |
-|---|---|---|
-| Lower latency at the same load | Remove work (cache, better query, fewer round trips) | Engineering time; caches need invalidating |
-| Lower latency at the same capacity | Lower utilisation, lower variability, one shared queue | Idle capacity; separating big and small work |
-| More throughput | More workers or servers at the bottleneck stage | Money; moves the bottleneck to the next stage |
-| More throughput per server | Batching | Latency at low load; a window to tune |
-| Predictable latency under overload | Limit what waits: bounded queues, load shedding | Rejected requests instead of slow ones |
+| You want | Lever | What it costs | Way to remember it |
+|---|---|---|---|
+| Lower latency at the same load | Remove work (cache, better query, fewer round trips) | Engineering time; caches need invalidating | Less work, less waiting |
+| Lower latency at the same capacity | Lower utilisation, lower variability, one shared queue | Idle capacity; separating big and small work | Leave free time to clear the line |
+| More throughput | More workers or servers at the bottleneck stage | Money; moves the bottleneck to the next stage | Widen the narrowest neck |
+| More throughput per server | Batching | Latency at low load; a window to tune | Fill the jeep when there is a crowd |
+| Predictable latency under overload | Limit what waits: bounded queues, rejecting early (load shedding) | Rejected requests instead of slow ones | A fast "no" beats a slow "yes" |
 
 As a working rule: keep the utilisation of anything users wait on below about 70–80% at peak, and treat
 a latency target as a statement about utilisation and variability, not only about how fast the code is.
 
 ## Build it yourself
 
-Two pieces. First, the queue simulation behind the table above. Requests arrive at random (the gap
-between arrivals is drawn from an exponential distribution, the standard model for independent
-arrivals), each waits for the first free server, and every arrival and departure is recorded, so
-Little's law can be checked against a count taken over time instead of assumed.
+Two pieces. First, the queue simulation behind the tables above. Requests arrive at random: the gap
+between arrivals is drawn so that short gaps are common and long ones rare, the way independent users
+arrive (statisticians call it an exponential distribution). Each request waits for the first free
+server, and every arrival and departure is recorded, so Little's law can be checked against a count
+taken over time instead of assumed.
 
 <Tabs syncKey="lang">
   <TabItem label="Python">
@@ -576,10 +919,11 @@ function simulate(utilisation, servers = 1, fixedService = false, seed = 42) {
   </TabItem>
 </Tabs>
 
-Read it as a timeline. For each request: move the clock forward by a random gap, pick the server that
-frees up first, start the work when both the request and the server are ready, and record when it
-finishes. The second loop walks the arrivals and departures in time order and keeps a running count of
-requests in flight, so the average count can be compared with Little's prediction:
+Read it as the state tables of Part 1, run 200,000 times. For each request: move the clock forward by a
+random gap, pick the server that frees up first, start the work when both the request and the server
+are ready, and record when it finishes. The second loop walks the arrivals and departures in time order
+and keeps a running count of requests in flight, so the average count can be compared with Little's
+prediction:
 
 ```text title="the rest of the output"
 Little's law at 80%: 0.08 requests/ms x 49.6 ms = 3.97 predicted in the system; counted over time: 3.97
@@ -657,9 +1001,10 @@ class Batcher {
   </TabItem>
 </Tabs>
 
-Each `write` puts the item in `pending` and waits. The loop in `run` wakes when something is pending; if
-fewer than three writes are waiting it sleeps for the window to let more arrive, then sends up to 100
-in one backend call and tells every waiting writer it is done.
+This is the jeep driver from the batching section in code. Each `write` puts the item in `pending` and
+waits. The loop in `run` wakes when something is pending; if fewer than three writes are waiting it
+sleeps for the window to let more arrive, then sends up to 100 in one backend call and tells every
+waiting writer it is done.
 
 ```text title="node micro-batcher.mjs (one run; real timers, so numbers vary a little)"
 100 writes/s offered for 2 s:
@@ -673,11 +1018,12 @@ in one backend call and tells every waiting writer it is done.
   batched          987 writes/s   p50     4.0 ms   p99     7.5 ms   534 backend calls
 ```
 
-The three cases from the sim, with real code. At 100 writes a second batching costs about 2 ms at the
-median (p50): 4.6 ms against 2.4 ms. At 400, the unbatched writer queues and batching wins on both the median and the p99. At
-1,000, the unbatched writer is past its capacity, finishes only 444 a second, and its latency grows for
-as long as the load lasts, while the batched writer serves the full rate: 987 writes a second for
-2 seconds is about 1,974 writes in 534 calls, close to four writes per call. Full code and run instructions:
+The three scenarios from the batching section, with real code. At 100 writes a second batching costs
+about 2 ms at the median (p50): 4.6 ms against 2.4 ms. At 400, the unbatched writer queues and batching
+wins on both the median and the p99. At 1,000, the unbatched writer is past its capacity, finishes only
+444 a second, and its latency grows for as long as the load lasts, while the batched writer serves the
+full rate: 987 writes a second for 2 seconds is about 987 × 2 = 1,974 writes, in 534 calls, so
+1,974 ÷ 534 ≈ 3.7, close to four writes per call. Full code and run instructions:
 [`examples/latency-vs-throughput/`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/latency-vs-throughput).
 
 ## How real systems do it
@@ -702,7 +1048,7 @@ as long as the load lasts, while the batched writer serves the full rate: 987 wr
 
 :::caution[Autoscaling on 80% CPU]
 **Autoscaling** adds or removes servers automatically based on a metric. A target of 80% average CPU
-sounds conservative, but for a service with random arrivals and one queue per server it means latency
+sounds careful, but for a service with random arrivals and one queue per server it means latency
 around five times the service time at the target, and a cliff right above it. Scale on latency or queue
 length, or set CPU targets near 50–70% for anything users wait on.
 :::
@@ -714,9 +1060,9 @@ length, or set CPU targets near 50–70% for anything users wait on.
   from 50 to 500 does not help if the database can serve 100 queries at once; it moves 400 requests
   from a visible queue to an invisible one inside the database, where they also slow down the 100
   being served. Little's law with the database's real capacity sizes the pool.
-- **Unbounded queues.** A queue with no limit turns overload into latency without limit: requests wait
-  minutes for answers nobody is still waiting for. Limit the queue and reject early (load shedding has
-  its own page, coming soon).
+- **Unbounded queues.** A queue with no limit turns overload into latency without limit, as in Part 1's
+  scenario 4: requests wait minutes for answers nobody is still waiting for. Limit the queue and reject
+  early (load shedding has its own page, coming soon).
 - **Batching at low traffic.** A batch window chosen for peak traffic adds its full delay to every lone
   request at night. Batch only when others are waiting, as PostgreSQL's `commit_siblings` does, or make
   the window adaptive, as Kafka's KIP-1224 proposes.
@@ -737,14 +1083,15 @@ code for partial failure: one bad item in a batch of 100 must not fail the other
 ## Interview corner
 
 **"What's the difference between latency and throughput?"** Latency is time per request, throughput is
-requests finished per unit time. A strong answer links them with Little's law and mentions that latency
-rises sharply with utilisation. The follow-up: *"How many threads do I need for 2,000 requests a second
-at 50 ms?"* 50 ms is 0.05 s, so 2,000 × 0.05 = 100 on average, with headroom for peaks and for the slowest requests.
+requests finished per unit time. A strong answer says they are not inverses of each other, links them with
+Little's law and mentions that latency rises sharply with utilisation. The follow-up: *"How many
+threads do I need for 2,000 requests a second at 50 ms?"* 50 ms is 0.05 s, so 2,000 × 0.05 = 100 on
+average, with room for peaks and for the slowest requests.
 
-**"Why does latency spike before CPU hits 100%?"** Random arrivals bunch up; waiting grows as
-u ÷ (1 − u) times the service time, so at 80% a request waits 0.8 ÷ 0.2 = 4 times its service time on
-average.
-Mention variability, and that averaged utilisation hides bursts.
+**"Why does latency spike before CPU hits 100%?"** Random arrivals bunch up and the line empties only in
+free time; waiting grows as u ÷ (1 − u) times the service time, so at 80% a request waits
+0.8 ÷ 0.2 = 4 times its service time on average. Mention variability, and that averaged utilisation
+hides bursts.
 
 **"How would you increase the throughput of a write-heavy service?"** Find the bottleneck stage, then
 batch where the cost per call is fixed (group commit, bulk inserts, producer batching), add parallelism
@@ -760,9 +1107,9 @@ did not reproduce production's variability (mixed request sizes, cache misses).
 <details>
 <summary>1. A service averages 40 ms per request and handles 500 requests a second. How many requests are in flight on average, and what happens if latency doubles at the same traffic?</summary>
 
-40 ms is 0.040 s, so 500 × 0.040 = 20 in flight. If latency doubles to 80 ms at the same 500 a second, 40 are in flight:
-twice the threads, connections and memory, for the same throughput. That is why a slow dependency
-exhausts pools even when traffic is flat.
+40 ms is 0.040 s, so 500 × 0.040 = 20 in flight. If latency doubles to 80 ms (0.080 s) at the same
+500 a second, 500 × 0.080 = 40 are in flight: twice the threads, connections and memory, for the same
+throughput. That is why a slow dependency exhausts pools even when traffic is flat.
 
 </details>
 
@@ -772,9 +1119,9 @@ exhausts pools even when traffic is flat.
 Today: free 40% of the time, so latency is 10 ÷ 0.4 = 25 ms. Faster code: 25% faster means
 10 × 0.75 = 7.5 ms of work, and the same traffic now keeps the server busy 60% × 0.75 = 45% of the
 time, free 55%. Latency: 7.5 ÷ 0.55 ≈ 13.6 ms. A second server splits the 60% load into 30% each;
-with a shared queue it keeps service at 10 ms and almost removes waiting:
-latency a little above 10 ms. The second server wins on latency; the faster code is cheaper and also
-raises the ceiling. At higher utilisation the difference grows.
+with a shared queue it keeps service at 10 ms and almost removes waiting: latency a little above
+10 ms. The second server wins on latency; the faster code is cheaper and also raises the ceiling. At
+higher utilisation the difference grows.
 
 </details>
 
@@ -791,22 +1138,36 @@ concurrent database work.
 <details>
 <summary>4. A batch window of 20 ms tripled peak throughput, but overnight median latency went from 3 ms to 23 ms. Why, and what is the fix?</summary>
 
-At night most writes arrive alone and wait the full 20 ms for company that never comes. Batch only when
-other writes are already waiting (send a lone write at once), or scale the window with the arrival rate.
+At night most writes arrive alone and wait the full 20 ms for company that never comes, as in the
+batching section's scenario 1: 3 ms of work plus 20 ms of waiting is 23 ms. Batch only when other writes
+are already waiting (send a lone write at once), or scale the window with the arrival rate.
+
+</details>
+
+<details>
+<summary>5. A closed load test with 10 virtual users reports a 12 ms average during a deploy that paused the server for 2 seconds. Why might real users have seen something much worse?</summary>
+
+Each virtual user waited out the pause with one request, so the test recorded only 10 slow requests and
+sent almost nothing during the 2 seconds. Real users kept arriving: at 500 a second, 500 × 2 = 1,000
+requests would have queued behind the pause. An open test at the real arrival rate would show them.
 
 </details>
 
 ## Recap
 
 - **Latency** is time per request: network + waiting + service. **Throughput** is requests finished per
-  second. **Utilisation** is arrival rate × service time.
+  second. **Utilisation** is arrival rate × service time. They are not inverses of each other.
+- The line empties only in free time, so with random arrivals latency ≈ S ÷ (1 − u): 2× the work at
+  50%, 5× at 80%, 10× at 90%. Above 100% the line grows without end.
 - **Little's law**: in flight = throughput × latency. It sizes pools and shows that latency is capacity.
-- With random arrivals, latency ≈ S ÷ (1 − u): 2× the work at 50%, 5× at 80%, 10× at 90%.
 - **Variability** adds waiting for everyone; separating big and small work removes it.
 - **One shared queue** beats one queue per server; a pipeline's throughput is its **slowest stage**.
 - **Batching** trades latency for throughput at low load and buys both near capacity; batch only when
   others are waiting.
 - Measure with **open** load tests and percentiles, over short windows.
+
+The one sentence to remember: **a server slows down long before it is full, because the line in front
+of it can only empty in the time it is not working.**
 
 ## Where to go next
 
@@ -832,6 +1193,6 @@ other writes are already waiting (send a lone write at once), or scale the windo
 
 **Docs and proposals**
 
-- [Grafana k6: open and closed models](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/) (living docs, checked October 2026) — coordinated omission and arrival-rate executors.
+- [Grafana k6: open and closed models](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/) (living docs, checked December 2026) — coordinated omission, and the `constant-vus` and `constant-arrival-rate` executors.
 - [Apache Kafka KIP-1030](https://cwiki.apache.org/confluence/display/KAFKA/KIP-1030%3A+Change+constraints+and+default+values+for+various+configurations) (2024–25) — the `linger.ms` default moving to 5 ms in Kafka 4.0.
 - [PostgreSQL: write-ahead log settings](https://www.postgresql.org/docs/current/runtime-config-wal.html) (living docs, checked October 2026) — `commit_delay` and `commit_siblings`.

@@ -66,3 +66,47 @@ without explanation. Part 1 test: "Latency is how long one request takes, throug
 per second. Requests arrive at random, so they bunch up and wait in a queue. The busier the server, the
 less idle time it has to clear the line, so waiting grows much faster than traffic: at 90% busy a
 request waits nine times its work." List is empty.
+
+## Reframe (2026-12-01, standing feedback 17-19)
+
+What changed and why:
+
+- Part 1 now opens with the ticket-counter picture and a mapping table, then one fixed setup (one
+  server, 5 ms per request, capacity 200/s) run through four scenarios with state tables:
+  timetable at 100/s (no waiting), random at 100/s (a bunch, cleared in a gap), random at 180/s
+  (no gap, the line carries over), 250/s (overload, the line grows 1 ms per request). Only then the
+  long-run table and the "work ÷ fraction free" rule. The building blocks name what the story showed.
+- Named confusions: throughput is not 1 ÷ latency; 90% busy is not 10% from trouble; L is not the
+  number of users or the pool size; a shared queue does not make servers faster; a faster plan
+  widens the pipe, it does not shorten it.
+- Part 2 opens with a map of its sections, ordered from known to less obvious. Each mechanism gets a
+  picture with a mapping table (toll plaza, supermarket checkout, check-in desks, canteen counters,
+  kitchen cooks, shared jeep, restaurant vs street), a small worked trace, and one sentence to
+  remember. Same input, two settings: fixed vs spread work, queue per server vs shared queue,
+  unbatched vs batched in three scenarios, closed vs open load test on the same pause.
+- Decoded real settings: Kafka `linger.ms` / `batch.size`, PostgreSQL `commit_delay` /
+  `commit_siblings`, k6 `constant-vus` vs `constant-arrival-rate` (`vus`, `rate`, `timeUnit`,
+  `duration`, `preAllocatedVUs`).
+- All hand-traced tables were checked with a small script (arrival, start, finish, wait for one
+  server and for the batcher rule "wait 2 ms if fewer than three are waiting").
+- No split: the page reads in about 52 minutes and no part stands alone as a full lesson.
+
+New fact and its source:
+
+- k6 example scenarios: closed model `executor: 'constant-vus'`, `vus`, `duration`; open model
+  `executor: 'constant-arrival-rate'`, `rate`, `timeUnit`, `duration`, `preAllocatedVUs`. The page
+  says the closed model's iteration rate drops when the system slows, "known as coordinated
+  omission". https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/
+  (living docs, fetched December 2026)
+
+## Fresher read (2026-12-01, after the reframe)
+
+Read top to bottom as a final-year student. Fixed: thread, lock and transaction used before being
+defined (now defined at first use in the building blocks); "autoscaling" in Part 1 replaced with
+plain words; the in-flight and queue examples now point at the right moments in scenario 3; the
+long-run table says it is the 10 ms simulation halved; the open/closed averages show where 510 ms
+and 1,010 ms come from; "load shedding" glossed in the levers table; the √950 step shows 31 × 31.
+Part 1 test: "Latency is how long one request takes, throughput is how many finish per second.
+Requests arrive at random, so they bunch up and wait in a line, and the line only empties when the
+server has free time. The busier the server, the less free time, so at 90% busy a request takes
+about ten times its work." List is empty.
