@@ -95,7 +95,8 @@ function-calling-and-tools → eval-driven-development
 
 | # | Topic | Slug | Post # | Status |
 |---|---|---|---|---|
-| 1 | Caching strategies | caching-strategies | 6 | published (2026-10-26) |
+| 1 | Caching strategies | caching-strategies | 6 | published (2026-12-01) |
+| 1 | Cache eviction policies | caching-strategies-eviction | new | published (2026-12-01) |
 | 2 | Cache invalidation | cache-invalidation | 7 | planned |
 | 3 | Cache stampede (thundering herd) | cache-stampede | new | planned |
 | 4 | Hot keys | hot-keys | new | planned |

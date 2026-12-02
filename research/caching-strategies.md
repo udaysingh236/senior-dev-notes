@@ -177,3 +177,53 @@ small drop in the hit ratio, from 99% to 98%, doubles its work. The cache is sma
 so when full it throws out what is least likely to be read again, and since it cannot see the
 database change, a write must delete the cached copy, with a time limit on every copy as the safety
 net."
+
+## December 2026 reframe (standing feedback 17-19)
+
+The page was reframed so a fresher meets every mechanism through a picture first, and split.
+
+- **Split.** The eviction policies (Zipf and the best static cache, FIFO, LRU, LFU, Redis LFU,
+  W-TinyLFU with the count-min sketch, S3-FIFO, SIEVE, the eviction sim, the policies code) stand on
+  their own as a full lesson, so they moved to `caching/caching-strategies-eviction` (notes in
+  `research/caching-strategies-eviction.md`). This page keeps a one-table map of the policies, the
+  headline numbers and the Redis setting, and links to the sub-page at that point.
+- **Part 1.** The shopkeeper's shelf now opens the page with a mapping table, then one fixed setup
+  (10,000 products, 10 ms / 0.5 ms, room for 2,000, 1-hour TTL) and five situations with state
+  tables, the shop without and with a cache side by side, and the 98% vs 99% confusion named out
+  loud. Ends with one sentence to remember.
+- **Part 2.** The five Redis lines of the naive design are decoded in a table before the four
+  failures. Neighbours (read replica, memoization, CDN) come last with a one-line way to remember
+  each. Where the cache sits: an office notebook/whiteboard picture and the same price change run
+  through 5 in-process caches and 1 remote cache side by side. A map of all six read and write
+  patterns comes before any of them, then cache-aside (known from Part 1) to write-behind. The
+  cache-aside race is now five scenarios on one key with state tables (set with one writer, set with
+  two writers, delete with two writers, delete with a reader and a writer, versioned marker), plus
+  the race measurement at 1, 5 and 20 writes/s with the seconds worked out. Read-through gets a
+  restaurant picture, Caffeine's two settings decoded, and a timeline of a hot and a cold key.
+  Write-through gets a cashier picture and three scenarios. Write-behind gets a tally-counter
+  picture, a crash state table, and write-through vs write-behind on the same 50,000 increments.
+  TTLs get 60 s vs 5 s on the same key. Every mechanism ends with a sentence to remember; the
+  choosing section ends with one line per pattern.
+- **New code.** `read_through.py` / `read-through.mjs`: 200 concurrent misses cost 200 database
+  reads through cache-aside and 1 through a coalescing read-through cache (run 2026-12-01, both
+  languages print the same output).
+- **New source.** Caffeine wiki, Population (living docs, checked December 2026): `cache.get(key,
+  k -> value)` computes and inserts atomically, so the loader runs at most once per key at a time.
+  https://github.com/ben-manes/caffeine/wiki/Population
+
+### Fresher read (2026-12-01)
+
+Read top to bottom as a final-year student. Found and fixed:
+
+- "admission" appeared in the overview figure's caption with no definition after the eviction
+  building block lost it; now defined where the eviction map introduces W-TinyLFU.
+- The v1, v2, v3 in the race tables were not tied to the word "version" until later; the version
+  definition now says that is what they were.
+- The write-through picture said the board is "always right", contradicting the failure row; now
+  "up to date the moment you get your receipt".
+- The TTL section called the TTL a "best before" date while Part 1's picture used a "check by 11:00"
+  sticker; aligned.
+- Refresh-ahead timeline used a 61-second-old value at 10:01:01; changed to the minute mark so the
+  rule ("once an entry is a minute old") reads directly off the table.
+
+Second read: list empty.
