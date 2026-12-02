@@ -127,3 +127,58 @@ progress works with one balancer, but real systems have many balancer copies, an
 always old (everyone rushes to the same backend) while each copy's own counts are almost all zero.
 Comparing two random backends stops the rush, remembering how fast each backend answered fills in
 the thin counts, and broken backends are left out, but never too many at once."
+
+## Reframe (2026-12-01, standing feedback 17-19)
+
+Split: subsetting, zones, outlier ejection and panic mode moved to a sub-page,
+`traffic/load-balancing-filters` (research in `research/load-balancing-filters.md`), with the
+Pipeline, Zones and Subsets diagrams, the EjectSim and the subsets example. This page keeps Part 1
+and the picking rules.
+
+Changes on this page:
+
+- Picture first: the supermarket checkouts open Part 1, with a mapping table (shopper = request,
+  checkout = backend, pointer = balancer, screen = shared table, several entrances = many balancers).
+- One small setup with harder scenarios and state tables: a toy pool of three backends (A and B
+  2 s per request, C 2, 3 or 6 s), one request a second. Round robin: equal (nothing happens), C at
+  3 s (the edge, 100% busy), C at 6 s (line grows half a request every 3 s, request 60 answered after
+  63 s). Then "fewest held" on the same input: C gets 9 of 60, slowest answer 6 s. Every table is
+  printed by `examples/load-balancing/{python/tiny.py,js/tiny.mjs}` (identical output).
+- Then the real-size 8-backend example, the many-balancers catch and the two tricks.
+- Part 2 opens the mechanisms with a map of all six picking rules, ordered from known to clever,
+  then decodes an nginx `upstream` block line by line.
+- Same input, two settings: blocks vs smooth weighted order; minimum vs P2C at four table ages;
+  1 vs 50 balancers; plain EWMA vs peak EWMA on one 40 ms sample and three 10 ms samples; own-count
+  P2C vs peak EWMA.
+- "One thing beginners often confuse" asides: balanced is not equal counts; fewest held now is not
+  fewest sent; a weight is a share, not a limit; P2C is not random picking.
+- P2C now its own section with the four steps, separate from the herd.
+- "To remember" line at the end of each mechanism, a one-line-per-rule list in "Choosing between
+  them", and one sentence to remember in the recap.
+
+New facts and sources:
+
+- nginx upstream module (living docs, checked December 2026,
+  https://nginx.org/en/docs/http/ngx_http_upstream_module.html): default is weighted round robin;
+  `least_conn` = fewest active connections taking weights into account, ties tried in turn by
+  weighted round robin; `random [two [method]]` since 1.15.1, `two` picks two at random then
+  `least_conn` by default; `weight` default 1; `max_fails` default 1, `fail_timeout` default 10 s
+  (window and unavailable period); `zone` keeps run-time state shared between worker processes.
+- Envoy outlier detection: `max_ejection_time` default 300 s (or base time if larger), checked
+  December 2026.
+
+Numbers on the page from our code: toy pool (tiny), 8-backend fleet (fleet, unchanged), weights
+(weighted, unchanged).
+
+## Fresher read (2026-12-01)
+
+Read the whole page top to bottom as a final-year student. Fixed: "holding" defined before the first
+table and linked to "in flight" in the building blocks; the 11 requests C holds after a minute now
+shows its working (20 periods × half a request + 1); the 63 s answer time worked step by step; the
+toy's Little's law check worked (156 s ÷ 60 = 2.6 s); "with own counts 986 ms" now says it already
+uses the first trick; the claim that smooth order "never sends a more than two in a row" was wrong
+across cycles and was replaced; the picking-rule map names peak EWMA in plain words; utilisation
+example says "under round robin"; the pointer "keeps count" instead of "looks", since it cannot see
+lines.
+
+Open items: none.

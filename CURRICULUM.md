@@ -64,7 +64,8 @@ function-calling-and-tools → eval-driven-development
 | # | Topic | Slug | Post # | Status |
 |---|---|---|---|---|
 | 1 | Reverse proxies | reverse-proxies | 3 | planned |
-| 2 | Load balancing | load-balancing | 8 | published (2026-10-26) |
+| 2 | Load balancing | load-balancing | 8 | published (2026-12-01) |
+| 2 | Load balancer filters: subsets, zones and ejection | load-balancing-filters | new | published (2026-12-01) |
 | 3 | API gateways | api-gateways | 9 | planned |
 | 4 | Reverse proxy vs load balancer vs API gateway | proxy-lb-gateway | new | published (2026-10-22) |
 | 5 | CDNs and edge caching | cdn-and-edge-caching | 84, 85 | planned |
