@@ -24,7 +24,9 @@ server. Both print the same results apart from timings.
 
 The Postgres run needs `initdb`, `pg_ctl`, `psql` and `pgbench` from PostgreSQL 16 or later (set
 `PG_BIN` if they are not on your `PATH`), plus `openssl` and `python3`. Sections 4 to 6 need
-PgBouncer 1.21 or later and are skipped without it. pgbench runs on the same machine as the
+PgBouncer 1.21 or later and are skipped without it; their results are quoted on the
+[External Connection Poolers](https://seniordevnotes.in/databases/connection-pooling-external-poolers/) page,
+whose own examples are in `../connection-pooling-external-poolers/`. pgbench runs on the same machine as the
 database, so throughput numbers include its CPU use; the shape of the results matters more than
 the exact figures.
 
