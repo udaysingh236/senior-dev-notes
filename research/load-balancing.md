@@ -182,3 +182,11 @@ example says "under round robin"; the pointer "keeps count" instead of "looks", 
 lines.
 
 Open items: none.
+
+## Reviewer fixes (2026-12-07)
+
+Tie-break rule in the toy table stated and every tie traced; Part 1 no longer points forward for the
+986 ms number; Prequal's "load" explained; Dropbox's PID "error" defined; Envoy deadline scheduling
+worked in three steps; sub-page terms glossed and linked; neighbouring ideas moved to Trade-offs;
+headline p99 numbers kept in Part 1, one Part 2 table (minimum vs P2C by table age) and the recap;
+one-line-per-rule list merged into the recap.

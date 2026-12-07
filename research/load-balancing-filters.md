@@ -64,3 +64,18 @@ working (5 × 2 ms); "Add zone preference only with spillover" reworded. Every n
 working (utilisation per row, 140 ms per second, panic shares, zone shares, 94% churn).
 
 Open items: none.
+
+## Reviewer fixes (2026-12-07)
+
+- Re-measured the EjectSim model headless (node --experimental-strip-types on a copy of
+  eject-model.ts, seed 42 plus seeds 1, 2, 3, 7; bad deploy at 10 s, measured 12–30 s). Success
+  during the deploy: no guard about 2% (1–2% after it ends), cap 10% about 65%, panic 50% about
+  59%. Share of requests sent to the broken hosts: 35% with the cap (even share 2/9 ≈ 22%), 40% with
+  panic (even share 30%), because fast failures leave them with nothing in flight. Results within
+  two points across seeds. EjectSim's caption updated from "about half" to "about 60%".
+- Cascade table now has every row 7 → 0 with its working; round-size change worked out (299 ÷ 10 →
+  29 slices, client 29 moves from round 0 to round 1, and the shuffle of 299 backends differs).
+- Envoy defaults listed once in a decoded settings table (outlier detection, healthy_panic_threshold,
+  zone_aware_lb_config.min_cluster_size); other sections refer to it. AWS and Kubernetes appear only
+  in the zones section; the database health-check story only in "The obvious fix"; neighbours moved
+  to Trade-offs; the building-block Panic mode section folded into Part 1 and Part 2.

@@ -155,7 +155,9 @@ waiting.
 A better rule keeps count before it sends. For each backend, the balancer keeps a count of the requests it
 has sent there that have not been answered yet: it adds one when it sends a request and subtracts
 one when the answer comes back. It sends each new request to the backend with the smallest count.
-When two or more are tied, it takes the tied ones in turn. Same pool, same traffic, C still needs 6 s:
+When two or more are tied, it takes them in turn: of the tied backends, it picks the first one
+that comes after the backend it picked last time, in the order A, B, C and then back to A. Same
+pool, same traffic, C still needs 6 s:
 
 | Second | Request | Sent to | Holding A | Holding B | Holding C | Answered after |
 |---|---|---|---|---|---|---|
@@ -172,9 +174,11 @@ When two or more are tied, it takes the tied ones in turn. Same pool, same traff
 | … | … | … | … | … | … | … |
 | 59 | r60 | A | 1 | 0 | 1 | 2 s |
 
-Follow C. At second 2 it is tied with A at zero and gets request 3. For the next six seconds it still
-holds that request, so its count is 1 while A or B always shows 0, and it gets nothing. At second 8
-it finishes and drops to 0, and at second 9 it gets its next request.
+Follow C. At second 2, A and C are tied at zero; the last pick was B, and C comes after B, so C gets
+request 3. For the next six seconds C still holds that request, so its count is 1 while A or B always
+shows 0, and it gets nothing. At second 8 C finishes and drops to 0, but B is also at 0; the last pick
+was A, and B comes after A, so B gets request 9. At second 9, A and C are tied at 0; the last pick was
+B, so C gets request 10.
 
 Over the minute, C gets 9 requests instead of 20, A gets 26 and B gets 25. Nobody waits in a line: the
 slowest answer is 6 s, which is C's own work, not waiting. Nobody told the balancer that C is slow.
@@ -239,15 +243,16 @@ The slowest 1 in 100 take 3.3 s.
 up to date. But one copy out of 50 sends only about 513 ÷ 50 ≈ 10 requests a second, and each is
 answered within a few tens of milliseconds, so at any moment it usually holds no request at all
 anywhere (Part 2 works it out: about 0.2 requests on average).
-Almost every count it holds reads zero, and comparing zero with zero tells it nothing. On
-own counts, even with the first trick below, the slowest 1 in 100 take 986 ms.
+Almost every count it holds reads zero, and comparing zero with zero tells it nothing.
 
 ### Two tricks that fix it
 
 **Trick one: compare two at random.** Keep the half-second-old table, but for each request pick two
 backends at random and send it to the less busy of those two. The "least busy" backend now gets a
 request only when it happens to be one of the two picked, so the rush spreads out. The slowest 1 in
-100 take 665 ms instead of 3.3 s, with no fresher data.
+100 take 665 ms instead of 3.3 s, with no fresher data. The same comparison on each copy's own
+counts instead of the table gives 986 ms: no rush, but the counts are too thin to tell the backends
+apart.
 
 **Trick two: remember how fast each backend answered.** If each copy also remembers how long each
 backend took to answer its last few requests, it knows backend 1 is slow even while every count
@@ -467,16 +472,6 @@ most loaded, and the stampede moves to the next one. This is the **herd effect**
 information, applied by everyone at once, after it has stopped being true. The rest of the page
 shows how bad it gets and what to do instead.
 
-Three neighbouring ideas get mixed up with load balancing, so here is where each one stops:
-
-- **Service discovery** keeps the list of backends that exist and where they are; it decides who
-  is in the pool. The balancer decides who gets this request.
-- **Autoscaling** adds or removes backends as traffic changes. It changes how many backends there
-  are; it cannot fix a picking rule that overloads some while others sit idle.
-- **Consistent hashing** sends requests with the same key, such as the same user ID, to the same
-  backend on purpose, trading balance for keeping related data in one place. It has its own page
-  (coming soon).
-
 ## How it works, piece by piece
 
 ### The map of picking rules
@@ -582,8 +577,17 @@ arrives at every backend more evenly over time.
 
 Envoy reaches the same shares with a different structure: it gives each backend a "deadline" that
 moves 1 ÷ weight further along on every pick of that backend, and always serves the backend whose
-deadline comes first, so a backend with weight 5 comes due five times as often
+deadline comes first
 ([Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers)).
+A tiny example with weights a = 2 and b = 1, so a's deadline moves 1 ÷ 2 = 0.5 per pick and b's
+moves 1 ÷ 1 = 1 (in this example a tie goes to a, listed first):
+
+1. Start: a is due at 0.5, b at 1. a is earlier, so a gets pick 1, and a is now due at 0.5 + 0.5 = 1.
+2. Both are due at 1, a tie, so a gets pick 2, and a is now due at 1 + 0.5 = 1.5.
+3. b is due at 1, earlier than a's 1.5, so b gets pick 3, and b is now due at 1 + 1 = 2.
+
+After three picks a has 2 and b has 1, the 2 : 1 share the weights asked for. A backend with weight 5
+moves through the deadlines five times more slowly, so it comes due five times as often.
 
 :::caution[One thing beginners often confuse]
 A weight is a share of the traffic, not a limit on it. A backend with weight 3 gets three times the
@@ -600,8 +604,8 @@ a balancer has to look at load.
 **What it is.** **Least loaded** means: look at a load number for every backend and pick the
 smallest. It is the toy pool's "fewest held" rule, applied to a table of every backend's load.
 
-**Why it is tempting.** With a live, exact number it is close to the best any rule can do: 78 ms at
-real size, the best row in Part 1's table.
+**Why it is tempting.** With a live, exact number it is close to the best any rule can do: it is
+the best row in Part 1's table.
 
 **Example: count what happens in one refresh period.** With a table refreshed every 500 ms and 513
 requests a second arriving, about 513 × 0.5 ≈ 256 requests decide from the same snapshot. If backend
@@ -609,18 +613,10 @@ requests a second arriving, about 513 × 0.5 ≈ 256 requests decide from the sa
 half a second. When the next snapshot is taken, backend 4 holds a line of about 256 − 50 ≈ 206, and
 the next 256 go somewhere else.
 
-**How fast it gets worse.** The same input with the table at four different ages, from the
-simulation (eight backends, one 3× slower, 70% load, one minute):
-
-| Age of the table | Slowest 1 in 100, pick the minimum |
-|---|---|
-| live (always exact) | 78 ms |
-| 20 ms old | 173 ms |
-| 100 ms old | 552 ms |
-| 500 ms old | 3.3 s |
-
-What to notice: the information barely got worse, since half a second is not long. The rule turned
-small staleness into a big loss, because every request between two refreshes made the same choice.
+Half a second is not long, yet in Part 1 this took the slowest 1 in 100 from milliseconds to
+seconds. The information barely got worse; the rule turned small staleness into a big loss, because
+every request between two refreshes made the same choice. The next section shows how the damage grows
+with the age of the table.
 
 **To remember:** "pick the minimum" on shared, old data sends everyone to the same place at once.
 
@@ -652,8 +648,8 @@ every one of 8 new requests goes to the backend that looked empty; on the right 
   <Herd />
 </Figure>
 
-So the herd comes from the rule, not from the data. Here is the same input with both rules, the
-table at each age, side by side:
+So the herd comes from the rule, not from the data. Here is the same input (eight backends, one 3×
+slower, 70% load, one balancer, one simulated minute) with both rules, and the table at four ages:
 
 | Age of the table | Pick the minimum | P2C |
 |---|---|---|
@@ -716,14 +712,9 @@ none of them can see.
   <PartialView />
 </Figure>
 
-Same backends, same total traffic, same rule, two views:
-
-| Balancers sharing the traffic | P2C on own counts, slowest 1 in 100 |
-|---|---|
-| 1 | 121 ms |
-| 50 | 986 ms |
-
-What to notice: the rule that is excellent behind one central proxy is close to random behind fifty
+In the simulation, P2C on own counts with one balancer is the "live" row of the table above,
+121 ms; with fifty balancers it is nearly a second, as Part 1's table showed. Same backends, same
+traffic, same rule; only the view changed. The rule that is excellent behind one central proxy is close to random behind fifty
 sidecars. This answers the first half of the opening question: the sidecars are deciding on almost
 nothing. The second half, the shared table refreshed twice a second, is the herd from two sections
 ago.
@@ -796,17 +787,11 @@ control; the last two use only what each balancer sees. Start with the defaults,
 
 <FleetSim />
 
-In the example program (60 simulated seconds; the widget draws different random numbers, so its
-values differ a little but rank the same), here is the same pool with own-count P2C and peak EWMA,
-side by side:
-
-| Balancers | P2C on own counts | P2C with peak EWMA |
-|---|---|---|
-| 1 | 121 ms | 98 ms |
-| 50 | 986 ms | 390 ms |
-
-What to notice: the gap between one balancer and fifty is the price of the partial view, and latency
-memory recovers most of it. With fifty balancers, peak EWMA sends the slow backend 5.3% of requests,
+The widget draws different random numbers from the example program, so its values differ a little
+but rank the same. In the example program, peak EWMA with fifty balancers is the last row of Part 1's
+table, and with one balancer it reaches 98 ms, better than own-count P2C. The gap between one
+balancer and fifty is the price of the partial view, and latency memory recovers most of it. With
+fifty balancers, peak EWMA sends the slow backend 5.3% of requests,
 close to its fair share of 4.5% (it can finish 33 of the pool's 733 requests a second, and
 33 ÷ 733 ≈ 4.5%).
 
@@ -823,8 +808,10 @@ remembers.
 
 Every rule so far either reads its own thin view or a stale shared one. Google's **Prequal**
 ([NSDI 2024](https://www.usenix.org/conference/nsdi24/presentation/wydrowski)) gets a fresh, whole
-view of a few backends by asking them, and its paper's title is the lesson: "load is not what you
-should balance". It does not balance processor use at all.
+view of a few backends by asking them. Its paper's title is the lesson: "load is not what you
+should balance". By "load" the authors mean how busy each machine's processor is, the number many
+balancers try to even out. Prequal evens out what decides waiting instead: requests in flight and
+recent latency.
 
 It is built for **RPCs** (remote procedure calls): requests from one service to another that the
 calling code makes like a function call. Prequal works in three steps:
@@ -866,16 +853,6 @@ and is hard to beat. With many balancers (sidecars or client libraries), add lat
 (peak EWMA) or probing, since each copy's counts are too thin. Use weights for known capacity
 differences and for slow start, and never "pick the global minimum" from data you did not measure
 yourself a moment ago.
-
-One line to remember each:
-
-- **Round robin:** equal counts, blind to work.
-- **Weighted round robin:** equal shares of a size you told it.
-- **Least loaded:** perfect when live, a stampede when stale.
-- **P2C:** compare two, and nobody gets everyone.
-- **Least request:** fresh but thin.
-- **Peak EWMA:** remembers what the counts forget.
-- **Probing:** ask a few backends directly.
 
 ## Build it yourself
 
@@ -995,8 +972,7 @@ time since: `exp(-(now - at) / 1000)` is 1 right after a sample and about 0.37 o
 (`ALPHA`, faster). `pick_peak_ewma` uses `two`, which returns two different random backend numbers,
 and sends to the one with the lower cost.
 
-`fleet` prints the p99 tables quoted throughout this page (50 balancers: P2C own counts 986 ms, peak
-EWMA 390 ms), and `tiny` prints the toy pool's tables from Part 1. Python and JavaScript print
+`fleet` prints the p99 numbers quoted on this page, and `tiny` prints the toy pool's tables from Part 1. Python and JavaScript print
 identical output.
 
 ## How real systems do it
@@ -1011,8 +987,8 @@ earliest-deadline scheduling described above, plus random and two hashing rules,
 Maglev, that belong to the consistent hashing page. Least request is P2C by default (`choice_count`
 2) and switches to `weight / (in flight + 1) ^ bias` when weights differ. Istio and Envoy Gateway
 are built on Envoy, so these are defaults you inherit when you install them. Envoy's filters around
-the choice (zones, ejection, panic mode) are on the
-[filters page](/traffic/load-balancing-filters/).
+the choice (preferring nearby backends, leaving out failing ones, and a guard for when too many look
+broken) are on the [filters page](/traffic/load-balancing-filters/).
 
 **Linkerd** balances with peak EWMA over P2C and documents its main failure mode. A backend that
 answers 429 Too Many Requests quickly looks fast, so EWMA sends it more traffic, which earns more
@@ -1020,15 +996,16 @@ answers 429 Too Many Requests quickly looks fast, so EWMA sends it more traffic,
 with a penalty, longer if the server sends a `Retry-After` header saying how long to wait
 ([Linkerd docs](https://linkerd.io/docs/tasks/rate-limit-aware-load-balancing/)).
 
-**Google** runs Prequal's probing on YouTube (NSDI 2024). Its paper and Google's subsetting work
-(on the filters page) say the same thing in different words: the hard part is not the formula, it is
+**Google** runs Prequal's probing on YouTube (NSDI 2024). Its paper and Google's work on giving each client a small, stable
+group of backends ([on the filters page](/traffic/load-balancing-filters/#subsetting)) say the same thing in different words: the hard part is not the formula, it is
 what each client can know.
 
 **Dropbox** built Robinhood, its in-house balancing service, around weights instead of in-flight
 counts. Each backend reports its utilisation. A **PID controller** per backend, a feedback loop that
 raises or lowers an output based on the current error, the error added up over time and how fast the
 error is changing, adjusts that backend's weight to push its utilisation towards the average across
-all backends. The weights are then scaled so they add up to a fixed total and pushed to clients
+all backends. Here the "error" is that gap: this backend's utilisation minus the average. A backend
+at 70% busy when the average is 60% has an error of 70 − 60 = +10 points, so its weight goes down. The weights are then scaled so they add up to a fixed total and pushed to clients
 ([Dropbox, 2024](https://dropbox.tech/infrastructure/robinhood-in-house-load-balancing-service)).
 This is signal 4 used carefully: backend reports cover all traffic, and the controller damps them so
 the weights do not swing with every report.
@@ -1039,8 +1016,9 @@ the weights do not swing with every report.
 Every rule that prefers low latency or few requests in flight prefers a backend that fails
 instantly. A process that returns 500 in a millisecond after losing its database connection
 attracts more traffic than its healthy neighbours. Count errors as slow (Linkerd's penalty
-approach) or eject on errors ([the filters page](/traffic/load-balancing-filters/#outlier-ejection)), and never let only successes feed the latency
-estimate.
+approach) or leave out backends that keep failing
+([outlier ejection](/traffic/load-balancing-filters/#outlier-ejection)), and never let only
+successes feed the latency estimate.
 :::
 
 :::caution[New backends get nothing on long-lived connections]
@@ -1075,6 +1053,17 @@ backend gets it. And it fights with **affinity**: when a backend holds a user's 
 cache for some keys, sending that user anywhere else costs a cache miss or a lost session, and
 consistent hashing (coming soon) is the better tool.
 
+Three neighbouring ideas get mixed up with load balancing; now that the picking rules are clear,
+here is where each one stops:
+
+- **Service discovery** keeps the list of backends that exist and where they are; it decides who
+  is in the pool. The balancer decides who gets this request.
+- **Autoscaling** adds or removes backends as traffic changes. It changes how many backends there
+  are; it cannot fix a picking rule that overloads some while others sit idle.
+- **Consistent hashing** sends requests with the same key, such as the same user ID, to the same
+  backend on purpose, trading balance for keeping related data in one place. It has its own page
+  (coming soon).
+
 Skip the clever rules when there are few balancers and similar backends: round robin or P2C least
 request behind one proxy tier is fine for most services. The rules on this page start paying off
 with many balancers, uneven machines or requests whose cost varies a lot.
@@ -1088,13 +1077,17 @@ whiteboard. The strong answer is the one that opens the box.
   P2C over the balancer's own in-flight counts, why P2C instead of the minimum (no herd, no full
   scan), and what changes if there are many balancer copies.
 - **"One backend is slow. What happens?"** Round robin keeps feeding it; least request and EWMA
-  steer away without being told. If it also fails requests, outlier ejection (the filters page)
-  takes it out.
-- **"We added servers and latency did not improve."** Long-lived connections not rebalancing, a
-  zone with too few backends, or a subset that does not include the new servers.
+  steer away without being told. If it also fails requests, the balancer leaves it out of the pool
+  for a while ([outlier ejection](/traffic/load-balancing-filters/#outlier-ejection)).
+- **"We added servers and latency did not improve."** Long-lived connections not rebalancing (see
+  the gotchas above); a data centre whose few backends get all of its local traffic; or clients that
+  each use only a fixed small group of backends that does not include the new ones. The last two are
+  on the [filters page](/traffic/load-balancing-filters/).
 - **"Design the balancing for a service mesh with 2,000 service copies."** Client-side balancing in
-  each sidecar, peak EWMA because each sidecar's counts are thin, plus the filters: subsetting to
-  bound connections, zone awareness with spillover, outlier detection with a panic threshold.
+  each sidecar, peak EWMA because each sidecar's counts are thin, plus the
+  [filters](/traffic/load-balancing-filters/): each sidecar connecting to a small group of backends
+  instead of all 2,000, preferring its own data centre while sending the overflow elsewhere, and
+  leaving out failing backends with a limit on how many.
 
 A strong answer gives a number at least once: the 25% chance that P2C with 8 backends samples a given
 backend, or the Little's law estimate of how many requests each balancer has in flight.
@@ -1152,15 +1145,16 @@ to 20 + 0.3 × 30 = 29 ms after the slow answer.
 
 - The goal is minimum waiting, not equal load. Imbalance comes from requests that differ, servers
   that differ and balancers that each see only part of the traffic.
-- Round robin gives equal counts; a backend three times slower falls behind and its line grows every
-  second. Weights help only for differences known in advance.
-- Least loaded on a shared, periodically refreshed table herds: everyone picks the same backend
-  until the next refresh. Two random choices avoids it, because the best backend wins only when
-  sampled.
-- A balancer's own in-flight counts are fresh but thin: by Little's law, a balancer sending 10
-  requests a second at 20 ms has 0.2 in flight. Behind many balancers least request drifts to random.
-- Peak EWMA (latency estimate × (in flight + 1), up at once, down slowly, fading over time) carries
-  information across time; probing (Prequal) gets fresh whole-traffic signals from a few backends.
+- **Round robin:** equal counts, blind to work; a backend three times slower falls behind and its
+  line grows every second.
+- **Weighted round robin:** equal shares of a size you told it in advance.
+- **Least loaded:** perfect when live, a stampede when the shared table is old.
+- **P2C:** compare two at random, and nobody gets everyone.
+- **Least request:** fresh but thin; by Little's law a balancer sending 10 requests a second at
+  20 ms has 0.2 in flight.
+- **Peak EWMA:** remembers what the counts forget (estimate × (in flight + 1), up at once, down
+  slowly, fading over time).
+- **Probing:** ask a few backends directly.
 - The one sentence to remember: a load balancer is only as good as what each copy of it can see, so
   pick rules that work with a partial, slightly old view.
 

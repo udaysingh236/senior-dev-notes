@@ -99,18 +99,23 @@ second spends 1,000 ÷ 100 = 10 ms on each). So the wait grows by 14 × 10 = 140
 it passes the 250 ms timeout in under two seconds (250 ÷ 140 ≈ 1.8 s). From then on, requests time
 out, the timeouts count as failures, and healthy backends start failing five in a row.
 
-| Backends left | Can finish per second | Must carry | Busy | What happens next |
-|---|---|---|---|---|
-| 7 | 700 | 800 | 800 ÷ 700 ≈ 114% | lines grow, timeouts, one more is ejected |
-| 6 | 600 | 800 | 800 ÷ 600 ≈ 133% | lines grow faster, more are ejected |
-| 5 | 500 | 800 | 800 ÷ 500 = 160% | |
-| 4 | 400 | 800 | 800 ÷ 400 = 200% | |
-| 2 | 200 | 800 | 800 ÷ 200 = 400% | |
-| 0 | 0 | 800 | everything fails | |
+The table repeats that working for every step of the chain. "Each gets" is 800 divided by the
+backends left; "line grows" is that minus the 100 each can finish; the wait grows by 10 ms for each
+extra request; and the last column is 250 ms divided by that growth, counted from an empty line.
 
-The rows for 3 and 1 backends left follow the same pattern and are left out. What to notice: every
-row is over 100%, and every ejection makes the next row worse. Nothing in the
-table can stop by itself. This chain, where each failure causes the next, is called a **cascade**.
+| Backends left | Each gets per second | Busy | Line grows per second | Wait grows per second | Passes 250 ms after |
+|---|---|---|---|---|---|
+| 7 | 800 ÷ 7 ≈ 114 | 114% | 114 − 100 = 14 | 14 × 10 = 140 ms | 250 ÷ 140 ≈ 1.8 s, one more ejected |
+| 6 | 800 ÷ 6 ≈ 133 | 133% | 133 − 100 = 33 | 33 × 10 = 330 ms | 250 ÷ 330 ≈ 0.8 s, one more ejected |
+| 5 | 800 ÷ 5 = 160 | 160% | 160 − 100 = 60 | 60 × 10 = 600 ms | 250 ÷ 600 ≈ 0.4 s, one more ejected |
+| 4 | 800 ÷ 4 = 200 | 200% | 200 − 100 = 100 | 100 × 10 = 1,000 ms | 250 ÷ 1,000 = 0.25 s, one more ejected |
+| 3 | 800 ÷ 3 ≈ 267 | 267% | 267 − 100 = 167 | 167 × 10 = 1,670 ms | 250 ÷ 1,670 ≈ 0.15 s, one more ejected |
+| 2 | 800 ÷ 2 = 400 | 400% | 400 − 100 = 300 | 300 × 10 = 3,000 ms | 250 ÷ 3,000 ≈ 0.08 s, one more ejected |
+| 1 | 800 ÷ 1 = 800 | 800% | 800 − 100 = 700 | 700 × 10 = 7,000 ms | 250 ÷ 7,000 ≈ 0.04 s, the last one ejected |
+| 0 | nothing left | | | | every request fails at once |
+
+What to notice: every row is over 100%, and every ejection makes the next row worse and faster.
+Nothing in the table can stop by itself. This chain, where each failure causes the next, is called a **cascade**.
 The rule that removes one bad backend safely turns a capacity problem into a total outage.
 
 :::caution[One thing beginners often confuse]
@@ -120,23 +125,36 @@ traffic to the others. It helps when the others have room and hurts when they do
 
 ### Two guards: a cap and panic mode
 
-The fix is not to stop ejecting. It is to limit how much of the pool ejection may remove. Here is the
-same bad deploy, three of ten broken at 80% traffic, with three settings side by side. The results
-come from the simulation further down this page.
-
-| Setting | What gets ejected | What happens while the deploy lasts | After the deploy ends |
-|---|---|---|---|
-| No cap, no panic mode | the 3 broken, then the healthy, one by one | the cascade: in the end every request fails | the outage continues: each backend that comes back gets the whole load alone and is ejected again |
-| Cap at 10% of the pool | at most 1 | 2 broken backends stay in and fail their requests, so about one request in three fails; no cascade | recovers at once |
-| Panic mode below 50% | until fewer than half are left, then the balancer sends to all ten again | about half the requests succeed instead of none | recovers |
+The fix is not to stop ejecting. It is to limit how much of the pool ejection may remove. There are
+two guards.
 
 **A cap** says "never eject more than this share of the pool". With 10 backends and a 10% cap, that is
-10 × 0.10 = 1 backend at most. The two other broken backends stay in, so some requests fail, but the
-seven healthy backends never have to carry the whole load.
+10 × 0.10 = 1 backend at most.
 
 **Panic mode** says "if too few backends are left, stop trusting the filter and send to all of them".
 If half the pool looks broken at the same moment, the measurement is more likely wrong than half the
 machines, and some requests failing beats all of them failing.
+
+Here is the same bad deploy, three of ten broken at 80% traffic, with each setting. The numbers come
+from running the simulation further down this page for the 18 seconds of the deploy, after the first
+ejections; five different random seeds gave the same results to within two points.
+
+| Setting | Backends in use while the deploy lasts | Requests that succeed during the deploy | After the deploy ends |
+|---|---|---|---|
+| No cap, no panic mode | fewer and fewer, then none | about 2% | still about 1%: the outage continues |
+| Cap at 10% | 9: the 2 broken ones not ejected, and the 7 healthy | about 65% | 100% |
+| Panic mode below 50% | all 10, broken or not, most of the time | about 59% | 98 to 100% |
+
+Why not more? With the cap, 2 of the 9 backends in use are broken, so an even spread would send them
+2 ÷ 9 ≈ 22% of requests. But a broken backend fails in 1 ms, so it almost never has a request in
+flight, and the balancer's "less busy of two random" rule picks it whenever it is one of the two. In
+the simulation the 2 broken backends got about 35% of all requests, and those all failed, which
+leaves 100% − 35% = 65% that succeed.
+
+Panic mode is lower for the same reason. It sends to all 10, so an even spread would give the 3 broken
+ones 3 ÷ 10 = 30% and 70% would succeed. Because they look idle, they got about 40%, which leaves
+100% − 40% ≈ 60%. Either way the healthy backends stop carrying the whole load: the cap stops the
+cascade before it starts, and panic mode cuts it off once half the pool is gone.
 
 ### Zones: stay close, but not too close
 
@@ -170,7 +188,7 @@ removed.
 
 ## The building blocks
 
-The story used five ideas in plain words. Here each one gets its precise version.
+The story used four ideas that need a precise version. Panic mode, the fifth, was explained in the story, and Part 2 gives its worked example.
 
 ### Health checks
 
@@ -184,7 +202,7 @@ real request finds out the hard way.
 
 **The technical version.** Checks are **active** (the balancer sends test requests) or **passive** (the
 balancer watches real responses for errors). Outlier ejection is a passive check. The
-[comparison page](/traffic/proxy-lb-gateway/) covers both, and the health checks page (coming soon)
+[Reverse Proxy vs Load Balancer vs API Gateway page](/traffic/proxy-lb-gateway/) covers both, and the health checks page (coming soon)
 covers how to design them.
 
 ### Outlier ejection and the cascade
@@ -202,22 +220,6 @@ traffic. Something has to take it out of the choice.
 each ejection raises the load on the remaining backends, which pushes more of them past the
 [timeout](/resilience/timeouts/), the longest a caller will wait, and gets them ejected. Ejection
 protects against one bad backend and amplifies a capacity problem into an outage.
-
-### Panic mode
-
-**What it is.** **Panic mode** means: when too few backends are left in the pool, ignore the filter and
-send to all of them, ejected or not.
-
-**Why it exists.** A filter that removes most of the pool has stopped measuring backends and started
-measuring something they all share, such as a broken database or a broken check.
-
-**Example.** With a threshold of 50% and 10 backends: if 6 are ejected or failing their checks, 4 of 10
-are left, which is 40%, below 50%, so the balancer sends to all 10 again.
-
-**The technical version.** Envoy, the proxy used under Istio and many other systems, uses 50% as its
-default
-([Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/panic_threshold),
-as of December 2026). Part 2 shows where the threshold sits among the other filters.
 
 ### Regions and zones
 
@@ -246,9 +248,9 @@ can travel over it without setting up a new one each time.
 **Why it costs something.** Each open connection holds memory for data in transit on both ends, and
 with HTTPS each needs its own encryption set-up, the [TLS](/networking/tls/) handshake, when it opens.
 
-**Example.** 300 clients each connected to 300 backends need 300 × 300 = 90,000 connections. If every
-client also health-checks every backend every 5 seconds, the backends receive 90,000 ÷ 5 = 18,000
-checks a second between them, which is 18,000 ÷ 300 = 60 checks a second for each backend.
+**Example.** Part 1's 90,000 connections each carry health checks too. If every client checks every
+backend every 5 seconds, the backends receive 90,000 ÷ 5 = 18,000 checks a second between them, which
+is 18,000 ÷ 300 = 60 checks a second for each backend.
 
 **The technical version.** A pool where every client connects to every backend is called a **full
 mesh**. Its cost grows with clients × backends, so doubling both multiplies it by four.
@@ -267,12 +269,10 @@ mesh**. Its cost grows with clients × backends, so doubling both multiplies it 
 
 ## Going deeper
 
-Each filter on this page is a sensible local rule: leave out what is broken, stay nearby, connect to
-fewer. Each one also moves load onto whatever remains, and none of them knows how much the remaining
-backends can take. So the real question is not "should I filter?" but "how much may this filter
-remove, and how does it notice when it is wrong?". Part 2 answers that for each filter: the exact
-rule, its default numbers in real proxies, and the guard that keeps it from turning a small failure
-into a large one.
+Each filter is a sensible local rule, and none of them knows how much the remaining backends can
+take. So the real question is not "should I filter?" but "how much may this filter remove, and how
+does it notice when it is wrong?". Part 2 answers that for each filter: the exact rule, its defaults
+in a real proxy, and its guard.
 
 ## The obvious fix, and why it breaks
 
@@ -288,15 +288,6 @@ This is the same mistake as the cascade, from the other side: the filter measure
 backends share and treated it as a fault in each one. Two rules come out of it. Check only what the
 process itself controls (is it running, can it answer). And keep a panic threshold, so that "everyone
 is unhealthy" is treated as a broken check, not as a broken pool.
-
-Three neighbouring ideas get mixed up with these filters:
-
-- **Health checks** test backends on a schedule; **outlier ejection** watches real traffic. Both feed
-  the same "who is in the pool" decision.
-- A **[circuit breaker](/resilience/circuit-breakers/)** is the caller deciding to stop calling a whole
-  dependency for a while. Ejection removes one backend from a pool and keeps calling the rest.
-- **Service discovery** decides which backends exist. Filters decide which of those this request may
-  use.
 
 ## How it works, piece by piece
 
@@ -314,14 +305,14 @@ Here they all are before we look at any one:
 | 5 | Subset | backends outside this client's group | an even, stable way to choose it |
 | 6 | Pick | all but one: the picking rule from the load balancing page | |
 
-We take them in the order they run, which is also the order of how much damage each can do.
+### Decoding Envoy's settings
 
-### Outlier ejection
-
-Start from a config you may meet. This is Envoy's outlier detection block, with each field set to its
-default value
-([Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/cluster/v3/outlier_detection.proto),
-as of December 2026):
+Before the filters one by one, here is a config you may meet. Envoy, the proxy under Istio and Envoy
+Gateway, configures three of the filters per pool of backends. Every value below is Envoy's default
+(as of December 2026), so this is what you get if you set nothing
+([outlier detection](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/cluster/v3/outlier_detection.proto),
+[panic threshold](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/panic_threshold),
+[zone-aware routing](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/load_balancing_policies/common/v3/common.proto)):
 
 ```yaml
 outlier_detection:
@@ -330,25 +321,30 @@ outlier_detection:
   base_ejection_time: 30s
   max_ejection_time: 300s
   max_ejection_percent: 10
+common_lb_config:
+  healthy_panic_threshold: { value: 50 }
+  zone_aware_lb_config:
+    min_cluster_size: 6
 ```
 
-| Field | What it means |
-|---|---|
-| `consecutive_5xx: 5` | A backend that returns 5 server errors (or failed connections) in a row is an outlier |
-| `interval: 10s` | How often Envoy reviews its backends; at each review it can eject new outliers and return backends whose time is up |
-| `base_ejection_time: 30s` | How long an ejection lasts, multiplied by how many times this backend has been ejected |
-| `max_ejection_time: 300s` | The longest any ejection can last |
-| `max_ejection_percent: 10` | Never eject more than 10% of the pool at once; Envoy always allows at least one |
+| Field | What it means | Section |
+|---|---|---|
+| `consecutive_5xx: 5` | A backend that returns 5 server errors (or failed connections) in a row is an outlier | Outlier ejection |
+| `interval: 10s` | How often Envoy reviews its backends; at each review it can eject new outliers and return backends whose time is up | Outlier ejection |
+| `base_ejection_time: 30s` | How long an ejection lasts, multiplied by how many times this backend has been ejected | Outlier ejection |
+| `max_ejection_time: 300s` | The longest any ejection can last | Outlier ejection |
+| `max_ejection_percent: 10` | Never eject more than 10% of the pool at once; Envoy always allows at least one | Outlier ejection |
+| `healthy_panic_threshold: 50` | If fewer than 50% of the backends are healthy, send to all of them | Panic mode |
+| `min_cluster_size: 6` | Turn zone-aware routing off for pools of fewer than 6 backends | Zones and locality |
+
+The sections below refer to this table instead of repeating it.
+
+### Outlier ejection
 
 **Worked example of the growing ejection time.** A backend ejected for the first time stays out
 1 × 30 = 30 s. The third time, 3 × 30 = 90 s. The twelfth time it would be 12 × 30 = 360 s, but the
 maximum of 300 s caps it. The growth stops a backend that keeps failing from bouncing in and out every
 30 s, and the maximum stops it from being out for an hour.
-
-**Why fast failure needs this filter.** On the load balancing page, the best picking rules prefer
-backends with few requests in flight and short response times. A backend that has lost its database
-connection and returns 500 in 1 ms has both. Every in-flight or latency-based rule sends it more
-traffic than its healthy neighbours, until ejection takes it out.
 
 **Why the cap is 10%.** Scenario 3 in Part 1 showed that ejecting 30% of a pool running at 80% overloads
 the rest. The cap makes ejection safe by design: removing 10% of a pool at 80% leaves 90% of the
@@ -366,11 +362,9 @@ answers into failures.
 
 ### Panic mode
 
-Panic mode sits right after ejection and health checks. Envoy's threshold is set with
-`healthy_panic_threshold` and is 50% by default
-([Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/panic_threshold)).
-
-Here is the same ten-backend pool with the threshold at 50%, counting healthy backends as more of them
+Panic mode sits right after ejection and health checks. Part 1 gave its reason: when half the
+pool looks broken, the check is more likely broken than the machines. Here is the same ten-backend pool with Envoy's
+default threshold from the settings table, counting healthy backends as more of them
 are ejected or fail their checks:
 
 | Healthy backends | Share of the pool | Below 50%? | Where the balancer sends |
@@ -391,9 +385,9 @@ panic threshold.
 
 <EjectSim />
 
-Notice two things in the sim. First, the cascade outlives its cause: when the bad deploy ends, each
-host that comes back gets the whole load alone and is ejected again. Second, while the bad hosts are
-in the pool they attract traffic, because a host that fails in 1 ms always has nothing in flight.
+Notice in the sim that while the bad hosts are in the pool they attract traffic, because a host that
+fails in 1 ms always has nothing in flight: the reason the cap and panic rows in Part 1 succeed less
+often than an even spread would suggest.
 
 **To remember:** if a filter removes half the pool, it is measuring something shared, not the
 backends.
@@ -417,7 +411,8 @@ zone sends 50% of the traffic.
 
 1. Zone A has 3 ÷ 10 = 30% of the backends but 50% of the callers.
 2. So Envoy keeps 30 ÷ 50 = 60% of zone A's requests local. That is 0.6 × 50 = 30 percentage points of
-   all traffic, shared by 3 backends: 30 ÷ 3 = 10 points each.
+   all traffic (a percentage point is one percent of all the traffic, so 30 points means 30% of
+   everything, not 30% of zone A's share), shared by 3 backends: 30 ÷ 3 = 10 points each.
 3. The other 40% of zone A's requests, 0.4 × 50 = 20 points, **spill** to zone B.
 4. Zone B has 70% of the backends and only 50% of the callers, more than its share, so it keeps all of
    its own 50 points local. With the 20 spilled from A it carries 50 + 20 = 70 points over 7 backends:
@@ -440,9 +435,8 @@ Same input, two settings, side by side:
 What to notice: spillover costs 20% of the traffic crossing zones, and buys an even load. Staying local
 puts 16.7 ÷ 10 ≈ 1.67 times the even load, 67% more, on each zone A backend.
 
-Envoy turns zone-aware routing off below 6 backends (`min_cluster_size`), where one backend failing
-would swing the shares too far
-([Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/load_balancing_policies/common/v3/common.proto)).
+In small pools Envoy turns this off (`min_cluster_size` in the settings table), because there one
+backend failing would swing the shares too far.
 Kubernetes, the most widely used system for running programs across many machines, gained a similar
 preference for its **Services** (its stable addresses for a group of copies) with
 `trafficDistribution: PreferClose`. The proposal behind it says the trap out loud: backends in the
@@ -456,13 +450,11 @@ preferred zone can become overloaded when zones are uneven
 **What it is.** A **subset** is the small group of backends one client is allowed to use, such as 10
 out of 300.
 
-**Why it exists.** The full mesh from Part 1 grows with clients × backends. With subsets of 10, 300
-clients need 300 × 10 = 3,000 connections instead of 90,000, and each backend has about 10 clients, so
-it sees about 10 ÷ 5 = 2 health checks a second instead of 60.
+**Why it exists.** It cuts the full mesh from 90,000 connections to 3,000, and the health checks each
+backend receives from 60 a second to about 10 ÷ 5 = 2, since it now has about 10 clients.
 
-**Example.** The even answer is that every backend has the same number of clients: 300 clients × 10
-connections each = 3,000 connections, spread over 300 backends, is 3,000 ÷ 300 = 10 clients per
-backend. The question is how to choose each client's 10 so that it comes out that way.
+**Example.** The even answer is 3,000 connections spread over 300 backends, 3,000 ÷ 300 = 10 clients
+per backend. The question is how to choose each client's 10 so that it comes out that way.
 
 **The technical version.** Both common methods use a hash, so it comes first.
 
@@ -493,8 +485,18 @@ backends each.
   <Subsets />
 </Figure>
 
-Deterministic subsetting has a cost that only shows when the pool changes. Remove one backend and the
-round size changes, every round reshuffles, and most clients get a new subset. Rendezvous hashing only
+Deterministic subsetting has a cost that only shows when the pool changes. Remove one backend and
+two things change at once:
+
+1. **The round size.** A round had 300 ÷ 10 = 30 slices. With 299 backends, 299 ÷ 10 = 29.9, and only
+   whole slices of 10 can be dealt, so a round now has 29 slices. Rounds now hold 29 clients instead of
+   30, so client 29, which was the last client of round 0, becomes the first client of round 1, and
+   almost every client after it lands in a different round or a different slice.
+2. **The shuffle.** Even a client that stays in the same round gets a different deal: the seed is the
+   same, but the list being shuffled now has 299 backends instead of 300, so the shuffled order comes
+   out completely different.
+
+So nearly every client gets a new subset. Rendezvous hashing only
 touches the clients that had the removed backend: client 7, for example, loses backend 0, keeps the
 other nine, and adds backend 123, its next-highest score.
 
@@ -526,27 +528,10 @@ themselves hold steady.
 
 ## Putting the filters together
 
-Now that each filter is understood, here they are next to each other:
-
-| Filter | Needs to know | Default worth knowing | Danger without its guard |
-|---|---|---|---|
-| Outlier ejection | errors per backend | Envoy: 5 errors in a row, 30 s, at most 10% ejected | cascade |
-| Panic mode | share of the pool still healthy | Envoy: below 50%, use all | a broken check empties the pool |
-| Zone preference | the zone of every caller and backend | Envoy: off below 6 backends; AWS NLB: cross-zone off by default | a small zone overloads |
-| Subsetting | a client number and the backend list | (set per system; Google used deterministic, now Rocksteady) | uneven load or reconnect storms |
-
-How to choose: turn on outlier ejection with a cap, and keep a panic threshold, in every system; they
+Part 1's side-by-side table already compares the four filters. How to choose: turn on outlier ejection with a cap, and keep a panic threshold, in every system; they
 cost almost nothing. Add zone preference only with spillover, so that a zone with few backends cannot overload. Add subsetting
 when connections or health checks, not requests, start to cost real money, usually in the hundreds of
 clients and backends.
-
-One line to remember each:
-
-- **Ejection:** moves load, never removes it.
-- **Cap:** eject only what the rest can carry.
-- **Panic mode:** half the pool broken means the check is broken.
-- **Zones:** local in proportion to local capacity.
-- **Subsets:** balanced or stable; choose a method that gives both.
 
 ## Build it yourself
 
@@ -605,10 +590,9 @@ every subset, and counts the connections that are new.
 
 ## How real systems do it
 
-**Envoy** (as of December 2026) runs all four filters: outlier detection (5 consecutive errors, 30 s
-base ejection growing with each ejection up to 300 s, at most 10% ejected), the 50% panic threshold,
-and zone-aware routing (off below 6 backends). Istio and Envoy Gateway are built on Envoy, so these
-are defaults you inherit when you install them.
+**Envoy** runs ejection, panic mode and zone-aware routing with the defaults in the settings table
+above. Istio and Envoy Gateway are built on Envoy, so these are defaults you inherit when you install
+them. AWS load balancers and Kubernetes Services are covered in the zones section.
 
 **nginx** has a simpler passive check per server: `max_fails` failed attempts within `fail_timeout`
 mark the server unavailable for `fail_timeout`, by default 1 failure and 10 s
@@ -616,23 +600,10 @@ mark the server unavailable for `fail_timeout`, by default 1 failure and 10 s
 There is no cap in that rule, so with a low `max_fails` a burst of errors can mark many servers down
 at once.
 
-**AWS** load balancers keep a node per zone; NLB cross-zone balancing is off by default and ALB's is
-on, which decides whether an uneven zone overloads its backends.
-
-**Kubernetes** Services can prefer nearby backends with `trafficDistribution: PreferClose`, with the
-overload caveat written into the proposal.
-
 **Google** replaced deterministic subsetting with Rocksteady across its RPC stack (2022), because
 churn on pool changes mattered more than perfect balance.
 
 ## Gotchas and war stories
-
-:::danger[A health check that tests your dependencies takes down the whole pool]
-If `/healthz` checks the database and the database stalls, every backend fails its check at the same
-moment, and the balancer removes all of them. Check only what the process itself controls, and keep a
-panic threshold so that "everyone is unhealthy" is treated as a broken check. The health checks page
-(coming soon) covers check design.
-:::
 
 :::caution[The cascade outlives its cause]
 Fixing the bad deploy does not end a cascade. Each backend that returns from ejection meets the whole
@@ -649,8 +620,16 @@ moves the extra load to other zones.
 ## Trade-offs and when not to use it
 
 Every filter needs data: ejection needs per-backend error counts, zones need the zone of every caller
-and backend from service discovery, subsets need a stable client number. And every filter concentrates
-load on the rest, which is why each one needs its guard.
+and backend, subsets need a stable client number.
+
+Three neighbouring ideas get mixed up with these filters:
+
+- **Health checks** test backends on a schedule; **outlier ejection** watches real traffic. Both feed
+  the same "who is in the pool" decision.
+- A **[circuit breaker](/resilience/circuit-breakers/)** is the caller deciding to stop calling a whole
+  dependency for a while. Ejection removes one backend from a pool and keeps calling the rest.
+- **Service discovery** decides which backends exist. Filters decide which of those this request may
+  use.
 
 Skip zone preference when cross-zone cost and latency do not matter to you, or when zones are small:
 an even spread is simpler and safer. Skip subsetting until connection count or health checks hurt; a
@@ -665,8 +644,6 @@ work across data centres?".
 - **"A third of the backends start returning 500s. Walk me through it."** Ejection removes them, the
   rest take their load; check whether the rest have room (utilisation after ejection), and explain the
   cap and panic mode.
-- **"Should the health check test the database?"** No: a shared dependency failing would fail every
-  check at once. Check the process; let the picking rule and timeouts deal with slow dependencies.
 - **"We run in three zones. How do you route?"** Prefer local in proportion to local capacity, spill
   the rest, and turn locality off when a zone is too small.
 - **"2,000 clients and 2,000 backends: what breaks?"** The full mesh: 2,000 × 2,000 = 4 million
@@ -682,9 +659,8 @@ ejection, or the connection count before and after subsetting.
 
 Ten backends of 100 each can do 1,000 requests a second, so 75% load is 750. With two ejected, eight
 backends carry 750 with 800 of capacity: 750 ÷ 800 ≈ 94%, slow but stable, so no cascade. With three
-ejected, seven would carry 750 with 700: 750 ÷ 700 ≈ 107%, and the cascade starts. A 10% cap ejects
-only one; the others keep receiving traffic, and because they fail fast they attract more than their
-share, so the error rate is high while the deploy lasts, but there is no cascade.
+ejected, seven would carry 750 with 700: 750 ÷ 700 ≈ 107%, and the cascade starts. A 10% cap would
+eject only one and stop the cascade, at the price of errors from the broken backends left in.
 
 </details>
 
@@ -719,14 +695,13 @@ backend, at the cost of uneven client counts.
 
 - Filters run before the pick: health and ejection, panic mode, zone preference, subsets. Every one
   moves load onto the backends that remain.
-- Ejection without a cap cascades: three of ten ejected at 80% traffic puts the other seven at 114%,
-  and they fail in turn. Envoy caps ejection at 10% of the pool by default.
-- Panic mode treats "half the pool is down" as a broken check and sends to everyone; Envoy's default is
-  50%.
-- Zone preference must keep local traffic in proportion to local backends and spill the rest;
-  otherwise a small zone overloads.
-- Subsets cut connections from clients × backends to clients × k; deterministic subsets are even but
-  churn on every change, rendezvous subsets are stable but uneven.
+- **Ejection:** moves load, never removes it. Three of ten ejected at 80% traffic puts the other seven
+  at 114%, and they fail in turn.
+- **Cap:** eject only what the rest can carry.
+- **Panic mode:** half the pool broken means the check is broken.
+- **Zones:** local in proportion to local capacity, and spill the rest.
+- **Subsets:** cut connections from clients × backends to clients × k; deterministic is even but
+  churns, rendezvous is stable but uneven, so choose a method that gives both.
 - The one sentence to remember: a filter that removes backends never removes their traffic, so give
   every filter a limit.
 
