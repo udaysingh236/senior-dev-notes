@@ -1,0 +1,827 @@
+---
+title: Designing Database Indexes
+description: How to design an index for the queries you actually run, explained with a toy index of 12 orders and then a real table of 5 million. Column order in composite indexes and the leftmost prefix rule, skip scan, avoiding a sort, covering indexes and the visibility map, conditions an index cannot use, and expression and partial indexes.
+tagline: Why an index helps one query and does nothing for one that looks almost the same, and how to design indexes that fit your queries.
+difficulty: intermediate
+track: databases
+prerequisites: [database-indexing, acid-and-isolation-levels]
+next: [query-optimization, n-plus-one-queries, b-trees-vs-lsm-trees]
+lastReviewed: 2026-12-07
+sidebar:
+  order: 3.5
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Figure from '../../../components/Figure.astro';
+import NextTopics from '../../../components/NextTopics.astro';
+import MentalModel from '../../../components/diagrams/database-indexing-design/MentalModel.astro';
+import Composite from '../../../components/diagrams/database-indexing-design/Composite.astro';
+import IndexOnly from '../../../components/diagrams/database-indexing-design/IndexOnly.astro';
+
+## The question
+
+Your `orders` table has an index on `country` and another on `created_at`, yet "India's orders in
+June" still reads thousands of pages. Your `customers` table has an index on `email`, yet
+`WHERE lower(email) = 'user4242@example.com'` reads the whole table. The indexes exist. Why does an
+index help one query and do nothing for a query that looks almost the same?
+
+The short answer: an index is a list kept in one sorted order, and it helps a query only when the
+rows that query wants sit together in that order, in one short run the database can jump to. Index
+the wrong columns, put them in the wrong order, or change the column inside the query, and the
+wanted rows are scattered or impossible to find, so the database reads far more than it returns.
+Designing an index means starting from the query and choosing the sorted order that turns its answer
+into one short run, ideally one that also holds every column the query returns.
+
+This page builds on [Database Indexing](/databases/database-indexing/), which explains pages, the
+B-tree, seeks, the four ways a database reads a table, and why the cost of a query is the pages it
+reads. Here we use all of that to design indexes for real queries.
+
+## The idea in plain words
+
+### The picture: a phone directory
+
+A printed phone directory is sorted by surname, and within each surname by first name. With it you
+can find "Sharma, Priya" in a moment: jump to the Sharmas, then to Priya. You can find every Sharma
+in a moment too: they are all on one or two pages. But finding everyone called Priya means reading
+the whole directory, because the Priyas are spread under every surname.
+
+Each part of the picture is a real design question:
+
+| In the directory | In the database |
+|---|---|
+| Sorted by surname, then first name | A **composite index** on `(surname, first_name)`: sorted by the first column, then the second |
+| Finding "Sharma, Priya" or all Sharmas | A query on the leading column, or on both: one short run |
+| Finding every Priya | A query on the second column alone: the rows are spread through every group |
+| The phone number printed next to each name | A **covering index**: it holds what the query returns, so nothing else needs to be read |
+| Looking up a name while ignoring capitals, when the directory sorts capitals first | A condition that changes the column (`lower(email)`): the directory is not sorted that way |
+| Looking up everyone whose name ends in "-kar" | A `LIKE '%kar'` pattern: there is no known start to jump to |
+| A separate directory of only doctors | A **partial index**: only the rows a frequent query wants |
+
+The picture stops working in one place. A phone directory never changes until next year's edition;
+a database index is updated on every write, so each index you design is also a cost you pay on every
+insert.
+
+### One small setup: 12 orders, one index
+
+A toy `orders` table holds 12 orders: one from each of three countries (India `IN`, the UK `UK` and
+the US `US`) on each of four days, 1 to 4 June. The rows were stored in the order they came in, three
+to a page, so page P1 holds the three orders of 1 June, P2 those of 2 June, and so on to P4.
+
+An index on `(country, created_at)` holds the same 12 orders sorted by country, then by day:
+
+`IN 1, IN 2, IN 3, IN 4, UK 1, UK 2, UK 3, UK 4, US 1, US 2, US 3, US 4`
+
+Each entry also holds its row's address, so `IN 2` says "page P2". Now four queries, each a little
+harder for this index.
+
+**Scenario 1: India, 2 to 3 June.** The database seeks to the first entry at or after `IN 2`, then
+reads forward:
+
+| Step | Entry read | Wanted? | What it does |
+|---|---|---|---|
+| 1 | `IN 2` | yes | keep it |
+| 2 | `IN 3` | yes | keep it |
+| 3 | `IN 4` | no | past 3 June: stop |
+
+Three entries read, two kept. The wanted rows formed one short run.
+
+**Scenario 2: 2 to 3 June, any country, on the same index.** The wanted entries are `IN 2, IN 3`,
+`UK 2, UK 3` and `US 2, US 3`: one pair inside each country's group. There is no single place to
+start reading. The database reads all 12 entries and keeps 6, or does not use this index at all.
+
+**Scenario 3: India, 2 to 3 June, on an index in the other order, `(created_at, country)`.** That
+index is sorted by day first:
+
+`1 IN, 1 UK, 1 US, 2 IN, 2 UK, 2 US, 3 IN, 3 UK, 3 US, 4 IN, 4 UK, 4 US`
+
+| Step | Entry read | Wanted? |
+|---|---|---|
+| 1 | `2 IN` | yes |
+| 2 | `2 UK` | no, thrown away |
+| 3 | `2 US` | no, thrown away |
+| 4 | `3 IN` | yes |
+| 5 | `3 UK` | no, thrown away |
+| 6 | `3 US` | no, thrown away |
+| 7 | `4 IN` | past 3 June: stop |
+
+Seven entries read, two kept. The days form one run, but the countries are mixed inside it.
+
+**Scenario 4: India, 2 to 3 June, and the query also returns `amount`.** Back to the
+`(country, created_at)` index. It found `IN 2 → P2` and `IN 3 → P3` in scenario 1, but it does not
+hold the amounts, so the database must also read table pages P2 and P3. If the index stored the
+amount in each entry as well, those two table reads would disappear.
+
+Here are scenarios 1 and 3 side by side, the same query on two column orders:
+
+| | `(country, created_at)` | `(created_at, country)` |
+|---|---|---|
+| Where the seek lands | `IN 2` | `2 IN` |
+| Entries read | 3 | 7 |
+| Entries thrown away | 0 (plus the one that says stop) | 4 (plus the one that says stop) |
+
+What to notice: same data, same query, same columns. Only the order of the columns changed, and the
+work more than doubled. On the real table of 5 million orders the gap is 17 times.
+
+<Figure caption="The toy index read for three queries. With country first, India on 2 and 3 June is one short run. The same index has no single place to start for 2 and 3 June in every country. With the day first, the two days are one run, but the countries are mixed inside it, so most entries read are thrown away.">
+  <MentalModel />
+</Figure>
+
+The top strip is scenario 1, the middle one scenario 2, the bottom one scenario 3. Green entries are
+the answer; amber ones were read and thrown away.
+
+**One thing beginners often confuse.** An index on `(country, created_at)` is not an index on
+`country` plus an index on `created_at`. It is one list sorted one way, and it serves only the
+queries whose wanted rows sit together in that order.
+
+In one sentence: design each index so that the rows a query wants form one short run of its sorted
+entries.
+
+## The building blocks
+
+Four ideas carry the rest of the page. Each gets a plain sentence, the reason it exists, a small
+example, and then its precise version.
+
+### A composite index
+
+**What it is.** A **composite index** (or multicolumn index) is one index on several columns, sorted
+by the first column, then by the second among rows with the same first value, and so on.
+
+**Why it exists.** Most real queries filter on more than one column, or filter on one and sort on
+another. A composite index can keep exactly the rows such a query wants next to each other.
+
+**Example.** The toy index on `(country, created_at)` keeps India's four orders together, sorted by
+day, so "India, 2 to 3 June" is two neighbouring entries.
+
+**The precise version.** In SQL: `CREATE INDEX orders_country_created_idx ON orders (country,
+created_at)`. The order of the columns in the parentheses is the sort order. PostgreSQL allows up to
+32 columns in one index; in practice two or three is typical.
+
+### The leftmost prefix rule
+
+**What it is.** The **leftmost prefix rule** says an index on `(a, b, c)` can seek on conditions on
+`a`, on `a` and `b`, or on all three, but not on `b` or `c` alone.
+
+**Why it exists.** It is not a rule anyone chose; it follows from the sort order. Entries are grouped
+by `a` first, so the values of `b` are repeated in every `a` group, and there is no single place
+where all rows with a given `b` start.
+
+**Example.** On the toy `(country, created_at)` index, "India" and "India, 2 to 3 June" each start at
+one place (scenario 1). "2 to 3 June" alone has three places, one per country (scenario 2).
+
+**The precise version.** The MySQL manual states it for all multiple-column B-tree indexes
+([MySQL 8.4 manual](https://dev.mysql.com/doc/refman/8.4/en/multiple-column-indexes.html)), and
+PostgreSQL behaves the same way. Part 2 shows how newer versions soften it with a skip scan.
+
+### A covering index
+
+**What it is.** A **covering index** for a query is an index that holds every column the query needs,
+so the database can answer from the index and never read the table.
+
+**Why it exists.** In most plans the table pages are the expensive part: on the parent page, the
+bitmap scan for 1% of customers read 38,004 table pages and 59 index pages. Skip the table and that
+cost disappears.
+
+**Example.** Scenario 4: the query wants `amount` as well. An index that stores the amount next to
+each `(country, created_at)` entry answers it in 3 index entries and 0 table pages.
+
+**The precise version.** When the database answers from the index alone, PostgreSQL calls the plan an
+**Index Only Scan** and MySQL's `EXPLAIN` says `Using index`. PostgreSQL has a catch here, which Part
+2 explains: for each entry, it must still check that the row is one your query is allowed to see,
+because another query may be changing that row at the same moment.
+
+### A condition the index can use
+
+**What it is.** A condition the database can turn into a seek is called **sargable**, from "search
+argument": the bare indexed column compared with a value.
+
+**Why it matters.** The index is sorted by the column's values. If the query changes the column
+before comparing it, the database would need the index sorted by the changed values, which it does
+not have, so it falls back to reading everything.
+
+**Example.** A tiny index on `email` holds four entries, sorted the way the database compares text
+byte by byte, where capital letters come before small ones:
+
+`Asha@x.com, Chen@x.com, bob@x.com, dev@x.com`
+
+`email = 'Chen@x.com'` seeks straight to the second entry. `lower(email) = 'chen@x.com'` cannot: the
+index holds `Chen@x.com`, sorted among capitals, and nothing tells the database where `chen@x.com`
+would sort. The only way is to compute `lower()` for every entry, which means reading them all.
+
+**The precise version.** The sargable forms are the bare indexed column with `=`, `<`, `>`,
+`BETWEEN`, `IN`, and `LIKE 'prefix%'`. Anything that wraps the column in a function or a type
+conversion hides it from the index. Part 2 shows the common traps and two kinds of index that fix
+them.
+
+:::tip[If you stop here]
+- An index is one sorted list. It helps a query when the rows the query wants form one short run of
+  that list.
+- In a composite index, the column order is the design: put the columns compared with `=` first, then
+  the one column with a range or a sort.
+- An index on `(a, b)` does not help a query on `b` alone (the leftmost prefix rule).
+- An index that also holds the columns a query returns lets the database skip the table.
+- A condition that changes the column, such as `lower(email)` or `created_at::date`, cannot use a
+  plain index on that column.
+:::
+
+## Going deeper
+
+Part 1 used 12 entries. On our real table of 5,000,000 orders, the same index on
+`(country, created_at)` answers "India in June" in 96 pages and "June, any country" in 19,161. A
+covering index answered a query in 8.9 ms one minute and 138 ms the next, with no change to the
+query, the index or the amount of data. And `created_at::date = '2024-03-01'` read a whole table
+while a range on the same column read 19 pages. What exactly decides each of these, and how do you
+design for it?
+
+Every number here comes from the same PostgreSQL 16 table as the parent page: `orders`, 5,000,000
+rows, 58 rows to an 8 KB page, 86,168 pages, inserted in time order through 2025, with
+`customer_id` given out at random. We counted pages with `EXPLAIN (ANALYZE, BUFFERS)`, as on the
+parent page
+([scripts and output](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/database-indexing/postgres)).
+
+## The obvious fix, and why it breaks
+
+The obvious fix for "India's orders in June is slow" is to index both columns, one index each. The
+parent page's [obvious fix section](/databases/database-indexing/#the-obvious-fix-and-why-it-breaks)
+explains why two single-column indexes are not one two-column index. In numbers: an index on
+`country` finds about 278,000 Indian orders and one on `created_at` finds 432,000 June orders, while
+the answer is the 24,023 rows in both. One index on `(country, created_at)` reads 96 pages.
+
+(Why 278,000? About 1 order in 18 is from India in our data, and 5,000,000 ÷ 18 ≈ 278,000. The shares
+of the 10 countries are uneven because of how the test data was generated: a random number from 0
+to 9 is rounded to the nearest whole number to pick the country, so the first and last country,
+India and Mexico, only get the numbers that round to 0 or to 9, half as many as the others. That
+gives them 1 in 18 each and the other eight 1 in 9 each: check, 2 × 1/18 + 8 × 1/9 = 1/9 + 8/9 = 1.
+June's real count agrees: 432,000 ÷ 18 = 24,000, and we measured 24,023.)
+
+The second obvious fix, "index every column a query touches, in any order", breaks on column order,
+which is the next section.
+
+## How it works, piece by piece
+
+Four design tools, each answering the doubt the one before leaves:
+
+| Tool | The question it answers |
+|---|---|
+| Column order in a composite index | Which order turns the query's rows into one short run? |
+| Covering indexes and index-only scans | Once the run is found, how do we avoid reading the table? |
+| Conditions the index can use | Why does a query skip an index that has the right columns? |
+| Expression and partial indexes | What do we do when the query cannot be rewritten? |
+
+### Composite indexes: column order is the design
+
+Part 1's toy showed the rule. Here it is on the real table, then stated precisely.
+
+We measured `country = 'IN' AND created_at in June 2025`. June has 432,000 orders, because there is
+one every 6 seconds: 30 days × 86,400 seconds a day = 2,592,000 seconds, and 2,592,000 ÷ 6 = 432,000.
+Of those, 24,023 are from India. The query we timed counts them:
+
+```sql
+SELECT count(*) FROM orders
+WHERE country = 'IN' AND created_at >= '2025-06-01' AND created_at < '2025-07-01';
+```
+
+A count needs no column from the table, only the fact that a matching entry exists, so the database
+can answer it from the index alone (an index-only scan, which the next section explains) and never
+read a table page. That is why the page counts below are index pages only: they measure exactly how
+much of the index each column order makes the database read, with no table pages mixed in.
+
+<Figure caption="The same query, two column orders. Equality first puts the wanted rows in one short run of the index. Range first reads every June entry and filters out the other countries. A query on the second column alone finds its rows in every group.">
+  <Composite />
+</Figure>
+
+The figure is Part 1's three strips at full size: ten countries instead of three, twelve months
+instead of four days.
+
+| Index | Query | What the database does | Pages | Time |
+|---|---|---|---|---|
+| `(country, created_at)` | India, June | one seek to "IN, 1 June", then a walk to "IN, 30 June" | 96 | 4 ms |
+| `(created_at, country)` | India, June | one seek to "1 June", then a walk through all 432,000 June entries, keeping 1 in 18 (432,000 ÷ 24,023 ≈ 18) | 1,659 | 16 ms |
+| `(country, created_at)` | June, any country | June sits inside every country's group, so PostgreSQL 16 reads the whole index | 19,161 | 208 ms |
+
+What to notice: the right order read 96 pages and the wrong one 1,659, about 17 times more
+(1,659 ÷ 96 ≈ 17). The third row is the leftmost prefix rule at full size. The planner chose that
+whole-index read by itself for a `count(*)`, because the index is still smaller than the table:
+19,161 pages × 8 KB = 153,288 KB, which divided by 1,024 is about 150 MB, against 673 MB.
+
+**The precise rule.** The index can seek on equality conditions for its leading columns, then on one
+range condition for the next column. Columns after a range can only filter: the database reads those
+entries and discards the ones that do not match. So the order is **equality columns first, then the
+one range or sort column.**
+
+**One thing beginners often confuse.** "Put the most selective column first" is a common rule of
+thumb, and it asks the wrong question. In our example India (about 278,000 rows) and June (432,000
+rows) are not far apart, yet the order made a 17-times difference. What matters is which column is
+compared with `=` and which with a range: with the range column first, every entry inside the range
+is read, whatever its other values. Selectivity decides whether a query deserves an index at all;
+the `=` versus range split decides the column order.
+
+**Skip scan.** Two engines have softened the leftmost prefix rule. **What it is:** a skip scan lets a
+query use an index without a condition on its leading column. **Why it exists:** when the leading
+column has few distinct values, it is cheaper to visit each group than to read everything.
+**Example:** for "June, any country" on `(country, created_at)`, the database seeks once per country,
+10 seeks for our 10 countries, each reading only that country's June entries. **The precise
+version:** MySQL has done this since 8.0.13 and PostgreSQL since 18, released September 2025
+([PostgreSQL 18 release notes](https://www.postgresql.org/docs/release/18/)). With thousands of
+distinct leading values the seeks add up, and the rule is back. Our measurements ran on PostgreSQL
+16, which has no skip scan.
+
+**Column order also decides whether the database has to sort.** Take the most common query in any
+app, "the latest 20 orders of this customer":
+
+```sql
+SELECT id, created_at, amount_cents FROM orders
+WHERE customer_id = $1 ORDER BY created_at DESC LIMIT 20;
+```
+
+With an index on `customer_id` alone, the database fetches all of the customer's orders, sorts them
+by `created_at`, and throws away all but 20. With an index on `(customer_id, created_at)`, that
+customer's orders are already in time order inside the index, so the database jumps to the end of
+the customer's run, reads 20 entries backwards and stops. The code section below shows the
+difference in SQLite's own words.
+
+In one sentence: equality columns first, then one range or sort column, because only that order
+makes the answer one run.
+
+### Covering indexes and index-only scans
+
+The composite index found the run. Every entry still names a table page, and reading those pages is
+usually the expensive part.
+
+**The picture: a library catalogue with an "inventory checked" sticker.** The catalogue card tells
+you a book's title, author and year, which is all you wanted to know, so you would not need to walk
+to the shelf. But the library has a rule: a card may be out of date if the shelf changed recently.
+Shelves that nobody has touched since the last inventory carry a green sticker. For a stickered
+shelf you trust the card; for any other shelf you walk over and check.
+
+| In the library | In PostgreSQL |
+|---|---|
+| A card that holds everything you wanted | A covering index entry |
+| Answering from the card alone | An **index-only scan** |
+| The green "inventory checked" sticker on a shelf | A bit set in the **visibility map** for a table page |
+| The inventory that puts stickers back | **VACUUM** |
+| Walking to the shelf to check | A **heap fetch**: reading the table page after all |
+
+**How to build one.** PostgreSQL (since version 11) lets you add columns to an index with `INCLUDE`:
+
+```sql
+create index orders_customer_cov_idx on orders (customer_id) include (amount_cents);
+```
+
+| Part | What it means |
+|---|---|
+| `orders_customer_cov_idx` | the index's name |
+| `on orders (customer_id)` | the **key**: sorted and searchable, used for the seek |
+| `include (amount_cents)` | **payload**: stored in each leaf entry, not sorted and not searchable, only there to be returned |
+
+**Why PostgreSQL needs the sticker.** It needs two ideas first. A **transaction** is a group of
+statements the database runs as one unit: either all of them take effect or none do. The database
+keeps old **row versions** for a while after an update or delete, so that a transaction that started
+earlier keeps seeing the data as it was when it started (the
+ACID and isolation levels page, coming soon, explains why). Whether a given row version is
+visible to your transaction is recorded only in the table row, not in the index entry. So an index
+entry on its own cannot say "this row exists for you".
+
+The **visibility map** fixes that: one bit per table page, set to 1 when every row on that page is
+visible to every transaction (PostgreSQL calls such a page **all-visible**), and set back to 0 by any
+change to the page. The bits are set by **VACUUM**, PostgreSQL's clean-up job, which removes old row
+versions that no transaction can see any more; **autovacuum** runs it automatically in the
+background on busy tables. An index-only scan checks the bit of each entry's table page. Bit 1:
+answer from the index. Bit 0: read the table page to check, which `EXPLAIN` reports as
+`Heap Fetches`.
+
+<Figure caption="An index-only scan trusts the index only for pages whose visibility bit is set. A page with a recent change has its bit cleared, and every entry pointing to it costs a table read.">
+  <IndexOnly />
+</Figure>
+
+Pages 40, 41, 43 and 44 are answered from the index; page 42 changed since the last vacuum, so its
+entries cost a table read each.
+
+**One small setup, scenarios that get harder.** We measured
+`SELECT sum(amount_cents) FROM orders WHERE customer_id BETWEEN 1 AND 5000`, 1% of customers and
+50,017 rows, four times:
+
+| Scenario | Plan | `Heap Fetches` | Time |
+|---|---|---|---|
+| 1. Plain index on `customer_id` | bitmap heap scan, 38,063 pages | (reads the table anyway) | 140 ms |
+| 2. Covering index, table freshly vacuumed | index-only scan | 0 | 8.9 ms |
+| 3. Then 1 row in every 20 updated | index-only scan | 50,017, one per row | 138 ms |
+| 4. Then `VACUUM` runs | index-only scan | 0 | 8.4 ms |
+
+What to notice: scenario 2 is 140 ÷ 8.9 ≈ 16 times faster than scenario 1, and scenario 3 throws it
+all away. Why did updating only 1 row in 20 clear every bit? The rows are stored in id order, 58 to a
+page, and we updated every 20th id, so each page holds about 58 ÷ 20 ≈ 3 updated rows. One change
+is enough to clear a page's bit, so every page's bit went to 0, and every one of the 50,017 entries
+needed a table read. That is no better than the plan it replaced.
+
+**One thing beginners often confuse.** "Index Only Scan" in a plan does not mean the table was not
+read. It means the table is read only where needed. The `Heap Fetches` line says how often that was.
+
+So a covering index on a busy table is only as good as autovacuum's pace. When `Heap Fetches`
+approaches the number of rows returned, the index-only scan has quietly become an index scan.
+InnoDB has no visibility map; its secondary indexes check row versions another way, but the same
+idea of covering applies, with the primary key always included for free (the parent page's section
+on clustered indexes explains why).
+
+In one sentence: a covering index skips the table, but in PostgreSQL only for pages vacuum has
+recently marked unchanged.
+
+### Conditions the index can use
+
+The index has the right columns in the right order, and the planner still reads the whole table.
+Usually the cause is in the `WHERE` clause.
+
+Part 1's building block gave the rule: the bare column, compared with a value. Take its tiny email
+index again, four entries sorted byte by byte, capitals first:
+
+`Asha@x.com, Chen@x.com, bob@x.com, dev@x.com`
+
+Four conditions, each harder for the index than the last:
+
+| Scenario | Condition | Where the search can start | Entries read | Result |
+|---|---|---|---|---|
+| 1 | `email = 'Chen@x.com'` | at `Chen@x.com`, found by a seek | 2 (`Chen`, then `bob` says stop) | seek |
+| 2 | `email LIKE 'Ch%'` | at the first entry starting `Ch`; stop at the first that does not | 2 | seek on a range |
+| 3 | `lower(email) = 'chen@x.com'` | nowhere: the index holds `Chen@x.com`, and nothing says where its lowercase form would sort | 4, computing `lower()` on each | read everything |
+| 4 | `email LIKE '%en@x.com'` | nowhere: the start of the text is "anything" | 4, testing each | read everything |
+
+What to notice: scenarios 1 and 2 give the index a known start, the beginning of the text. Scenario 3
+changes the column before comparing it, and scenario 4 hides the beginning, so both lose the start.
+
+Here are the same kinds of condition on a real table, plus a cast, measured on a `customers` table of 500,000 rows and 4,166 pages, with an
+ordinary index on `email` and another on `created_at`:
+
+| Condition | Plan | Pages | Fix | Pages after |
+|---|---|---|---|---|
+| `lower(email) = 'user4242@example.com'` | Seq Scan, 145 ms | 4,166 | expression index on `lower(email)` | 4 |
+| `created_at::date = '2024-03-01'` | Seq Scan, 33 ms | 4,166 | `created_at >= '2024-03-01' and created_at < '2024-03-02'` | 19 |
+| `email like 'User4242%'` | Seq Scan, 28 ms | 4,166 | index with `text_pattern_ops` | 25 |
+| `email like '%4242@Example.com'` | Seq Scan | 4,166 | none in a B-tree | — |
+
+What to notice: every row reads the whole table before the fix and a handful of pages after, except
+the last, which is scenario 4. Its pattern starts with `%`, "anything", so there is no known start to seek to in a sorted
+list, and no B-tree can fix it.
+
+**Decoding the second row.** `created_at::date` is a **cast**: a conversion of a value to another
+type, here from a timestamp to a date. The index is sorted by full timestamps, not by dates, so it
+cannot seek on the date. The fix asks the same question in the column's own terms: every timestamp
+from midnight on 1 March, up to but not including midnight on 2 March. That is a plain range on the
+bare column, so it seeks.
+
+**Decoding the third row.** It needs two more words. A **collation** is the set of rules a database
+uses to sort and compare text in a language (whether `a` sorts before `B`, how accents compare). An
+**operator class** tells a B-tree which comparison rules to sort by. PostgreSQL uses an ordinary
+B-tree for `LIKE 'prefix%'` only when the collation is the plain byte-by-byte one called `C`. Our
+database used a different collation, `C.UTF-8`, so the index needed the `text_pattern_ops` operator
+class, which sorts byte by byte
+([PostgreSQL docs](https://www.postgresql.org/docs/current/indexes-opclass.html)).
+
+MySQL has its own version of the trap: comparing a string column with a number, such as
+`WHERE phone = 9876543210` on a text column, converts every value of the column to a number, and the
+index cannot be used
+([MySQL 8.4 manual](https://dev.mysql.com/doc/refman/8.4/en/type-conversion.html)).
+
+In one sentence: leave the indexed column bare on one side of the comparison, and move every
+calculation to the value side.
+
+### Expression and partial indexes
+
+Sometimes the query cannot be rewritten: the email really must match whatever case the user typed.
+Two index shapes fix what rewriting cannot.
+
+**The picture: two extra directories.** Back to the phone directory. If people keep looking names up
+without caring about capitals, the publisher can print a second directory where every name is
+written in small letters and sorted that way. If one group of people is looked up far more than the
+rest, say doctors, the publisher can print a thin directory of doctors only.
+
+| In the picture | In the database |
+|---|---|
+| A directory with every name in small letters, sorted that way | An **expression index** on `lower(email)` |
+| Looking up a name in small letters in it | `WHERE lower(email) = …`, which can now seek |
+| A thin directory of doctors only | A **partial index** `… where status = 'pending'` |
+| It only helps if you are looking for a doctor | The query must include the same condition |
+
+**One small setup: the expression index.** It stores the result of an expression instead of the bare
+column:
+
+```sql
+create index customers_email_lower_idx on customers (lower(email));
+```
+
+On the four toy emails, its entries are the lowercased values, sorted:
+
+`asha@x.com, bob@x.com, chen@x.com, dev@x.com`
+
+Scenario 3 from the previous section, `lower(email) = 'chen@x.com'`, now seeks straight to
+`chen@x.com`: the third entry, found the way scenario 1 found `Chen@x.com`. On the real table it
+read 4 pages instead of 4,166. The query must use exactly the same expression; `upper(email)` would
+not match it.
+
+**One small setup: the partial index.** It stores only the rows matching a condition. In the 12-order
+toy from Part 1, say two orders are still pending, `IN 3` and `US 4`. A partial index on
+`(created_at) where status = 'pending'` holds two entries, `3 June → P3` and `4 June → P4`, against
+12 for a full index on `created_at`. The worker that asks "which pending orders are oldest?" reads
+those two entries and nothing else. On the real table:
+
+```sql
+create index orders_pending_idx on orders (created_at) where status = 'pending';
+```
+
+| Part | What it means |
+|---|---|
+| `on orders (created_at)` | the key: pending orders sorted by time |
+| `where status = 'pending'` | only rows with this status get an entry; the others are left out |
+
+Our pending orders are 2% of the table, and this index is 2.2 MB against 107 MB for a full index on
+`created_at`: about 49 times smaller (107 ÷ 2.2 ≈ 49), close to the 1-in-50 share of rows it holds.
+It serves exactly the query a worker loop runs every few seconds to pick up pending orders,
+`WHERE status = 'pending' ORDER BY created_at LIMIT 100`. The query must include the same condition,
+or the planner cannot know the index holds every row it needs.
+
+A partial index also rescues the column most people think is useless to index. `status` alone is a
+poor index, because 90% of orders are `delivered`. But the rare value is the one queries ask about,
+and a partial index stores only that.
+
+To remember the two: an expression index changes what is sorted; a partial index changes which rows
+are in it.
+
+## Choosing between them
+
+The index shapes, by what each is for:
+
+| Index | For | Example |
+|---|---|---|
+| B-tree, one column | equality, ranges and sorting on one column | `(customer_id)` |
+| Composite | several conditions, or a filter plus a sort | `(customer_id, created_at)` |
+| Covering (`INCLUDE`) | skipping the table for a hot query | `(customer_id) include (amount_cents)` |
+| Partial | a small, frequently queried subset | `(created_at) where status = 'pending'` |
+| Expression | conditions on a computed value | `(lower(email))` |
+| Other types: GIN, GiST, BRIN, hash | GIN: arrays, JSON, full-text search. GiST: geometry. BRIN: very large tables stored in a natural order. Hash: equality only | `using gin (tags)` |
+
+What to notice: the first five are all B-trees; they differ in which columns are sorted, what else
+is stored, and which rows are included.
+
+How to design an index, in order:
+
+1. Start from the query, not the column. Write down its `WHERE`, `ORDER BY` and the columns it
+   returns.
+2. Put the columns compared with `=` first, in any order among themselves.
+3. Add the one column with a range or a sort.
+4. If the query runs often enough to deserve it, `INCLUDE` the columns it returns.
+5. Check that every condition leaves the column bare; if one cannot, use an expression index.
+6. If the query always asks for the same small subset, make the index partial.
+7. Run `EXPLAIN (ANALYZE, BUFFERS)` and compare pages read with rows returned.
+
+Before adding an index, check whether an existing one already serves the query by its leftmost
+prefix: an index on `(customer_id, created_at)` already does everything an index on `customer_id`
+alone does, so keeping both pays the write cost twice.
+
+## Build it yourself
+
+The code builds 200,000 orders in **SQLite**, a small database that runs inside your program as a
+library and keeps its data in one file (or here, in memory). It comes with Python and, since version
+22.5, with Node. It asks SQLite for its plan for "latest 20 orders of a customer" under four indexes,
+each better than the last. It also has a helper a test suite can call to fail when a query scans:
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="plan_guard.py (excerpt)"
+# runnable version: examples/database-indexing-design/python/plan_guard.py
+QUERY = """SELECT id, created_at, amount_cents FROM orders
+           WHERE customer_id = ? ORDER BY created_at DESC LIMIT 20"""
+
+def plan(conn: sqlite3.Connection, sql: str, params=()) -> list[str]:
+    """The detail column of EXPLAIN QUERY PLAN: 'SCAN orders', 'SEARCH orders USING INDEX ...'."""
+    return [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
+
+def assert_uses_index(conn: sqlite3.Connection, sql: str, params=()) -> None:
+    """For a test suite: fail if the plan reads a whole table or index, or sorts in a temp B-tree."""
+    bad = [step for step in plan(conn, sql, params) if step.startswith("SCAN") or "TEMP B-TREE" in step]
+    if bad:
+        raise AssertionError(f"query plan has {bad}")
+
+for label, ddl in STEPS:  # no index, (customer_id), (customer_id, created_at), + amount_cents
+    conn.execute("DROP INDEX IF EXISTS idx")
+    if ddl:
+        conn.execute(ddl)
+    print(f"{label}: {ms_per_query(conn, QUERY, (1234,)):.3f} ms")
+    for step in plan(conn, QUERY, (1234,)):
+        print(f"    {step}")
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="plan-guard.mjs (excerpt)"
+// runnable version: examples/database-indexing-design/js/plan-guard.mjs
+const QUERY = `SELECT id, created_at, amount_cents FROM orders
+               WHERE customer_id = ? ORDER BY created_at DESC LIMIT 20`;
+
+/** The detail column of EXPLAIN QUERY PLAN: 'SCAN orders', 'SEARCH orders USING INDEX ...'. */
+const plan = (db, sql, params = []) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map((row) => row.detail);
+
+/** For a test suite: fail if the plan reads a whole table or index, or sorts in a temp B-tree. */
+function assertUsesIndex(db, sql, params = []) {
+  const bad = plan(db, sql, params).filter((step) => step.startsWith('SCAN') || step.includes('TEMP B-TREE'));
+  if (bad.length) throw new Error(`query plan has [${bad.map((s) => `'${s}'`).join(', ')}]`);
+}
+
+for (const [label, ddl] of STEPS) { // no index, (customer_id), (customer_id, created_at), + amount_cents
+  db.exec('DROP INDEX IF EXISTS idx');
+  if (ddl) db.exec(ddl);
+  console.log(`${label}: ${msPerQuery(db, QUERY, [1234]).toFixed(3)} ms`);
+  for (const step of plan(db, QUERY, [1234])) console.log(`    ${step}`);
+}
+```
+  </TabItem>
+</Tabs>
+
+Read it like this. `plan()` asks SQLite how it would run a query, without running it, and returns
+one line per step. `assert_uses_index()` fails if any step reads a whole table or sorts. The loop at
+the bottom swaps in each index in turn and prints the time and the plan. Both print the same plans
+(timings vary by machine):
+
+```text
+no index: 13.886 ms
+    SCAN orders
+    USE TEMP B-TREE FOR ORDER BY
+index on (customer_id): 0.112 ms
+    SEARCH orders USING INDEX idx (customer_id=?)
+    USE TEMP B-TREE FOR ORDER BY
+index on (customer_id, created_at): 0.017 ms
+    SEARCH orders USING INDEX idx (customer_id=?)
+covering: (customer_id, created_at, amount_cents): 0.009 ms
+    SEARCH orders USING COVERING INDEX idx (customer_id=?)
+guard: range on created_at uses the index
+guard: substr(created_at, 1, 7) fails: query plan has ['SCAN orders USING COVERING INDEX orders_created']
+```
+
+SQLite's plan words, decoded:
+
+| Plan line | What it means |
+|---|---|
+| `SCAN orders` | read the whole table from start to end |
+| `USE TEMP B-TREE FOR ORDER BY` | SQLite must sort the rows itself, in a temporary structure |
+| `SEARCH orders USING INDEX idx (customer_id=?)` | a seek into the index on the `customer_id` condition, then read table rows |
+| `SEARCH ... USING COVERING INDEX` | a seek, and the index alone answers: no table reads |
+| `SCAN ... USING COVERING INDEX orders_created` | read the entire index from start to end; cheaper than the table, but no seek |
+
+What to notice: each step removes one cost. The first index removes the full scan, the composite
+index removes the sort, and the covering index removes the table reads. The last line is the guard
+catching a function on the column: `substr(created_at, 1, 7)` hides `created_at` from the index, so
+SQLite can only read all of it. Put a check like this next to the queries your busiest endpoints
+run, and a refactor that wraps a column in a function fails a test instead of slowing production
+down.
+
+## How real systems do it
+
+**PostgreSQL** (18 is the current major version as of December 2026) supports all five B-tree shapes
+in the table above. `INCLUDE` arrived in version 11, and version 18 added skip scan for multicolumn
+B-tree indexes. Its `EXPLAIN` says `Index Only Scan` with a `Heap Fetches` count for a covering
+index, which is the line to watch.
+
+**MySQL with InnoDB** (8.4 is the long-term support release) has no `INCLUDE`, but every secondary
+index already carries the primary key, so an index on `(email)` covers a query that needs only
+`email` and `id` ("index extensions"). It has expression indexes ("functional key parts", since
+8.0.13) and skip scan (since 8.0.13), but no partial indexes. `EXPLAIN` shows `Using index` for a
+covering index and `Using filesort` when it must sort.
+
+**SQLite** has composite, covering (by listing the extra columns in the key), expression and partial
+indexes, and the clearest plan output of the three, as the code above shows.
+
+## Gotchas and war stories
+
+:::caution[Foreign keys are not indexed for you]
+A foreign key such as `orders.customer_id REFERENCES customers(id)` needs an index on the referenced
+column, `customers.id`, and PostgreSQL insists on that one. It does not create one on the referencing
+column, `orders.customer_id`. Deleting a customer then means scanning all of `orders` for rows that
+point to it, inside the delete's transaction, with locks held. Index the referencing column of any
+foreign key whose parent rows are deleted or updated.
+:::
+
+:::caution[An index-only scan that slowly stops being one]
+On a table that is updated all day, `Heap Fetches` creeps up between autovacuum runs, and a query
+that took 8 ms after the night's vacuum takes over 100 ms by the afternoon. Watch the ratio of
+`Heap Fetches` to rows in `EXPLAIN (ANALYZE)`, and tune autovacuum for that table, or look for a
+long-running transaction that stops vacuum from marking pages all-visible.
+:::
+
+:::caution[Overlapping indexes]
+Teams add `(customer_id)`, then `(customer_id, created_at)`, then
+`(customer_id, created_at, status)` for three queries over three years. By the leftmost prefix rule
+the last one serves all three, and the first two only add write cost. Look for indexes whose columns
+are the leading columns of another, and check `pg_stat_user_indexes.idx_scan` before dropping one.
+:::
+
+## Trade-offs and when not to use it
+
+Three neighbours get confused with the indexes on this page, and each solves a different problem:
+
+- A **unique index** is about a rule, "no two rows share these values", not about speed. It is still
+  an index and is designed the same way.
+- A **materialized view** stores the result of a whole query, such as totals per day, and must be
+  refreshed. A covering index stores a sorted copy of a few columns and is updated on every write.
+- **Other index types** (GIN for arrays, JSON and full-text search; GiST for geometry; BRIN for very
+  large tables stored in a natural order) are different data structures for other kinds of question.
+  This page is about B-trees, the default.
+
+
+Every index on this page is designed for one query or a family of queries. That is its strength and
+its cost: an index that fits one query precisely may serve no other, and each one is paid for on
+every insert, in the WAL and on every replica (the parent page measures it). Covering indexes are
+wide, because they copy the columns they include, so add them for the few queries that run thousands
+of times a minute, not for every report. And none of this helps a query that genuinely needs most of
+the table; there, a full scan is the right plan.
+
+## Interview corner
+
+Index design comes up in almost every system design interview that has a database, usually as
+"which indexes would you add?" A strong answer starts from the queries.
+
+- **"Design the indexes for 'a customer's latest orders' and 'pending orders older than an hour'."**
+  `(customer_id, created_at)`, so the query reads 20 entries already sorted; and a partial index on
+  `(created_at) where status = 'pending'`.
+- **"Does the order of columns in a composite index matter?"** Yes: equality columns first, then one
+  range or sort column. Explain the leftmost prefix rule with a phone directory, and mention skip scan
+  where the leading column has few values.
+- **"What is a covering index, and when does it not help?"** It answers from the index alone; in
+  PostgreSQL it still reads table pages whose visibility bit is cleared, so it degrades when vacuum
+  falls behind.
+- **"Why is my index on `email` not used?"** A function or a cast on the column, a `LIKE` that starts
+  with `%`, or a type mismatch.
+
+## Check yourself
+
+<details>
+<summary>1. The query is `WHERE status = 'pending' AND created_at < now() - interval '1 hour' ORDER BY created_at LIMIT 100`. Index on (status, created_at) or (created_at, status)?</summary>
+
+`(status, created_at)`. Equality first puts all pending rows in one run, already sorted by
+`created_at`, so the database reads the first 100 entries of that run and stops. With
+`(created_at, status)` it walks every row older than an hour, of every status, to find the pending
+ones. A partial index on `(created_at) where status = 'pending'` is smaller still.
+
+</details>
+
+<details>
+<summary>2. An index-only scan ran in 8 ms in the morning and 130 ms by the afternoon. Nothing was deployed. What do you check?</summary>
+
+The `Heap Fetches` line in `EXPLAIN ANALYZE`. Updates during the day set visibility-map bits back to
+0, so the scan has to read table pages again. If autovacuum is not keeping up with the table, tune it
+for that table, or look for a long-running transaction that stops vacuum from marking pages
+all-visible.
+
+</details>
+
+<details>
+<summary>3. `WHERE created_at::date = '2026-10-26'` reads the whole table, though `created_at` has an index. Why, and what are two fixes?</summary>
+
+The index is sorted by `created_at`, and the cast produces a different value that the index does not
+store, so the database cannot seek. Rewrite the condition as a range that includes the start and
+excludes the end (`created_at >= '2026-10-26' AND created_at < '2026-10-27'`), or create an expression
+index on the cast. The rewrite is better: it keeps one index serving both kinds of query.
+
+</details>
+
+<details>
+<summary>4. A table has indexes on (a), (a, b) and (b). Which one could you probably drop, and why?</summary>
+
+`(a)`: by the leftmost prefix rule, `(a, b)` serves every query `(a)` serves, at a slightly larger
+size. `(b)` is not covered by either, because `b` is the second column of `(a, b)`. Check
+`idx_scan` and the slow-query plans before dropping.
+
+</details>
+
+## Recap
+
+- An index helps a query when the rows it wants form one short run of the index's sorted order.
+- Composite index: equality columns first, then one range or sort column. The leftmost prefix rule
+  holds, except where skip scan helps (PostgreSQL 18, MySQL 8.0.13+).
+- The right composite index also removes the sort for "latest N" queries.
+- Covering indexes skip the table, but in PostgreSQL only for pages the visibility map marks
+  all-visible; watch `Heap Fetches`.
+- Functions and casts on a column hide it from the index; rewrite the condition or use an expression
+  index. Partial indexes keep only the rows a hot query wants.
+- Start from the query, and check every index with `EXPLAIN (ANALYZE, BUFFERS)`.
+
+## Where to go next
+
+<NextTopics items={[
+  { slug: 'query-optimization', why: 'How the planner estimates rows from statistics, reads EXPLAIN in depth, and what to do when the estimate is wrong.' },
+  { slug: 'n-plus-one-queries', why: 'The other classic cause of a slow endpoint: a hundred fast queries where one would do.' },
+  { slug: 'b-trees-vs-lsm-trees', why: 'Inside the tree: page splits, write amplification, and the log-structured design that trades read cost for cheaper writes.' },
+]} />
+
+## Further reading
+
+**Specs and official docs**
+
+- [PostgreSQL 18 release notes](https://www.postgresql.org/docs/release/18/) (2025) — B-tree skip scan.
+- [PostgreSQL docs: Indexes](https://www.postgresql.org/docs/current/indexes.html) (living docs, checked October 2026) — multicolumn, partial, expression and covering indexes, index-only scans and the visibility map.
+- [PostgreSQL docs: operator classes](https://www.postgresql.org/docs/current/indexes-opclass.html) (living docs, checked October 2026) — why `LIKE 'prefix%'` needs `text_pattern_ops` outside the C collation.
+- [MySQL 8.4 manual: multiple-column indexes](https://dev.mysql.com/doc/refman/8.4/en/multiple-column-indexes.html) (living docs, checked October 2026) — the leftmost prefix rule.
+- [MySQL 8.4 manual: index extensions](https://dev.mysql.com/doc/refman/8.4/en/index-extensions.html) (living docs, checked October 2026) — secondary indexes that carry the primary key.
+- [MySQL 8.4 manual: CREATE INDEX](https://dev.mysql.com/doc/refman/8.4/en/create-index.html) (living docs, checked December 2026) — functional key parts, MySQL's expression indexes.
+- [SQLite docs: the query planner](https://www.sqlite.org/queryplanner.html) and [partial indexes](https://www.sqlite.org/partialindex.html) (living docs, checked December 2026) — covering indexes, `EXPLAIN QUERY PLAN` and partial indexes in SQLite.
+- [MySQL 8.4 manual: type conversion in expression evaluation](https://dev.mysql.com/doc/refman/8.4/en/type-conversion.html) (living docs, checked October 2026) — comparing a string column with a number.
+
+**Engineering writing**
+
+- [PlanetScale: B-trees and database indexes](https://planetscale.com/blog/btrees-and-database-indexes) (2024) — B-tree mechanics from the InnoDB side, including secondary indexes.
+- [pganalyze docs: Bitmap Heap Scan](https://pganalyze.com/docs/explain/scan-nodes/bitmap-heap-scan) (living docs, checked October 2026) — how two indexes are combined with bitmaps.

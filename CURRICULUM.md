@@ -80,7 +80,8 @@ function-calling-and-tools → eval-driven-development
 |---|---|---|---|---|
 | 1 | SQL vs NoSQL | sql-vs-nosql | new | planned |
 | 2 | ACID and isolation levels | acid-and-isolation-levels | new | planned |
-| 3 | Database indexing (scan vs seek) | database-indexing | 20 | published (2026-10-26) |
+| 3 | Database indexing (scan vs seek) | database-indexing | 20 | published (2026-12-01) |
+| 3 | Designing database indexes | database-indexing-design | new | published (2026-12-01) |
 | 4 | Storage engines: B-trees vs LSM trees | b-trees-vs-lsm-trees | new | planned |
 | 5 | Write-ahead log | write-ahead-log | new | planned |
 | 6 | Query optimization | query-optimization | 21 | planned |

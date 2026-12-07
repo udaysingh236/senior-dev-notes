@@ -17,6 +17,8 @@ trap '"$PG_BIN/pg_ctl" -D "$DIR/data" -m fast stop > /dev/null' EXIT
 CONN="-h $DIR -p $PORT -U postgres"
 psql $CONN -X -q -v ON_ERROR_STOP=1 -c 'select version()' -t
 psql $CONN -X -q -v ON_ERROR_STOP=1 -f setup.sql > /dev/null
+# EXPLAIN output decoded on the page: on the fresh table, before experiments.sql changes it.
+psql $CONN -X -q -v ON_ERROR_STOP=1 -f explain_decoded.sql > explain-decoded-output.txt
 psql $CONN -X -q -v ON_ERROR_STOP=1 -f experiments.sql
 echo '== 9. Write cost: insert 500,000 rows into a 1,000,000-row table'
 ./write_cost.sh "$CONN"
