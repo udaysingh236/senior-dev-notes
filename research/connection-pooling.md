@@ -184,3 +184,51 @@ about twice the database's cores, because more connections only take turns on th
 for each other's locks, so the database does less work. Requests that find every connection busy
 wait in a line inside the app with a time limit, and each request should hold its connection only
 for its database work, because hold time decides how many requests the pool can serve.
+
+## Reframe (2026-12-07, standing feedback 17-19)
+
+Split: the external pooler material (pool modes, PgBouncer measurements, what transaction mode
+breaks, prepared statements, RDS Proxy, Supavisor, Figma, the October 2026 Inngest incident) moved
+to `connection-pooling-external-poolers` (notes in `research/connection-pooling-external-poolers.md`).
+This page keeps a short summary of poolers where the budget runs out, and links to the sub-page.
+Reading time: 49 min before (one page), 49 min after for this page plus 29 min for the sub-page.
+
+What changed, following standing feedback 17:
+
+- Picture first: Part 1 now opens with a company's pool cars (rental paperwork = connection setup,
+  keys on a board = the pool, waiting at the desk with a 10-minute limit = queue and acquire timeout,
+  4 lanes = 4 cores, keeping the key over lunch = hold time), with a mapping table and where the
+  picture breaks. It replaces the restaurant kitchen, which arrived after the story as a side note.
+- One small setup (the shop: 8 at a time, 1 ms query, 10 ms connect, 4 cores) and five scenarios,
+  each changing one thing, with a state table each: connect per request, pool of 8, 10 requests on 8
+  connections (edge), a 200 ms hold with 100 orders a second (queue table), 8 against 512 connections
+  (same test, two settings).
+- "One thing beginners often confuse": pool size is not users served; a bigger pool is not faster.
+- Part 2 opens its mechanisms with a map table of the pool's parts, in the order taught.
+- The library defaults table became a decode table of the settings by what they control, per library.
+- Same input, two settings: the payment call inside versus after the transaction as a table, with
+  why the first row is below the pool's limit (40 threads × 53 ms = 755 a second at most).
+- The budget became its own section with a scenario table (normal, deploy, deploy with 4 workers).
+- Pool deadlock got a state table that matches the example output.
+- Neighbours (thread pool, keep-alive, external pooler) end with a one-line way to remember each.
+- One sentence to remember after "If you stop here".
+- New fact: Django 5.1 (2024) built-in psycopg pool via `OPTIONS["pool"]`
+  (https://docs.djangoproject.com/en/5.1/releases/5.1/); added to Further reading.
+- Check yourself: the two PgBouncer questions moved to the sub-page; a new one on Go's defaults.
+
+## Fresher read (2026-12-07)
+
+Stumbles found and fixed: "each waiting a few milliseconds" for 1,000 users on 8 connections (now
+works out 1,000 ÷ 8 = 125 rounds of 1 ms = 125 ms); "a setting I would start from" (several
+settings); the third budget row's label did not say it was still the deploy; Little's law named
+before the reader knew where it comes from (now points to the latency page in the same sentence).
+
+Open items: none.
+
+## Reviewer fixes (2026-12-07)
+
+Part 1 now says 1 to 512 connections were tried and 8 was best; scenario 2 explains 5,408 against
+8,000 (8 ÷ 5,408 = 1.5 ms per request); the cores block says why 512 did less than the ideal
+picture; "pool exhausted" became a concrete 503; HTTP/2 and Go's `context.WithTimeout` explained;
+the sim's 10 ms explained; neighbours moved to the end of "How it works"; "waiting moves into the
+database" kept twice and the PostgreSQL 14 fix once. Open items: none.
