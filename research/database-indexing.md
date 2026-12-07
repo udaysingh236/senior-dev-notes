@@ -201,3 +201,49 @@ in fixed-size pages, so without an index finding a few rows means reading every 
 sorted copy of a column with each row's address, so the database can look a value up and read only
 the few pages that hold matching rows. But when a query matches a large share of rows, those rows
 sit on nearly every page, so the index saves nothing, and every index also slows down writes."
+
+## Reframe (2026-12-07, standing feedback 17-19)
+
+The page was reframed so a mechanism is never explained through an idea the reader has not met,
+and split in two (standing feedback 19): column order, covering indexes and the visibility map,
+conditions an index can use, expression and partial indexes, and the SQLite plan guard moved to a
+new sub-page, `databases/database-indexing-design` (research notes in
+`research/database-indexing-design.md`). The parent keeps a short map of that part and links to it.
+
+What changed on this page:
+
+- Part 1 opens with the textbook-index picture and a mapping table (it used to be a side note at the
+  end of the plain-words section), then one toy table of 24 orders on 6 pages with four scenarios that
+  get harder (no index, one customer, a quarter, half), each with a state table, before the real
+  5,000,000-row numbers. A side-by-side table compares the same query with and without the index.
+- The planner building block now decodes real `EXPLAIN (ANALYZE, BUFFERS)` output line by line,
+  including where the full scan's 148,668 cost units come from (86,168 pages × 1 + 5,000,000 rows ×
+  0.01 + 5,000,000 × 0.0025). Output from `examples/database-indexing/postgres/explain_decoded.sql`,
+  run 2026-12-07 on PostgreSQL 16.15 (`explain-decoded-output.txt`). The planner estimated
+  `rows=11` for customer 31337 (the real answer is 5).
+- Part 2 opens with a map of the five mechanisms. The B-tree gets a filing-cabinet picture, a toy
+  tree of 27 ids with 3 entries per page and three scenarios (seek, range, growth to 4 levels), then
+  the real numbers, then binary search vs B-tree compared last.
+- The four plans: a library picture, a map of all four first, then a cost-counted toy (same cost rule
+  as the sim: next page 1, other page 4, same page 0) for three selectivities, a decoded real bitmap
+  scan (`Heap Blocks: exact=38004`, 38,063 pages), a probability and powers refresher worked on the
+  toy (0.75⁴ = 0.316, 68% of 6 pages ≈ 4, matching the toy's 4) before the 1% / 58-rows arithmetic,
+  and `random_page_cost` 4 vs 1.1 side by side.
+- Correlation, heap vs clustered (with a page-count table for an email lookup in each layout and a
+  UUIDv4 vs v7 insert table), and write cost (address-change picture, one-insert setup, HOT update
+  scenarios table, fillfactor decoded) each got a picture, a toy, a named confusion and one sentence
+  to remember.
+- New source: PostgreSQL docs, pg_stats view (living, checked December 2026): correlation near −1
+  or +1 makes index scans cheaper than near 0.
+  https://www.postgresql.org/docs/current/view-pg-stats.html
+- Reading time: about 47 min before (11,500 words) → 56 min (13,800 words) for the parent, plus 28 min (7,400 words) for the new sub-page.
+
+### Fresher read (2026-12-07)
+
+Read top to bottom as a final-year student. Found and fixed: the B-tree growth scenario's arithmetic
+was muddled (rewritten one division per step); the simulation slider was named differently from the
+sim's own label; the UUIDv4 leaf numbers were not marked as illustrative; probability and powers were
+used without a refresher; the planner's cost numbers in `EXPLAIN` were shown without where they come
+from; the toy cost counting did not say that index pages were left out.
+
+Open items: none.
