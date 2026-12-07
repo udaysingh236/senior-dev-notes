@@ -159,8 +159,9 @@ is rejected. So a queueing limiter both delays and rejects, which no other algor
 
 ## Going deeper
 
-nginx configured with `rate=1r/s burst=4`, and a token bucket that holds 5 and refills 1 a second,
-say yes and no to exactly the same requests. Yet one makes a caller's fifth request wait 4
+nginx's limiter, set to let 1 request a second through with 4 more allowed to wait (its
+`rate=1r/s burst=4` setting, decoded later on this page), and a token bucket that holds 5 and
+refills 1 a second, say yes and no to exactly the same requests. Yet one makes a caller's fifth request wait 4
 seconds and the other answers it at once. And a token bucket that everyone describes as "5 per 5
 seconds" lets 9 requests through in 5 seconds under load. Which of these is your limit actually
 doing, and which one did you mean to promise your callers?
@@ -171,7 +172,8 @@ each one in turn:
 - **What does it remember about each caller?** One counter, two counters, a list of times, or a
   couple of numbers about a bucket. This decides the memory cost and how exact the limit is.
 - **When it says yes, does the request go now or wait?** Five of the six answer at once. The
-  leaky bucket used as a queue makes the request wait. That decides whether the limiter adds
+  leaky bucket, used as a queue, makes the request wait (the name has a second meaning, which
+  comes later). That decides whether the limiter adds
   waiting time to every accepted request.
 
 ## The obvious fix, and why it breaks: the fixed window
@@ -428,6 +430,12 @@ moment the bucket will be empty again. In our runnable example it is called `nex
 3. A new request fits if level + 1 is not over 5. If it fits, it reaches the server at
    max(`next_free`, now), and `next_free` moves forward by 1 ÷ rate = 1 second.
 
+The same steps settle **scenario 5**, the edge then a pause. The 5 requests at 4.9 s go out at
+4.9, 5.9, 6.9, 7.9 and 8.9 s, so `next_free` is 9.9 s. At 7.5 s the level is (9.9 − 7.5) × 1 =
+2.4. The first new request makes 2.4 + 1 = 3.4, not over 5: yes, sent at 9.9 s. The second makes
+3.4 + 1 = 4.4: yes, sent at 10.9 s. The third would make 5.4: no, and so would the last two.
+That is 5 + 2 = 7 yes and 3 no.
+
 **When to pick it.** When the system behind the limiter needs a smooth stream: an email or SMS
 provider with a per-second cap, a payment partner, an old database. Not when a person is waiting
 for a button to respond: for them, four seconds of waiting is worse than a quick "try again".
@@ -578,7 +586,7 @@ Read it line by line:
 | `zone=queued:10m` | A name for this set of buckets and 10 MB of memory for them, enough for about 80,000 callers (the nginx docs say one megabyte holds about 8,000, and 10 × 8,000 = 80,000) | Where the buckets are kept |
 | `rate=1r/s` | 1 request per second | The size of the hole |
 | `burst=4` | Up to 4 requests may wait beyond the one being served | A bucket of 1 + 4 = 5 places: our setup |
-| `nodelay` | Serve the waiting requests at once instead of spacing them out | Turns the queue into the meter |
+| `nodelay` | Serve the waiting requests at once instead of spacing them out. With `nodelay`, `burst` is how many extra requests may pass at once, on top of the one the rate allows | Turns the queue into the meter |
 | `limit_req_status 429` | The status for a rejected request. nginx answers 503 unless told otherwise | What spilling over returns |
 
 **Same input, two settings.** The test script sends the same 8 requests at once to each location.
@@ -632,8 +640,8 @@ The token bucket stores two numbers per caller. With tens of millions of callers
 question is whether one number would do. It would.
 
 **What it is.** **GCRA**, the generic cell rate algorithm, makes exactly the decisions of a token
-bucket while storing a single time per caller. The name comes from ATM, a network technology
-that telephone companies used in the 1990s.
+bucket while storing a single time per caller. The name comes from ATM, a 1990s
+telephone-network technology (not a cash machine).
 
 **The picture.** A clinic receptionist books patients into one-second slots and writes down only
 one thing: "booked until", the moment the last booked slot ends. When a patient walks in, the
@@ -695,12 +703,12 @@ bucket of 5 at 1 a second:
 
 | Algorithm | Stores per caller | 8 at once | 5 at 4.9 s, 5 at 5.0 s | 5 at 4.9 s, 5 at 7.5 s | Most in any 5 s under overload | Accepted requests wait? |
 |---|---|---|---|---|---|---|
-| Fixed window | 1 counter | 5 yes | **10 yes** | **10 yes** | 5 | No |
-| Sliding log | 1 time per request | 5 yes | 5 yes | 5 yes | 5 | No |
-| Sliding counter | 2 counters | 5 yes | 5 yes | 7 yes | 5 | No |
-| Leaky bucket (queue) | 1 time (or a real queue) | 5 yes, over 4 s | 5 yes | 7 yes | 5 | **Yes** |
-| Token bucket | 2 numbers | 5 yes | 5 yes | 7 yes | **9** | No |
-| GCRA | 1 time | 5 yes | 5 yes | 7 yes | **9** | No |
+| Fixed window | 1 counter | 5 yes, 3 no | **10 yes, 0 no** | **10 yes, 0 no** | 5 | No |
+| Sliding log | 1 time per request | 5 yes, 3 no | 5 yes, 5 no | 5 yes, 5 no | 5 | No |
+| Sliding counter | 2 counters | 5 yes, 3 no | 5 yes, 5 no | 7 yes, 3 no | 5 | No |
+| Leaky bucket (queue) | 1 time (or a real queue) | 5 yes (sent over 4 s), 3 no | 5 yes, 5 no | 7 yes, 3 no | 5 | **Yes** |
+| Token bucket | 2 numbers | 5 yes, 3 no | 5 yes, 5 no | 7 yes, 3 no | **9** | No |
+| GCRA | 1 time | 5 yes, 3 no | 5 yes, 5 no | 7 yes, 3 no | **9** | No |
 
 What to notice: only the sliding log holds "5 in any 5 seconds" in every column; the fixed window
 breaks it sharply at an edge; the sliding counter, the buckets and GCRA let 7 through in scenario
@@ -719,15 +727,6 @@ How to choose, as questions:
   is acceptable?** Sliding window counter.
 - **Is the limit small and the action valuable (login attempts, payouts)?** Sliding log.
 - **Is it a daily quota, where an edge burst does not matter?** Fixed window.
-
-One line to remember each:
-
-- **Fixed window**: a fresh page per slot of time; cheapest, forgets at the edge.
-- **Sliding log**: every request's time; exact, memory grows with the limit.
-- **Sliding counter**: two pages and an even-spread guess; nearly exact, two numbers.
-- **Leaky bucket**: a line that drains at a fixed pace; smooth, costs waiting.
-- **Token bucket**: saved-up permission; bursts pass at once.
-- **GCRA**: a token bucket written down as one time.
 
 ## Build it yourself
 
@@ -850,7 +849,10 @@ shows the token bucket as a Redis Lua script, and why reading and writing in two
 
 ## How real systems do it
 
-- **nginx** uses the leaky bucket, decoded above, with one bucket set per nginx machine.
+nginx's leaky bucket and Cloudflare's sliding counter are covered above, and the main page
+describes Stripe's token bucket per user.
+Two more are worth knowing:
+
 - **AWS API Gateway** uses token buckets: in its docs, the "rate" is the refill and the "burst"
   is the bucket size, applied in layers per client, per method, per account and per Region
   ([AWS docs](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-request-throttling.html),
@@ -858,12 +860,6 @@ shows the token bucket as a Redis Lua script, and why reading and writing in two
 - **Envoy**, another widely used proxy, has a local rate limit that is a token bucket per Envoy
   process ([Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/local_rate_limit_filter),
   checked October 2026).
-- **Stripe** described its request limiter in 2017 as a token bucket per user, kept in Redis
-  ([Stripe blog, 2017, kept as history](https://stripe.com/blog/rate-limiters)).
-- **Cloudflare** described the sliding window counter, with the measured error above, in the
-  same year.
-- **Redis's own tutorial** writes each algorithm as a Lua script that runs inside Redis, and
-  compares them ([Redis, 2026](https://redis.io/tutorials/howtos/ratelimiting/)).
 
 ## Gotchas
 
@@ -1001,7 +997,6 @@ the same requests are still accepted and rejected.
 **Engineering blogs**
 
 - [Cloudflare: Counting things, a lot of different things (2017, kept as history)](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/) — the sliding window counter and its measured error.
-- [Stripe: Scaling your API with rate limiters (2017, kept as history)](https://stripe.com/blog/rate-limiters) — a token bucket per user in production.
 
 **Explainers**
 

@@ -264,22 +264,6 @@ It must **count what costs money**, not only requests: if a request calls someth
 a payment check, a language model), extra requests become an invoice. And it is now on the path of
 every request, so **its own failure must not become the outage** it was meant to prevent.
 
-Rate limiting is often confused with three neighbours. All four reject or slow requests, for
-different reasons. Two terms first: a request is **in flight** from the moment it arrives until its
-answer is sent, and **load shedding** means a server rejecting low-priority work because it is
-itself overloaded.
-
-| Idea | Limits | Decided by | Typical answer |
-|---|---|---|---|
-| **Rate limit** | Requests (or cost) per key per unit of time | The key's recent behaviour | 429 with Retry-After |
-| **Quota** | Total usage per day or month, tied to a plan | The account | 429 or 403 until the period resets |
-| **Concurrency limit** | Requests per key in flight right now | What is running at this moment | 429, or wait |
-| **Load shedding** | Total work the server accepts | The server's own health | 503 for low-priority work |
-
-The line to remember from the table: **a rate limiter is about fairness between callers; load
-shedding is about the server's survival.** A million well-behaved clients, each under its limit,
-can still take you down. You need both, and load shedding has its own page (coming soon).
-
 ## The obvious fix, and why it breaks
 
 The first limiter most of us write is a dictionary of counters in the app's memory, keyed by the
@@ -343,7 +327,8 @@ Each line is a different failure, and each gets a section below.
 - **Line 3 is the key.** A **proxy** is a server that forwards requests on behalf of others; a load
   balancer is one. Behind it, the address the app sees is the proxy's, so three users share one
   counter. Asha's 5 and Ben's 5 fill the limit of 10, and Chen, who sent nothing before, gets 0 of 5.
-- **Line 4 is atomicity**, explained below. Twenty requests read 0 from a shared store before any of
+- **Line 4 is atomicity**, explained below. Here the full example runs the same logic against a
+  shared store, the way four servers would. Twenty requests read 0 from the store before any of
   them writes, all twenty pass, and the store ends up saying 1.
 
 None of these shows up on a laptop with one process and one user. Together they name the four ways
@@ -378,8 +363,9 @@ The sum is right only if traffic splits evenly, and it often does not, for three
 - **Long-lived connections.** A **connection** is the open line between client and server that
   requests travel over. **HTTP/2** lets one connection carry many requests, and **gRPC**, a common
   way for services to call each other, is built on it, so such a client opens one connection and
-  keeps it for hours. A **layer 4 load balancer** picks a node once per connection, not per request,
-  so the whole client lands on one node (the
+  keeps it for hours. A **layer 4 load balancer** looks only at connections, not at the requests inside
+  them, while a **layer 7 load balancer** reads each request and can send each one to a different
+  node. The layer 4 kind picks a node once per connection, so the whole client lands on one node (the
   [proxy and load balancer page](/traffic/proxy-lb-gateway/) shows why). A client paying for 100 a
   second gets that node's 10.
 - **Autoscaling**, which adds or removes nodes automatically as traffic changes, changes N without
@@ -408,8 +394,10 @@ a second with a 200 ms sync:
 
 1. 200 ms is 0.2 s.
 2. In 0.2 s the client sends 300 × 0.2 = 60 requests.
-3. So about 60 extra requests get through each second, and the client gets about 100 + 60 = 160 a
-   second against a limit of 100.
+3. Those 60 are extra for each time the shared total fills up. The limit here is counted per
+   second, so the total starts again from zero every second and fills up once each second. One
+   blind spot a second × 60 extra requests = about 60 extra requests a second.
+4. So the client gets about 100 + 60 = 160 a second against a limit of 100.
 
 In general the overshoot is about **client rate × S**. Here are all four designs on the same
 traffic:
@@ -541,7 +529,9 @@ request (usually 1). The script asks Redis for the current time, reads the key's
 (a Redis **hash** is a small record of named fields), and adds the tokens earned since the last
 update, capped at the bucket size. If enough tokens are there, it takes them and allows the
 request; if not, it works out how long until there will be. It writes the new state back, sets an
-expiry, and returns the answer. The whole thing runs as one step.
+expiry, and returns the answer. The whole thing runs as one step. The Redis commands in it:
+`TIME` returns Redis's clock, `HMGET` reads several fields of a hash, `HSET` writes them, and
+`PEXPIRE` sets an expiry in milliseconds.
 
 Four details matter more than they look.
 
@@ -579,6 +569,18 @@ line says 10 every time. A number that wobbles next to one that does not is what
 from the outside.
 
 ### When the store is slow or down
+
+**The picture.** A highway toll plaza checks every car's prepaid pass against a central computer.
+One day the link to that computer goes dead. Each booth must decide at once: lift the barrier for
+everyone, keep it down for everyone, or keep a rough tally of its own until the link comes back.
+
+| In the picture | In the limiter |
+|---|---|
+| The central computer | The shared store, usually Redis |
+| Lift the barrier for everyone | **Fail open**: allow every request |
+| Keep the barrier down | **Fail closed**: reject every request |
+| Each booth keeps its own tally | **Fall back to a local share** of the limit |
+| How long a booth waits before deciding the link is dead | The client's timeout and retries, covered below |
 
 The shared counter is now needed by every request. When it stops answering, the limiter has three
 honest choices, and it must make one inside the request:
@@ -792,6 +794,18 @@ floods, where nothing else is known yet.
 
 ### Count cost, not requests
 
+**The picture.** A canteen card with 100 points a day. A cup of tea costs 1 point and a full meal
+costs 20, so the card limits what you eat, not how many times you visit the counter. When you
+order a thali whose final price depends on how many refills you take, the counter blocks the
+highest price on your card first and gives back the difference when you leave.
+
+| In the picture | In the limiter |
+|---|---|
+| Points on the card | Tokens in the bucket |
+| Tea for 1 point, a meal for 20 | **Weighted tokens**: a cheap request costs 1, an expensive one more |
+| Blocking the highest price first | **Reserve**: take the worst-case cost when the request arrives |
+| Giving back the difference | **Refund**: return the unused part once the real cost is known |
+
 A 1 ms lookup and a 30-second report export are both "one request". The export costs 30 s =
 30,000 ms, and 30,000 ÷ 1 = 30,000 times as much as the lookup. When costs differ that much, a request
 count is a poor limit. Two answers exist.
@@ -802,7 +816,8 @@ most writes cost 5, alongside a cap of 100 concurrent requests
 ([GitHub docs](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), as
 of October 2026).
 
-**Concurrency limits** for long requests: count what is in flight, not what started. Stripe runs one
+**Concurrency limits** for long requests: count what is in flight (arrived and not yet answered), not what
+started. Stripe runs one
 next to its rate limiter, 50 concurrent requests in live mode (real payments, not
 test mode) as of October 2026, because a few slow
 endpoints use up workers long before they use up a per-second budget
@@ -954,7 +969,8 @@ sends faster than the server allows.
 
 The impatient client sent 155 requests for 30 pieces of work, about 155 ÷ 30 ≈ 5 times as many as
 needed, and finished only 5 of its 30, which is one in six. Every 429 it received cost the server a
-request anyway. The paced client got everything through with no rejections and finished first,
+request anyway. The paced client got everything through with no rejections and finished first of the clients
+that finished all 30,
 which is why Stripe's docs recommend a client-side token bucket for heavy integrations.
 
 Google's SRE book (2016, kept as history) describes the same idea for whole services, **adaptive
@@ -1011,7 +1027,8 @@ the 429 said:       Retry-After: 1   RateLimit: "default";r=0;t=5
 
 **Stripe** described four layers in a widely cited 2017 post, kept here as history: a request rate
 limiter (a token bucket per user in Redis), a concurrent requests limiter, and two load shedders
-acting on the health of the whole fleet, one of them reserving capacity for critical traffic. The
+(which reject low-priority work when the servers themselves are overloaded) acting on the health of the whole
+fleet, one of them reserving capacity for critical traffic. The
 rollout advice is the part to copy: launch each limiter in observation mode, fail open, and keep a
 switch to turn it off ([Stripe blog, 2017](https://stripe.com/blog/rate-limiters)). As of October
 2026 Stripe's API allows 100 requests a second in live mode, and 25 a second for most endpoints.
@@ -1033,8 +1050,7 @@ rejecting, which is how to switch on any new limit; and a location that answers 
 never rate limited, because `return` runs in an earlier step of nginx's request handling than
 `limit_req`.
 
-**Envoy** and **Kong** were covered above: local in front of global, and a sync interval as a
-dial between accuracy and round trips. **AWS API Gateway** layers token buckets per client, per
+**AWS API Gateway** layers token buckets per client, per
 method, per account and per Region, and says plainly that the result is best effort
 ([AWS docs](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-request-throttling.html)).
 
@@ -1065,6 +1081,24 @@ as much as serving them, which is why the edge, not the application, absorbs flo
 :::
 
 ## Trade-offs and when not to use it
+
+### Rate limiting and its neighbours
+
+Rate limiting is often confused with three neighbours. All four reject or slow requests, for
+different reasons.
+
+| Idea | Limits | Decided by | Typical answer |
+|---|---|---|---|
+| **Rate limit** | Requests (or cost) per key per unit of time | The key's recent behaviour | 429 with Retry-After |
+| **Quota** | Total usage per day or month, tied to a plan | The account | 429 or 403 until the period resets |
+| **Concurrency limit** | Requests per key in flight right now | What is running at this moment | 429, or wait |
+| **Load shedding** | Total work the server accepts | The server's own health | 503 for low-priority work |
+
+The line to remember from the table: **a rate limiter is about fairness between callers; load
+shedding is about the server's survival.** A million well-behaved clients, each under its limit,
+can still take you down. You need both, and load shedding has its own page (coming soon).
+
+### What it costs, and what it does not solve
 
 Every limiter adds a step, often a network call, to every request, and a dependency with failure
 modes of its own. Every key is unfair to someone: per IP punishes shared networks, per API key
