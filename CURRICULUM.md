@@ -151,14 +151,14 @@ function-calling-and-tools → eval-driven-development
 | 3 | Circuit breakers | circuit-breakers | 13 | published (2026-12-01) |
 | 4 | Bulkheads | bulkheads | new | planned |
 | 5 | Rate limiting | rate-limiting | 2 | published (2026-12-01) |
-| 5 | Rate limiting algorithms | rate-limiting-algorithms | new | published (2026-12-01) |
-| 6 | Load shedding | load-shedding | new | planned |
-| 7 | Graceful degradation | graceful-degradation | new | planned |
-| 8 | Health checks, liveness and readiness probes | health-checks-and-probes | 74, 75 | planned |
-| 9 | Failover and high availability | failover | 96 | planned |
-| 10 | Multi-region architecture | multi-region | 95 | planned |
-| 11 | Backups and disaster recovery (RPO/RTO) | backups-and-disaster-recovery | 97, 98 | planned |
-| 12 | Chaos engineering | chaos-engineering | 99 | planned |
+| 6 | Rate limiting algorithms | rate-limiting-algorithms | new | published (2026-12-01) |
+| 7 | Load shedding | load-shedding | new | planned |
+| 8 | Graceful degradation | graceful-degradation | new | planned |
+| 9 | Health checks, liveness and readiness probes | health-checks-and-probes | 74, 75 | planned |
+| 10 | Failover and high availability | failover | 96 | planned |
+| 11 | Multi-region architecture | multi-region | 95 | planned |
+| 12 | Backups and disaster recovery (RPO/RTO) | backups-and-disaster-recovery | 97, 98 | planned |
+| 13 | Chaos engineering | chaos-engineering | 99 | planned |
 
 ## 9. Security — `security`
 
