@@ -86,14 +86,14 @@ function-calling-and-tools → eval-driven-development
 | 6 | Query optimization | query-optimization | 21 | planned |
 | 7 | N+1 queries | n-plus-one-queries | 5 | published (2026-10-29) |
 | 8 | Connection pooling | connection-pooling | 4 | published (2026-12-01) |
-| 8 | External connection poolers | connection-pooling-external-poolers | new | published (2026-12-01) |
-| 9 | Replication | replication | 30 | published (2026-11-20) |
-| 10 | Read replicas | read-replicas | 22 | planned |
-| 11 | Partitioning and sharding | partitioning-and-sharding | 28, 29 | planned |
-| 12 | Schema migrations and versioning | schema-migrations | 23, 24 | planned |
-| 13 | Optimistic vs pessimistic locking | optimistic-vs-pessimistic-locking | 25, 26 | planned |
-| 14 | Race conditions | race-conditions | 14 | planned |
-| 15 | Deadlocks | deadlocks | 15 | planned |
+| 9 | External connection poolers | connection-pooling-external-poolers | new | published (2026-12-01) |
+| 10 | Replication | replication | 30 | published (2026-11-20) |
+| 11 | Read replicas | read-replicas | 22 | planned |
+| 12 | Partitioning and sharding | partitioning-and-sharding | 28, 29 | planned |
+| 13 | Schema migrations and versioning | schema-migrations | 23, 24 | planned |
+| 14 | Optimistic vs pessimistic locking | optimistic-vs-pessimistic-locking | 25, 26 | planned |
+| 15 | Race conditions | race-conditions | 14 | planned |
+| 16 | Deadlocks | deadlocks | 15 | planned |
 
 ## 5. Caching — `caching`
 
