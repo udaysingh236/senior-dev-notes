@@ -15,7 +15,7 @@ function mulberry32(seed) {
   };
 }
 
-const CLIENTS = 600, PER_SLOT = 60, SLOT_MS = 100, BASE_MS = 500, MAX_RETRIES = 6, SLOTS = 120;
+const CLIENTS = 600, PER_SLOT = 60, SLOT_MS = 100, BASE_MS = 500, MAX_RETRIES = 6, SLOTS = 400;
 
 const waits = {
   none: (d) => d, // everyone waits exactly the same
@@ -47,8 +47,8 @@ function storm(kind) {
   return { done, attempts, lastDone, peak };
 }
 
-console.log('jitter   done in 12 s   last success   attempts   busiest retry slot');
+console.log('jitter   succeeded   gave up   last success   attempts   busiest retry slot');
 for (const kind of Object.keys(waits)) {
   const s = storm(kind);
-  console.log(`${kind.padEnd(8)} ${String(s.done).padStart(6)}/600 ${String(s.lastDone / 1000 + ' s').padStart(12)} ${s.attempts.toLocaleString('en-US').padStart(10)} ${String(s.peak).padStart(14)}`);
+  console.log(`${kind.padEnd(8)} ${String(s.done).padStart(5)}/600 ${String(CLIENTS - s.done).padStart(9)} ${String(s.lastDone / 1000 + ' s').padStart(14)} ${s.attempts.toLocaleString('en-US').padStart(10)} ${String(s.peak).padStart(14)}`);
 }

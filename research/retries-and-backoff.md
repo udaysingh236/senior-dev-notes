@@ -219,3 +219,27 @@ server; the budget tables state their order of spending and earning so every row
 get a plain description before the formula table; the gRPC throttling count is contrasted with the
 jar so the reader does not mistake one for the other; the idempotency keys link points to its real
 track. Open items: none.
+
+## Reviewer fixes (2026-12-07, second pass)
+
+- Jitter comparison is now like for like: `jitter_storm.py`/`.mjs` and `Jitter.astro` run 40 s, until
+  every client has succeeded or used its 6 retries. No jitter: 420/600 succeed, 180 give up, 2,940
+  attempts, last success 32.2 s (7 rounds × 60 = 420; waits 0.5, 1, 2, 4, 8, 16 s). ±20%: 600/600,
+  1,697 attempts, 4.2 s. Full: 600/600, 1,435 attempts, 2.5 s. Full jitter uses 1,505 fewer, about
+  half. The old "965 fewer, 40%" compared an unfinished run with a finished one.
+- Part 1 scenarios 3, 4, 5 and the Part 2 tipping point now come from `python/slowdown.py`, a
+  deterministic millisecond model of Part 1's setup. Retries start during the slowdown: the line
+  reaches 50 (1 s at half speed) after 2.5 s, so slowdowns longer than about 3.5 s start timeouts.
+  Retry at once: 3 s heals, 3.6 s heals with 17 retries, 3.8 s and 4 s tip. The old rule "the
+  line reaches 100 after 5 s" ignored retries that start in second 3; it is gone.
+- The sim (`storm-model.ts`, run headless with Node's type stripping, seed 42, 30 s) agrees: retry at
+  once at 70%: 3 s recovers, 4 s tips; backoff + jitter at 70%: 4 s recovers, 5 s tips; at 80%: 3 s
+  recovers, 4 s tips for both.
+- Scenario 6 from `python/crash.py`: with a fixed 0.1 s wait, 20 retries and 47 new requests give up
+  in the first 2 s (longest wait 1.20 s); with random 0 to 1 s waits, nobody does (longest 0.91 s).
+- Cut for length and repetition: gRPC transparent retries detail (kept one point), AWS throttling
+  code list, the AWS 2026 base in "Listening", Finagle and Polly defaults, gRPC hedging language
+  list, the lock and duplicate-work cautions, the trenches note, two interview questions, the gRPC
+  throttling check question. AWS SDK numbers now appear once each (quota in budgets, modes and the
+  2026 update in "How real systems do it"). Brooker cited once in prose.
+- Fresher read repeated on the changed sections; open items: none.
