@@ -1,6 +1,6 @@
 ---
 title: Caching Strategies
-description: What a cache is and how to use one well, explained from zero with one shop and one database, then in depth. Where a cache sits, how reads and writes reach it (cache-aside, read-through, refresh-ahead, write-through, write-behind), why a small drop in hit ratio can double the load on the database, and why deleting the cached copy after a write can still leave old prices behind.
+description: What a cache is and how to use one well, explained from zero with one shop and one database, then in depth. Where a cache sits, how reads and writes reach it (cache-aside, read-through, refresh-ahead, write-through, write-behind), why the miss ratio, not the hit ratio, sets the database's load, and why deleting the cached copy after a write can still leave old prices behind.
 tagline: How a cache keeps a fast copy of your data, how reads and writes reach it, and how to stop it from serving old values.
 difficulty: intermediate
 track: caching
@@ -117,7 +117,7 @@ price until the copy expires at 11:00.
 | 11:00:01 | A customer reads product 42 | nothing: a miss | ₹449 | the database; the right price again |
 
 Customers saw the old price for 40 minutes, from 10:20 to 11:00, and could never have seen it for
-more than an hour. The expiry time is the safety net under every other rule.
+more than an hour.
 
 <Figure caption="The app asks the cache first. A hit is answered from the copy in 0.5 ms; a miss goes to the database (10 ms) and saves a copy on the way back. When the cache is full one copy is thrown out, and when a price changes the copy is deleted.">
   <MentalModel />
@@ -126,13 +126,6 @@ more than an hour. The expiry time is the safety net under every other rule.
 Notice what the picture does not show: the database never tells the cache anything. The cache is
 a copy that the app fills and the app cleans up. Everything on this page is about doing those two
 jobs well.
-
-One thing beginners often confuse: **a cache that hits 98% of the time is not "almost as good" as
-one that hits 99%**. It sounds like a 1% difference. Work it out with the shop's numbers. At 99
-hits in 100, 1 read in 100 misses, and the database sees 10,000 ÷ 100 × 1 = 100 reads a second. At
-98 hits in 100, 2 reads in 100 miss, and the database sees 10,000 ÷ 100 × 2 = 200 reads a second.
-The database does twice the work. The database only ever sees the misses, so the number to watch
-is how often the cache misses, not how often it hits.
 
 The sentence to remember: **a cache is a copy that cannot see the original, so you decide what it
 keeps and you tell it when it is wrong.**
@@ -175,8 +168,11 @@ the miss ratio is 200 ÷ 10,000 = 2%. Together they always make 100%.
 
 `database reads per second = all reads per second × miss ratio`
 
-With the shop's numbers: 10,000 × 2% = 10,000 × 0.02 = 200 reads a second. Because the miss ratio is
-small, a change of one point in it is a large change in load: from 1% to 2% doubles it.
+One thing beginners often confuse: **a cache that hits 98% of the time is not "almost as good" as
+one that hits 99%**. It sounds like a 1% difference. Work it out with the shop's 10,000 reads a
+second. At 99% hits the miss ratio is 1%, and the database sees 10,000 × 0.01 = 100 reads a second.
+At 98% hits the miss ratio is 2%, and the database sees 10,000 × 0.02 = 200 reads a second: twice
+the work. The database only ever sees the misses, so the number to watch is the miss ratio.
 
 ### Stale data and the time to live
 
@@ -190,8 +186,8 @@ limit on how long it can stay wrong, even if every other mechanism fails.
 **Example.** Situation 5 above: a TTL of one hour, a copy saved at 10:00, a price change at 10:20
 and a lost delete. Customers saw the old price for 40 minutes, and never could for more than 60.
 
-**The precise version.** A TTL bounds staleness; it does not prevent it. Anything faster than the
-TTL needs the code that writes to the database to also tell the cache, by deleting or replacing the
+**The precise version.** A TTL does not prevent stale reads; it only ends them. Anything faster
+than the TTL needs the code that writes to the database to also tell the cache, by deleting or replacing the
 entry. Part 2 shows that even this has holes, and what closes them.
 
 ### Eviction
@@ -236,8 +232,8 @@ network. Valkey and Memcached are similar servers. In-process caches are librari
   missing doubles the database's work.
 - The cache is smaller than the data, so when it is full it **evicts** the entry least likely to be
   needed again.
-- The cache cannot see the database change. When you write, delete the cached copy; a **TTL** on
-  every entry limits how long a wrong copy can live.
+- The cache cannot see the database change. When you write, delete the cached copy, and give every
+  entry a **TTL** for the times the delete is lost.
 :::
 
 ## Going deeper
@@ -295,10 +291,11 @@ local Redis 7.0 reports the same). A cache needs an eviction policy set on purpo
 `allkeys-lfu`; the [eviction page](/caching/caching-strategies-eviction/) explains each choice.
 
 **Two writes land in the wrong order.** First a word: a database **commit** is the moment a write
-becomes permanent and visible to other readers. Writer A commits price 100, then writer B commits
-price 95. Each then sends its `SET` to Redis. B's `SET` reaches Redis first and A's arrives a
+becomes permanent and visible to other readers. Writer A commits
+product 42's sale price, ₹449. A moment later writer B cancels the sale and commits ₹499. Each then
+sends its `SET` to Redis. B's `SET ₹499` reaches Redis first and A's `SET ₹449` arrives a
 millisecond later, because messages from two separate senders can overtake each other on the way. The
-database says 95, the cache says 100, and it will keep saying 100 until the TTL, up to an hour.
+database says ₹499, the cache says ₹449, and it will keep saying ₹449 until the TTL, up to an hour.
 
 **A batch job flushes the cache.** A nightly report reads every product once. Under LRU, each of
 those reads makes that product the most recently read key, and the keys your customers read
@@ -309,16 +306,6 @@ nobody is looking at.
 it gets sized for 2%. If the cache restarts, or a deploy (releasing a new version of the app) empties
 it, every read misses: 100% of reads instead of 2%, and 100 ÷ 2 = 50 times the database's usual load,
 all at once. That is the subject of the cache stampede page (coming soon).
-
-Three neighbours get confused with caching. Each has a one-line way to tell it apart:
-
-- A **read replica** is a full second copy of the database that the database itself keeps up to date.
-  Remember it as: *the database copies itself; a cache is copied by your code.*
-- **Memoization** saves a function's result for given inputs, such as `price_with_tax(499)`. Remember
-  it as: *same input, same answer forever, so it never goes stale.*
-- A **CDN** (content delivery network) is a set of servers around the world that cache whole HTTP
-  responses close to users. Remember it as: *a cache for responses, near the user, not for rows, near
-  the app.* It has its own page (coming soon).
 
 ## How it works, piece by piece
 
@@ -338,6 +325,13 @@ second gets the most space here, because it is where caches serve wrong data. Th
 page; this one gives its map.
 
 ### Where the cache sits
+
+Start with the picture. In the next figure, the top row is five copies of the app (called pods,
+explained below), each with its own in-process cache; the bottom is one remote cache that all five share.
+
+<Figure caption="Five pods, five in-process copies, one remote cache. The in-process copies are the fastest to read and the hardest to keep in step: every write has five copies to fix, and every deploy empties all five.">
+  <Tiers />
+</Figure>
 
 Picture an office. Each person can keep notes in a notebook in their own pocket, or the team can
 keep them on one whiteboard in the corridor. The notebook is quicker to read, but when something
@@ -371,13 +365,6 @@ second, all five share one remote cache and the writer deletes the key there.
 
 The in-process side wins on speed and loses on everything else. The copies also cost memory: fifty
 pods with 2 GB of cached data each hold 50 × 2 GB = 100 GB of memory to store the same 2 GB.
-
-Look at the two rows of the next figure: the top row is the in-process copies, the bottom the one
-shared remote cache.
-
-<Figure caption="Five pods, five in-process copies, one remote cache. The in-process copies are the fastest to read and the hardest to keep in step: every write has five copies to fix, and every deploy empties all five.">
-  <Tiers />
-</Figure>
 
 Large services use both, called a **near cache** or two-level cache: a small in-process cache with a
 TTL of seconds in front of a shared remote cache with a TTL of minutes. Redis can keep the near copies
@@ -491,20 +478,7 @@ Every delete empties the cache, so the next few reads all miss and all go to the
 them is a reader **in flight**: it has started its database read and has not yet filled the cache. If
 the next write commits while one of them is still reading, that reader fills an old value.
 
-How often? We simulated one key with 500 reads a second and 10 ms database reads for 10 minutes (600
-seconds), and ran the same reads and writes through each write strategy. The table shows the share of
-time the cache held a version older than one a writer had already sent it, and what that share is in
-seconds of the 10 minutes:
-
-| Writes a second | Set on write | Delete on write | Versioned marker (below) |
-|---|---|---|---|
-| 1 | 0.00% | 0.25%: 600 s × 0.0025 = 1.5 s | 0.00% |
-| 5 | 0.24%: 600 s × 0.0024 = 1.4 s | 1.74%: 600 s × 0.0174 = 10 s | 0.00% |
-| 20 | 0.96%: 600 s × 0.0096 = 6 s | 7.14%: 600 s × 0.0714 = 43 s | 0.00% |
-
-What to notice: on this busy key, delete on write is stale about seven times as long as set on write,
-the opposite of the usual advice. At 1 write a second it is rarely stale, but one stale fill lasted
-1.49 s, until the next write came along to delete it.
+How often this happens is measured below, after the fix.
 
 **Scenario 5: the fix, versions.** What fixes it is a **version**.
 
@@ -543,6 +517,23 @@ timestamps so a stale value is never written over a newer one
 ([Uber, 2025](https://www.uber.com/blog/how-uber-serves-over-150-million-reads/)). The script is in
 "Build it yourself" below.
 
+How often does each strategy leave an old price in the cache? We simulated one key with 500 reads a
+second and 10 ms database reads for 10 minutes (600 seconds). Reads and writes arrive at random
+moments, the way real requests do, at an average of 1, 5 or 20 writes a second, and the same reads
+and writes went through each strategy. The table shows how much of the 10 minutes the cache was
+handing out an old price that a writer had already replaced, as a share and in seconds:
+
+| Writes a second, on average | Set on write | Delete on write | Versioned marker |
+|---|---|---|---|
+| 1 | 0.00% | 0.25%: 600 s × 0.0025 = 1.5 s | 0.00% |
+| 5 | 0.24%: 600 s × 0.0024 = 1.4 s | 1.74%: 600 s × 0.0174 = 10 s | 0.00% |
+| 20 | 0.96%: 600 s × 0.0096 = 6 s | 7.14%: 600 s × 0.0714 = 43 s | 0.00% |
+
+What to notice: on this busy key, delete on write is stale about seven times as long as set on write,
+the opposite of the usual advice, and the versioned marker is never stale. At 1 write a second delete
+on write is rarely stale, but because writes come at random times, sometimes nothing writes for
+seconds; one stale fill lasted 1.49 s, until the next write came along to delete it.
+
 Run the three write strategies against the same reads and writes. Each lane shows the cache over the
 last five seconds: green while it is fresh, grey while it is empty, and red while it holds a version
 older than one a writer has already told it about.
@@ -580,8 +571,18 @@ now sees every miss, which lets it do two things cache-aside code rarely does.
 **It can merge identical misses.** Without it, 200 requests that miss the same key within the same
 10 ms send 200 identical queries, because each request runs its own cache-aside code. A read-through
 cache remembers that a load for that key is already running, makes the other 199 requests wait for
-it, and hands its result to all 200. This is called **coalescing** the misses. In "Build it yourself",
-the same 200 requests cost 200 database reads through cache-aside and 1 through read-through. Caffeine,
+it, and hands its result to all 200. This is called **coalescing** the misses. Here are 200
+requests for product 42 arriving within the same millisecond, with the key not cached, through both
+patterns:
+
+| Time | What happens | Cache-aside: database reads so far | Read-through: database reads so far |
+|---|---|---|---|
+| 0 ms | Request 1 misses | 1: request 1 queries | 1: request 1 starts the one load |
+| 0 to 1 ms | Requests 2 to 200 miss | 200: each queries for itself | 1: each finds the load running and waits for it |
+| 10 ms | The database answers | all 200 get ₹499; the cache is filled 200 times | the one load returns; all 200 get ₹499; the cache is filled once |
+| 11 ms | Request 201 arrives | a hit | a hit |
+
+The code in "Build it yourself" runs exactly this and prints 200 database reads against 1. Caffeine,
 the standard in-process cache library for Java, does this for every `get` that is given a loader: it
 loads a missing key at most once at a time and hands the result to everyone waiting
 ([Caffeine wiki](https://github.com/ben-manes/caffeine/wiki/Population)).
@@ -645,13 +646,20 @@ The first row is the gain: a read right after a write hits. The other two are th
 now pays for two writes. The cache fills with data that may never be read
 ([AWS ElastiCache docs](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html)).
 And "write both" is not atomic: if one of the two writes fails, they disagree, so write-through still
-needs a TTL as the safety net. The two-writer problem from scenario 2 also returns if two requests
+needs a TTL. The two-writer problem from scenario 2 also returns if two requests
 write the same key at once.
 
 The sentence to remember: **write-through buys fresh reads after writes with a second write on every
 request.**
 
 ### Write-behind and write-around
+
+First the three write paths side by side, one per row; read each row left to right. The last row is
+the one this section explains.
+
+<Figure caption="The three write paths. Cache-aside writes the database and then deletes or marks the key. Write-through writes the database before saying OK, so it pays two writes per request. Write-behind says OK first and writes the database later, so a write the client was told succeeded can still be lost.">
+  <WritePaths />
+</Figure>
 
 Picture a gatekeeper at a stadium with a hand tally counter. Each person who walks in is one click.
 Every five minutes the gatekeeper copies the number into the register. The register gets one entry
@@ -699,12 +707,6 @@ counters, "last seen" timestamps. Never for money or orders.
 someone reads it. It is what cache-aside does on the write path, and it avoids write-through's problem
 of caching what nobody reads.
 
-The next figure puts the three write paths side by side, one per row; read each row left to right.
-
-<Figure caption="The three write paths. Cache-aside writes the database and then deletes or marks the key. Write-through writes the database before saying OK, so it pays two writes per request. Write-behind says OK first and writes the database later, so a write the client was told succeeded can still be lost.">
-  <WritePaths />
-</Figure>
-
 The sentence to remember: **write-behind turns many writes into one, and a crash turns "done" into
 "lost".**
 
@@ -726,7 +728,7 @@ The W-TinyLFU row adds a second decision to eviction: **admission**, whether a n
 at all. A key that is read once and never again is better left out than let in at the cost of a key
 that would have been read again.
 
-The choice matters more than it looks. In our simulation of skewed traffic, with a cache holding 10%
+The choice matters more than it looks. In our simulation of skewed traffic (a few keys get most of the reads), with a cache holding 10%
 of the keys, LRU missed 32.4% of reads and W-TinyLFU 25.8%; 32.4 ÷ 25.8 = 1.26, so LRU sent about 26%
 more reads to the database with the same memory. In Redis, the choice is one line: set
 `maxmemory-policy` to `allkeys-lfu` for a pure cache, or `allkeys-lru` when reads mostly follow
@@ -769,7 +771,8 @@ someone reads the key and with a periodic background sweep. And keys written tog
 together, so add **jitter**, a small random amount, to each TTL (an hour plus or minus a few minutes);
 why that matters is on the cache stampede page (coming soon).
 
-The sentence to remember: **eviction decides what fits; the TTL decides how long a mistake can last.**
+The sentence to remember: **eviction decides what fits; the TTL comes from how stale each kind of data
+may be.**
 
 ## Choosing between them
 
@@ -1068,6 +1071,16 @@ those from the source, or from a cache with versioned invalidation you have meas
 that is rarely read twice: the cache pays for every insert and earns only on hits. And do not reach for
 a cache to hide a slow query that an index would fix; the cache hides it until the first cold start.
 
+Last, three neighbours that get confused with caching. Each has a one-line way to tell it apart:
+
+- A **read replica** is a full second copy of the database that the database itself keeps up to date.
+  Remember it as: *the database copies itself; a cache is copied by your code.*
+- **Memoization** saves a function's result for given inputs, such as `price_with_tax(499)`. Remember
+  it as: *same input, same answer forever, so it never goes stale.*
+- A **CDN** (content delivery network) is a set of servers around the world that cache whole HTTP
+  responses close to users. Remember it as: *a cache for responses, near the user, not for rows, near
+  the app.* It has its own page (coming soon).
+
 ## Interview corner
 
 Caching appears in almost every system design interview, usually as "add a cache here". The strong
@@ -1080,10 +1093,11 @@ answer turns that box into the three decisions.
   answer says why delete is preferred (order does not matter) and why it is not enough.
 - **"Your hit ratio dropped from 99% to 95%."** The miss ratio went from 1% to 5%, and 5 ÷ 1 = 5, so the
   database load went up five times. Look for a new access pattern (a batch job, a crawler, a new feature
-  reading cold data), a TTL change, an eviction policy that does not resist scans, or a cache that
-  shrank.
+  reading cold data), a TTL change, an eviction policy that does not resist scans (a job reading
+  many keys once each, which pushes popular keys out), or a cache that shrank.
 - **"Design a cache for a feed or a product catalogue."** Size it from how skewed the popularity is,
-  pick a frequency-aware eviction policy, plan the cold start, and say which data is never cached.
+  pick a frequency-aware eviction policy (one that counts how often each key is read, not only
+  when it was last read), plan the cold start, and say which data is never cached.
 
 ## Check yourself
 
@@ -1139,7 +1153,7 @@ hottest keys) before it takes traffic; or slow the rollout so few pods are cold 
 
 ## Recap
 
-- Database load is reads × miss ratio. 99% to 98% hits doubles it; once more than 1% of reads miss,
+- Database load is reads × miss ratio, so watch misses, not hits; once more than 1% of reads miss,
   the p99 is a database read.
 - Three decisions: where the cache sits (in-process is fast but multiplies copies), how reads and
   writes reach it, and what it keeps.
@@ -1149,7 +1163,7 @@ hottest keys) before it takes traffic; or slow the rollout so few pods are cold 
   write-behind batches writes and can lose acknowledged ones.
 - The eviction policy is worth as much as memory: LRU sent about 26% more reads to the database than
   W-TinyLFU in our run. Set one on purpose; Redis's default refuses writes.
-- TTLs limit how long a mistake lives, not what fits in memory. Pick them from the data.
+- TTLs are not an eviction policy. Pick each one from how stale that data may be.
 
 ## Where to go next
 

@@ -1,7 +1,7 @@
 """Six eviction policies on tiny request sequences, printing the cache after every request.
 
 The page's state tables come from this file. The cache holds 3 keys. Each scenario is a short
-string of reads, one letter per key, run through the policies it is meant to show:
+string of reads, one letter per key, run through all six policies:
 
   repeat   A is read again after the cache fills              A B C A D A
   scan     A and B are hot; a batch job reads C X Y Z once     A B A B C X A Y B Z A B
@@ -16,9 +16,9 @@ from collections import OrderedDict, deque
 
 CAPACITY = 3
 SCENARIOS = {
-    "repeat": ("A B C A D A", ["FIFO", "LRU"]),
+    "repeat": ("A B C A D A", ["FIFO", "LRU", "LFU", "W-TinyLFU", "S3-FIFO", "SIEVE"]),
     "scan": ("A B A B C X A Y B Z A B", ["FIFO", "LRU", "LFU", "W-TinyLFU", "S3-FIFO", "SIEVE"]),
-    "shift": ("A A A A B C D E F D E F D E F", ["LRU", "LFU"]),
+    "shift": ("A A A A B C D E F D E F D E F", ["FIFO", "LRU", "LFU", "W-TinyLFU", "S3-FIFO", "SIEVE"]),
 }
 
 

@@ -227,3 +227,13 @@ Read top to bottom as a final-year student. Found and fixed:
   rule ("once an entry is a minute old") reads directly off the table.
 
 Second read: list empty.
+
+## Review fixes (2026-12-07)
+
+Newbie reviewer: the race measurement table moved after scenario 5 (it compared the versioned marker
+before it was explained), with plain column headings and a note that writes arrive at random times;
+the two-writer example now uses ₹449/₹499; neighbours moved to the end; figures come before the text
+in "Where the cache sits" and "Write-behind"; read-through got a coalescing state table; "scan" and
+"frequency-aware" glossed in the interview corner; "skewed traffic" glossed; the hit-ratio building
+block absorbed the 98% vs 99% paragraph, and repeats of "1% to 2% doubles" and "a TTL bounds
+staleness" were cut to two each. List empty after re-read.

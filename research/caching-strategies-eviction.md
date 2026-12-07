@@ -53,10 +53,11 @@ It decodes the Redis settings the reader will actually set.
   than LRU (1 − 25.8 ÷ 32.4 = 0.20) is the "a fifth fewer" in the opening.
 - `trace.py` / `trace.mjs` (new, 2026-12-01, identical output), cache of 3: `A B C A D A` FIFO 1,
   LRU 2 hits; `A B A B C X A Y B Z A B` FIFO 3, LRU 3, LFU 6, W-TinyLFU (exact counts) 6, S3-FIFO 6,
-  SIEVE 5; `A A A A B C D E F D E F D E F` LRU 9, LFU 3. On tiny traces W-TinyLFU and SIEVE also
-  stick on the third list (no halving happens in 15 reads; SIEVE's hand reaches the new keys before
-  wrapping to A), so the page shows that list for LRU and LFU only and teaches aging with a separate
-  illustrative table.
+  SIEVE 5; `A A A A B C D E F D E F D E F` LRU 9, LFU 3. Re-run 2026-12-07 with all six policies on all
+  three lists (reviewer request): first list FIFO 1, all others 2; third list FIFO 9, LRU 9, LFU 3,
+  W-TinyLFU 3, S3-FIFO 6, SIEVE 3. The page explains why the third list contradicts the long run
+  (no halving in the toy W-TinyLFU, S3-FIFO's ghost list needs a few misses, SIEVE's hand reaches the
+  new keys before wrapping to A) and teaches aging with a separate illustrative table.
 - `redis/demo.sh` (new, Redis 7.0.15): 20,000 keys of 1 KB into 4 MB. noeviction: 17,039 errors,
   2,961 keys stored. allkeys-lfu (`cache.conf`): 0 errors, about 2,915 keys stored (varies by a few
   keys between runs because eviction samples at random).
@@ -98,3 +99,12 @@ must throw a key out, and the policy guesses which one won't be read again. LRU 
 read longest ago, so a batch job reading keys once pushes out the popular ones; LFU throws out the
 one read least, so keys popular yesterday never leave. Newer policies like W-TinyLFU, S3-FIFO and
 SIEVE use both clues and drop keys read only once, so they handle both."
+
+## Review fixes (2026-12-07)
+
+Newbie reviewer: filled the side-by-side hit table for all six policies; showed 25.8 ÷ 32.4 ≈ 0.80
+and 32.4 ÷ 25.8 ≈ 1.26 as the same pair; worked out the count-min sketch's 8 bytes per entry
+(16 four-bit counters per 64-bit word, about one word per entry, as Caffeine's FrequencySketch sizes
+its table to the cache's maximum size); fixed the sim caption (S3-FIFO is not frequency-aware);
+expanded the name Window TinyLFU; moved the neighbours to the end; cut repeats of "eviction is not
+expiry" and "26% more". List empty after re-read.

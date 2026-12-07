@@ -1,6 +1,6 @@
 ---
 title: Cache Eviction Policies
-description: How a full cache decides which entry to throw out, explained from zero with a cache of three keys, then in depth. FIFO, LRU, LFU, Redis's fading counter, W-TinyLFU's admission filter, S3-FIFO and SIEVE, each run step by step on the same reads, and why the choice can change the database's load by a quarter with the same memory.
+description: How a full cache decides which entry to throw out, explained from zero with a cache of three keys, then in depth. FIFO, LRU, LFU, Redis's fading counter, W-TinyLFU's admission filter, S3-FIFO and SIEVE, each run step by step on the same reads, and why the choice can change the database's load as much as doubling the memory.
 tagline: When a cache is full, something has to go. How each eviction policy picks it, and why a nightly report can empty a cache of everything popular.
 difficulty: intermediate
 track: caching
@@ -69,7 +69,7 @@ understand them yet; the map is there so each one has a place to land.
 | **LRU** (least recently used) | The key read longest ago | Recency: when it was last read | A batch job reading many keys once |
 | **LFU** (least frequently used) | The key read the fewest times | Frequency: how many times it was read | Keys that were popular once and are no longer read |
 | **Redis LFU** | The fewest reads, counted so that old reads fade | Frequency that fades | Rarely fooled |
-| **W-TinyLFU** | Lets a new key in only if it is read more often than the key it would replace | Frequency, as an entry test | Rarely fooled |
+| **W-TinyLFU** (Window TinyLFU) | Lets a new key in only if it is read more often than the key it would replace | Frequency, as an entry test | Rarely fooled |
 | **S3-FIFO** | Keys read only once, after a short trial in a small queue | Was it read again soon? | Rarely fooled |
 | **SIEVE** | The first key that has not been read since a "hand" last passed it | Was it read since last checked? | Rarely fooled |
 
@@ -108,7 +108,7 @@ popular keys: `A A A A B C D E F D E F D E F`. LRU hits 9 of 15; LFU only 3, bec
 keeps it in the cache long after anyone reads it, and D, E and F have to share the two places left.
 
 Each of the first three policies is fooled by one of these lists. The newer ones are built to
-survive all of them.
+survive all of them on real traffic; Part 2 shows where a list this short is too short to tell.
 
 One thing beginners often confuse: **eviction is not expiry.** A key's time to live (TTL) removes it
 when its time is up, even if the cache has plenty of room. Eviction removes a key only because the
@@ -190,7 +190,6 @@ why they stay fast when many requests use the cache at once.
   counts and block today's popular keys.
 - The newer policies (**W-TinyLFU**, **S3-FIFO**, **SIEVE**) combine both clues and drop keys read only
   once, so they survive both kinds of traffic.
-- **Eviction is not expiry**: eviction makes room, a TTL limits how long a wrong value lives.
 :::
 
 ## Going deeper
@@ -234,8 +233,10 @@ the policy decides how close it gets to the best static cache.
 
 How close? We ran four policies on this traffic, with the cache holding 10% of the keys (the code is
 in "Build it yourself"). LRU hit 67.6% of reads and W-TinyLFU 74.2%. Turn those into miss ratios:
-100% − 67.6% = 32.4% for LRU, and 100% − 74.2% = 25.8% for W-TinyLFU. Then 32.4 ÷ 25.8 = 1.26, so LRU
-sends about 26% more reads to the database with the same memory. W-TinyLFU with half the memory (5% of
+100% − 67.6% = 32.4% for LRU, and 100% − 74.2% = 25.8% for W-TinyLFU. Then 32.4 ÷ 25.8 ≈ 1.26, so LRU
+sends about 26% more reads to the database with the same memory. Seen from the other side,
+25.8 ÷ 32.4 ≈ 0.80, so W-TinyLFU sends about 80% of LRU's reads, a fifth fewer. Both numbers describe
+the same pair of runs; the opening's "a fifth fewer" is this second one. W-TinyLFU with half the memory (5% of
 the keys) hits 67.1%, about what LRU does with all of it.
 
 ## The obvious fix, and why it breaks
@@ -256,13 +257,6 @@ hits only 37.2% of reads in the second half, against 73.2% on steady traffic.
 
 Each fix trades one failure for the other. The policies in the next section are the way out: they
 keep frequency but let it fade, or they keep recency but stop trusting a single read.
-
-Two neighbours often get mixed up with eviction policies. Each has a one-line way to tell it apart:
-
-- **TTL expiry** removes keys by age, whether the cache is full or not. Remember it as: *expiry is
-  about being wrong; eviction is about being full.*
-- **Redis's `volatile-` policies** evict only among keys that have a TTL. Remember it as: *no TTL,
-  never evicted, even when full.* (Gotchas below shows what that does.)
 
 ## How it works, piece by piece
 
@@ -454,8 +448,9 @@ needed.**
 ### W-TinyLFU: an entry test at the door
 
 **W-TinyLFU**, the policy in Caffeine (the standard in-process cache library for Java), takes a
-different route: it uses frequency for admission, not for eviction. A new key must prove it is read
-more often than the key it would replace. Counting reads for every key ever seen would take too much
+different route. The name is short for Window TinyLFU: a small LRU *window* for new keys, in front
+of *TinyLFU*, a least-frequently-used test that keeps its counts in tiny counters. It uses frequency
+for admission, not for eviction. A new key must prove it is read more often than the key it would replace. Counting reads for every key ever seen would take too much
 memory, so it needs one building block first, and that block needs another: a hash.
 
 A **hash function** turns a key into a number in a fixed range, always the same number for the same
@@ -475,8 +470,10 @@ storing the keys:
   smallest is the least wrong.
 
 Caffeine's counters use 4 bits each. Four bits give 2 × 2 × 2 × 2 = 16 values, so each counter counts
-from 0 to 15, and the sketch costs about 8 bytes per cache entry
-([Caffeine wiki](https://github.com/ben-manes/caffeine/wiki/Efficiency)).
+from 0 to 15. The counters are packed into 64-bit words: 64 bits ÷ 4 bits = 16 counters per word, and a
+64-bit word is 64 ÷ 8 = 8 bytes. The sketch keeps about one word per cache entry, so it costs about 8
+bytes per entry: a cache of 1,000 entries spends 1,000 × 8 bytes = 8,000 bytes, about 8 KB, on 16,000
+counters ([Caffeine wiki](https://github.com/ben-manes/caffeine/wiki/Efficiency)).
 
 With the sketch in place, the cache has three parts:
 
@@ -636,12 +633,18 @@ The tiny lists, all policies side by side, counted as hits:
 
 | List | FIFO | LRU | LFU | W-TinyLFU | S3-FIFO | SIEVE |
 |---|---|---|---|---|---|---|
-| A key read again (`A B C A D A`), 6 reads | 1 | 2 | | | | |
+| A key read again (`A B C A D A`), 6 reads | 1 | 2 | 2 | 2 | 2 | 2 |
 | The batch job (`A B A B C X A Y B Z A B`), 12 reads, at most 6 possible | 3 | 3 | 6 | 6 | 6 | 5 |
-| Popularity moves (`A A A A B C D E F …`), 15 reads | | 9 | 3 | | | |
+| Popularity moves (`A A A A B C D E F …`), 15 reads | 9 | 9 | 3 | 3 | 6 | 3 |
 
-Tiny lists show how each policy decides, but they are too short for the slow parts, such as counts
-fading or a ghost list filling, so the averages come from a longer run. Run all four policies the
+What to notice: on the first two lists the newer policies match or beat LRU. On the third, only FIFO
+and LRU do well, and that needs explaining, because the longer run below shows the opposite. Fifteen
+reads are too short for the slow parts. W-TinyLFU halves its counts only after ten times the cache
+size in reads, which would be 30 reads here, and the tiny version in `trace` leaves halving out, so A's
+count of 4 never fades. S3-FIFO needs a few misses to
+learn D, E and F through its ghost list, then hits every read. SIEVE's hand reaches the newly added
+keys before it wraps back to A, so A keeps its place a while longer. Tiny lists show how each policy
+decides; the averages come from a longer run. Run all four policies the
 simulator has on the same traffic. Each lane plots its hit ratio on the normal traffic; the dashed line
 is the best static cache of that size.
 
@@ -997,8 +1000,7 @@ trace of real keys (names can be hashed) and replay it through the candidates be
 :::caution[More memory is the expensive fix]
 Under skewed popularity, each extra slice of memory catches fewer reads than the last: in the Zipf
 example, ten times the keys raised the best possible hit ratio from 53% to 76.5%. Before buying
-memory, check whether a better policy gets the same hit ratio with what you have; in our run,
-W-TinyLFU with half the memory matched LRU.
+memory, check whether a better policy gets the same hit ratio with what you have.
 :::
 
 ## Trade-offs and when not to use it
@@ -1011,6 +1013,14 @@ worth as much as a large amount of memory.
 
 No policy fixes a cache that is the wrong size, a TTL that is too short, or a stampede after a cold
 start. Eviction only decides who stays among keys that are already competing for room.
+
+Last, two neighbours that often get mixed up with eviction policies. Each has a one-line way to
+tell it apart:
+
+- **TTL expiry** removes keys by age, whether the cache is full or not. Remember it as: *expiry is
+  about being wrong; eviction is about being full.*
+- **Redis's `volatile-` policies** evict only among keys that have a TTL. Remember it as: *no TTL,
+  never evicted, even when full.* (The first gotcha above shows what that does.)
 
 ## Interview corner
 
@@ -1065,9 +1075,8 @@ reaches it, while popular keys have their bits set again before the hand returns
 
 ## Recap
 
-- An eviction policy guesses which key will not be read again soon. With skewed popularity, the choice
-  is worth as much as a large amount of memory: LRU sent about 26% more reads to the database than
-  W-TinyLFU in our run.
+- An eviction policy guesses which key will not be read again soon. When a few keys get most of the
+  reads, the choice is worth as much as a large amount of memory.
 - FIFO ignores hits. LRU trusts the latest read, so scans flush it. LFU trusts every read forever, so
   old favourites block new ones.
 - Redis LFU fixes LFU with a one-byte logarithmic counter that fades one step per unread minute.
