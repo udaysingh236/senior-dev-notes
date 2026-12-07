@@ -85,7 +85,7 @@ function-calling-and-tools → eval-driven-development
 | 5 | Storage engines: B-trees vs LSM trees | b-trees-vs-lsm-trees | new | planned |
 | 6 | Write-ahead log | write-ahead-log | new | planned |
 | 7 | Query optimization | query-optimization | 21 | planned |
-| 7 | N+1 queries | n-plus-one-queries | 5 | published (2026-12-01) |
+| 8 | N+1 queries | n-plus-one-queries | 5 | published (2026-12-01) |
 | 9 | Connection pooling | connection-pooling | 4 | published (2026-12-01) |
 | 10 | External connection poolers | connection-pooling-external-poolers | new | published (2026-12-01) |
 | 11 | Replication | replication | 30 | published (2026-11-20) |
