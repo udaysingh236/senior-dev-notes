@@ -1,12 +1,12 @@
 ---
 title: N+1 Queries
-description: Why a list page that runs one database query per row is fast on your laptop and slow in production, explained from zero with one page of 50 orders, then in depth. Round trips and lazy loading, batching with IN, JOINs that multiply rows, loaders for GraphQL resolvers, pipelining, all measured on PostgreSQL 16, and how to keep N+1 from coming back.
+description: Why a list page that runs one database query per row is fast on your laptop and slow in production, and how to load the whole list in a few queries instead.
 tagline: Why a page that runs one small database query for every row of a list gets slow, and how to fetch the whole list in a few queries instead.
 difficulty: intermediate
 track: databases
 prerequisites: [database-indexing, connection-pooling, latency-vs-throughput]
 next: [query-optimization, pagination, caching-strategies]
-lastReviewed: 2026-11-09
+lastReviewed: 2026-12-01
 sidebar:
   order: 7
 ---
@@ -40,63 +40,142 @@ comes from.
 
 ## The idea in plain words
 
-Follow one page: an online shop's "recent orders" screen. It shows 50 orders. The data lives in
-three tables: `orders`, `customers` and `order_items`. Each order row holds the id of its customer
-(`customer_id`), not the customer's name, and the items live in their own table, one row per item,
-each pointing back to its order (`order_id`).
+Start with a picture. A library keeps its books in closed stacks: you cannot walk in, so you write
+a title on a slip, hand it to the clerk at the counter, wait while the clerk fetches the book, and
+carry it back to your desk. You need 50 books. You can hand over one slip, wait, walk back, and do
+that 50 times. Or you can write all 50 titles on one slip and walk to the counter once.
 
-1. **The first question.** The code asks for the page of orders:
-   `SELECT * FROM orders ORDER BY id LIMIT 50`. That is one query, and it returns 50 rows.
-2. **The loop.** Now the code walks through the 50 orders to build the page. For the first order it
-   needs the customer's name, so it asks `SELECT * FROM customers WHERE id = 42`. Then it needs the
-   items, so it asks `SELECT * FROM order_items WHERE order_id = 17`. That is two more queries for
-   one order.
-3. **Count them.** Two queries for each of 50 orders is 50 × 2 = 100 queries. Add the first query
-   for the page: 100 + 1 = 101 queries for one page.
-4. **Each query is a trip.** The app sends the query over the network, the database runs it, and the
-   answer travels back. The app waits for the answer before it sends the next query, because the
-   loop handles one order at a time. In production we measured that trip at 1.06 ms.
-5. **Add up the waiting.** 101 trips, one after another, at 1.06 ms each: 101 × 1.06 ms = about
-   107 ms spent waiting for the network. The page took 112 ms, so the database's real work for all
-   101 queries was only the rest: 112 − 107 = about 5 ms.
-6. **Why the laptop hid it.** On the laptop each trip takes about 0.1 ms, so 101 trips add up to
-   101 × 0.1 ms = about 10 ms. The page answered in 17 ms and felt fine. (The other 17 − 10 = 7 ms
-   is work, a little more than the 5 ms measured in production because a laptop and a server are
-   different machines; the point is the trips, not this small difference.) Only the length of the
-   trip changed between the laptop and production; the number of trips was always 101.
-7. **The fix: ask about all 50 orders at once.** Instead of 50 questions about one customer each,
-   ask one question about all of them: "give me the customers whose ids are in this list". Do the
-   same for the items. Now the page needs 3 queries: the orders, their customers, their items.
-8. **Add up the new waiting.** 3 trips at 1.06 ms each: 3 × 1.06 ms = 3.2 ms of waiting. The
-   page took 5.0 ms in our measurement, so the database work was the rest: 5.0 − 3.2 = about 2 ms. The page went
-   from 112 ms to 5 ms, about 22 times faster (112 ÷ 5 = 22.4), and every single query was as fast
-   as before.
+Finding a book takes the clerk the same time either way. What changes is how many times you walk to
+the counter and stand there waiting: 50 walks, or 1. N+1 queries is the first way of working, done
+by code. Here is how each part of the picture maps to the real thing:
+
+| In the library | In your app |
+|---|---|
+| You at your desk, working through a reading list | The app, building one page |
+| The clerk and the closed stacks | The database |
+| A slip with one title on it | One query |
+| Walking to the counter, waiting, walking back | One **round trip**: the query travels to the database and its answer travels back |
+| The clerk finding the book | The database's own work for one query, usually tiny |
+| One slip with all 50 titles | One query that asks about many rows at once |
+
+The picture stops working in one place. A clerk handed 50 slips also has 50 slips to read and
+file, and a database likewise does a fixed amount of work for every query it receives, however
+small the query. Part 2 measures that. For now, the walks are what matter.
+
+### One shop page, five situations
+
+Fix the setup once. An online shop has a "recent orders" page. Its data lives in three tables:
+`orders`, `customers` and `order_items`. Each order row holds the id of its customer
+(`customer_id`), not the customer's name. The items live in their own table, one row per item, and
+each item row points back to its order with `order_id`. For every order on the page, the page shows
+the customer's name and the items.
+
+The code is written the natural way: get the orders, then loop over them, and for each order get
+its customer and its items. To keep the arithmetic in your head, the five situations use round
+numbers: one round trip takes 1 millisecond (ms), and we ignore the database's own work, which is a
+few hundredths of a millisecond per query. The measured numbers come right after them.
+
+**Situation 1: one order.** The detail page of order 17 needs the order, its customer and its
+items. The code asks three questions, one after another:
+
+| Step | Query | Trips so far | Time waiting so far |
+|---|---|---|---|
+| 1 | `SELECT * FROM orders WHERE id = 17` | 1 | 1 ms |
+| 2 | `SELECT * FROM customers WHERE id = 42` (order 17's customer) | 2 | 2 ms |
+| 3 | `SELECT * FROM order_items WHERE order_id = 17` | 3 | 3 ms |
+
+Three trips, 3 ms. Nothing is wrong here: the page needs three kinds of data and asks once for each.
+
+**Situation 2: a list of 3 orders.** Now the page lists orders 17, 18 and 19. The code asks for the
+list, then runs the same two lookups inside the loop, once for each order:
+
+| Step | Query | Trips so far | Time waiting so far |
+|---|---|---|---|
+| 1 | `SELECT * FROM orders ORDER BY id LIMIT 3` | 1 | 1 ms |
+| 2 | the customer of order 17 | 2 | 2 ms |
+| 3 | the items of order 17 | 3 | 3 ms |
+| 4 | the customer of order 18 | 4 | 4 ms |
+| 5 | the items of order 18 | 5 | 5 ms |
+| 6 | the customer of order 19 | 6 | 6 ms |
+| 7 | the items of order 19 | 7 | 7 ms |
+
+Seven trips, 7 ms, still fast. But the shape has changed: the number of queries now depends on how
+many orders are on the page. And each query waits for the one before it, because the loop handles
+one order at a time and needs each answer before it moves on.
+
+**Situation 3: a list of 50 orders.** Same code, a page of 50. The first query returns 50 orders.
+Each order needs two lookups: 50 × 2 = 100 queries. Add the first query: 100 + 1 = 101 queries, one
+after another, so 101 × 1 ms = 101 ms of waiting. The table puts the three page sizes side by side,
+plus a page of 200:
+
+| Orders on the page | Queries: 2 per order + 1 | Time waiting at 1 ms a trip |
+|---|---|---|
+| 1 | 2 × 1 + 1 = 3 | 3 ms |
+| 3 | 2 × 3 + 1 = 7 | 7 ms |
+| 50 | 2 × 50 + 1 = 101 | 101 ms |
+| 200 | 2 × 200 + 1 = 401 | 401 ms |
+
+Read down the last column: each extra order adds two trips, so 2 ms. Nothing in the code changed
+between the rows, only the length of the list.
+
+**Situation 4: the same 50 orders on your laptop.** On a laptop the database runs on the same
+machine, and a trip takes about 0.1 ms instead of 1 ms. Run the same code on the same 50 orders in
+both places:
+
+| | Your laptop | Production |
+|---|---|---|
+| Queries for the page | 101 | 101 |
+| One round trip | 0.1 ms | 1 ms |
+| Time waiting: 101 × one round trip | 101 × 0.1 ms = about 10 ms | 101 × 1 ms = 101 ms |
+
+The number of trips is the same in both columns; only the length of each trip changed. On the
+laptop the page feels instant, so nobody notices while writing it.
+
+**Situation 5: ask about all 50 at once.** Instead of 50 questions about one customer each, ask one
+question about all of them: "give me the customers whose ids are in this list". Do the same for the
+items.
+
+| Step | Query | Trips so far | Time waiting so far |
+|---|---|---|---|
+| 1 | `SELECT * FROM orders ORDER BY id LIMIT 50` | 1 | 1 ms |
+| 2 | `SELECT * FROM customers WHERE id IN (42, 7, ...)`: the customers of all 50 orders | 2 | 2 ms |
+| 3 | `SELECT * FROM order_items WHERE order_id IN (17, 18, ...)`: the items of all 50 orders | 3 | 3 ms |
+
+Three trips, 3 ms, and the same data reaches the page. A page of 200 orders still needs three: the
+lists inside the brackets get longer, the number of trips does not.
+
+**The measured numbers.** We ran this page against a real PostgreSQL database (Part 2 describes the
+setup). With the database on another machine, one round trip measured 1.06 ms, and the page of 50
+took 112 ms. Of that, 101 trips × 1.06 ms = about 107 ms was waiting, so the database's real work
+for all 101 queries was only 112 − 107 = about 5 ms. The batched page took 5.0 ms: 3 trips ×
+1.06 ms = 3.2 ms of waiting, and 5.0 − 3.2 = about 2 ms of work. That is 112 ÷ 5 = about 22 times
+faster, and every single query was as fast as before. On the laptop, where a trip measured 0.1 ms,
+the N+1 page took 17 ms and felt fine.
 
 <Figure caption="The same page of 50 orders, asked for in two ways, with the database 1 ms away. One question per order means 101 trips to the database and back, made one after another: 112 ms. One question per kind of data means 3 trips: 5 ms.">
   <MentalModel />
 </Figure>
 
 In the picture, each double arrow is one trip: a question going to the database and its answer
-coming back. The top half makes 101 of them, so its time is mostly travel. The bottom half makes 3,
-and its time is mostly the database's own work, which was small all along.
+coming back. The top half makes 101 of them, so its time is almost all travel. The bottom half makes 3,
+so there is little travel left to pay for, and the database's own work was small all along.
 
-That is the whole idea. The problem is never that one query is slow. It is that the code asks one
-question per row, and each question costs a trip. The name comes from the count: one query returns
-**N** rows (here N = 50 orders), and then the code runs one more query per row. With one related
-table that is N + 1 queries; our page reads two related tables per order, so it runs 2N + 1 =
-2 × 50 + 1 = 101.
+The name comes from the count. One query returns **N** rows (here N = 50 orders), and then the code
+runs one more query per row. With one related table that is N + 1 queries; our page reads two
+related tables per order, so it runs 2N + 1 = 2 × 50 + 1 = 101.
+
+One thing beginners often confuse: **N+1 is not a slow query.** Every one of the 101 queries is
+fast. Searching the page for "the slow query" finds nothing, and making each query faster barely
+changes the page, because the time is spent on the trips between the queries, not inside them. The
+problem is the number of queries, and that number grows with the data.
 
 Why does nobody notice while writing the code? Because the loop rarely contains the word `SELECT`.
 Most applications read the database through a library that turns rows into objects, and that
 library runs the customer query quietly the moment the code reads `order.customer.name`. The
 building blocks below explain how.
 
-An everyday picture: you need 50 books from a library's closed stacks. You can hand the clerk one
-slip, wait for the book, walk back to your desk, and repeat 50 times. Or you can hand over one slip
-with all 50 titles. Finding each book takes the clerk the same time either way; what you save is the
-walks to the counter: 50 walks become 1, so you save 49. The picture stops working in one place: a busy clerk gets tired of 50 slips,
-and so does a database. Each query costs the database some fixed work of its own, which Part 2
-measures.
+The sentence to remember: **N+1 is not one slow query but too many trips, so ask once per kind of
+data, not once per row.**
 
 ## The building blocks
 
@@ -112,10 +191,10 @@ its answer back to the app.
 arrived, so every round trip is time the request spends waiting. A request that runs its queries
 one after another pays for every trip in full.
 
-**Example.** On a laptop, with the app and the database on the same machine, we measured a round
-trip at 0.098 ms, about a tenth of a millisecond. With the database on another machine 1 ms away it
-was 1.06 ms. With a database far away, 5 ms. The query itself, `select 1`, did no work at all; the
-time is all travel and handling.
+**Example.** The trip times used above were measured with `select 1`, a query that does no work at
+all, so the time is all travel and handling. With the app and the database on the same laptop it
+took 0.098 ms, about a tenth of a millisecond. With the database on another machine 1 ms away it
+took 1.06 ms. With a database far away, 5 ms.
 
 **The precise version.** A round trip includes the network in both directions plus the fixed
 handling on each side: the driver (the library in your app that talks to the database)
@@ -142,11 +221,13 @@ the ORM notices the customer is missing, runs `SELECT * FROM customers WHERE id 
 answer, and hands you the customer. That is **lazy loading**: a related row is loaded at the moment
 the code first touches it, not before.
 
-**The precise version.** Lazy loading is the default in most ORMs for a good reason: loading every
-related row of every object up front would fetch far more data than most pages use. The cost is that
-each touch of a missing relation is one query, and a loop over N objects that touches a relation
-makes N queries. The opposite, loading related rows ahead of time because you know you will need
-them, is called **eager loading**, and every ORM has a way to ask for it.
+**The precise version.** Each touch of a missing relation is one query, so a loop over N objects
+that touches a relation makes N queries. The opposite, loading related rows ahead of time because
+you know you will need them, is called **eager loading**, and every ORM has a way to ask for it.
+
+Lazy loading is not a bug. It is the default in most ORMs for a good reason: on the detail page of
+situation 1 there is no list, and loading every related row of every object up front would fetch
+far more data than most pages use. It turns into N+1 only inside a loop.
 
 ### N, and why the count grows with it
 
@@ -154,19 +235,17 @@ them, is called **eager loading**, and every ORM has a way to ask for it.
 **N+1** because the code then runs one more query for each of those rows.
 
 **Why it matters.** The number of queries, and so the number of round trips, grows with the data.
-A page of 3 orders in a test runs 7 queries and looks fine; a page of 200 orders in production runs
-401.
+That is why a test with 3 orders runs 7 queries and passes, and the same code with 200 orders in
+production runs 401.
 
-**Example.** For our page, with two related tables read per order:
+**Example.** Situation 3 counted it: 2 queries per order plus 1, so 7 queries for 3 orders and 101
+for 50. If the page read only the customer, not the items, it would be 1 per order plus 1: 51
+queries for 50 orders.
 
-- 3 orders: 2 × 3 + 1 = 7 queries.
-- 50 orders: 2 × 50 + 1 = 101 queries.
-- 200 orders: 2 × 200 + 1 = 401 queries.
-
-**The precise version.** With one related table it is N + 1 queries; with k related tables it is
-k × N + 1. A relation of a relation multiplies: if each of the 50 orders also shows the product of
-each of its 5 items, the products add 50 × 5 = 250 more queries. In general that is
-1 + N + N + N × M, where M is the number of items per order. Part 2 works through that case.
+**The precise version.** With k related tables read per row it is k × N + 1 queries. A relation of
+a relation multiplies: if each order also shows the product of each of its items, every item adds
+one more query, so the count grows with the number of orders times the number of items per order.
+Part 2 counts that case.
 
 ### Batching: one question for many rows
 
@@ -176,17 +255,16 @@ per row.
 **Why it exists.** It makes the number of round trips stop depending on N. Fifty customers cost one
 trip, and so do five hundred.
 
-**Example.** The 50 orders on the page belong to, say, 40 different customers (some customers have
-more than one order). Instead of 50 queries like `WHERE id = 42`, the app collects the 40 distinct
-ids and sends one query:
+**Example.** The 50 orders on the page belong to, say, 40 different customers, because some
+customers placed more than one order. So the app first collects the 40 distinct customer ids, then
+sends one query:
 
 ```sql
 SELECT * FROM customers WHERE id IN (3, 7, 42, ...)   -- the 40 ids from the page
 ```
 
-One round trip, 40 rows back. Then it does the same for the items with
-`WHERE order_id IN (17, 18, ...)` and the 50 order ids: one more trip. With the page query that is
-3 queries, for any page size.
+One round trip, 40 rows back. Then the same for the items, with `WHERE order_id IN (17, 18, ...)`
+and the 50 order ids: one more trip. With the page query that is 3 queries, for any page size.
 
 **The precise version.** `IN (...)` is plain SQL: "the value is one of these". After the rows
 arrive, the app matches each row back to its order in memory, which Part 2 shows. ORMs call this
@@ -219,8 +297,7 @@ orders, each with 5 items and 3 payments, and put a small **proxy** between the 
 database: a program that passes the traffic through and holds it back for a set time, to stand in
 for a network. The scripts and our full output are in
 [`examples/n-plus-one-queries`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/n-plus-one-queries).
-The round trip in the first column was measured with a `select 1`, a query that does no work. One
-request for a page of 50 orders:
+One request for a page of 50 orders, at three distances between the app and the database:
 
 | Round trip | 101 queries, one per order | 3 queries, batched |
 |---|---|---|
@@ -228,7 +305,7 @@ request for a page of 50 orders:
 | 1.06 ms, another availability zone | 112.0 ms | 5.0 ms |
 | 5.0 ms, a database far away | 523.7 ms | 17.5 ms |
 
-Part 1 worked through the middle row. The bottom row follows the same rule: 101 trips at 5 ms each
+Part 1 worked through the first two rows. The bottom row follows the same rule: 101 trips at 5 ms each
 is 101 × 5 ms = 505 ms of waiting, and the page took 523.7 ms, so about 523.7 − 505 = 19 ms was work. Batched, 3
 trips at 5 ms is 3 × 5 ms = 15 ms of waiting, and the page took 17.5 ms, so about 17.5 − 15 = 2.5 ms was work. The farther the database, the larger
 the gap: at 5 ms the N+1 page is about 30 times slower (523.7 ÷ 17.5 = 29.9).
@@ -236,17 +313,18 @@ the gap: at 5 ms the N+1 page is about 30 times slower (523.7 ÷ 17.5 = 29.9).
 This is why N+1 survives code review and testing. Test data has three orders, not fifty. Each
 query takes a fraction of a millisecond on the server, so PostgreSQL's **slow query log**, which
 writes down every statement that runs longer than a threshold you set
-(`log_min_duration_statement`), never shows one. And an index, a lookup structure that lets the
-database find a row by a column without reading the whole table, changes nothing, because every one
-of these lookups already finds its row by the **primary key** (the column that identifies each row,
-here `id`) or by an indexed column. The cost appears only when the network is real and N is large,
-which describes production.
+(`log_min_duration_statement`), never shows one. The cost appears only when the network is real
+and N is large, which describes production.
+
+So the page is slow, and the usual tools point nowhere. What do people try first?
 
 ## The obvious fix, and why it breaks
 
-**"Add an index."** The 100 extra queries look up `customers.id` and `order_items.order_id`, and both
-are indexed. Each runs in a few hundredths of a millisecond on the server. An index makes one query
-cheaper; it cannot remove a query or its round trip.
+**"Add an index."** An **index** is a lookup structure that lets the database find a row by a column
+without reading the whole table. But the 100 extra queries already use one: they look up
+`customers.id`, the **primary key** (the column that identifies each row), and
+`order_items.order_id`, which is indexed. Each runs in a few hundredths of a millisecond on the
+server. An index makes one query cheaper; it cannot remove a query or its round trip.
 
 **"Cache the lookups."** A **cache** is a fast store that keeps copies of data you read often, so
 you do not ask the database again. **Redis**, a server that keeps keys and values in memory, is a
@@ -266,10 +344,18 @@ lookup well, but joining two lists multiplies rows, and a `LIMIT` on a JOIN quie
 wrong page. Both get their own section below.
 
 Three neighbours get confused with N+1. A **slow query** is one statement doing too much work, fixed
-by [indexing](/databases/database-indexing/) or rewriting it; N+1 is many cheap statements. **N+1
-API calls** are the same shape over HTTP: one request per item to another service, with the same
-fix, a batch endpoint. And **over-fetching** is the opposite mistake: loading related rows the page
-never uses, which is what eager loading everything by default does.
+by [indexing](/databases/database-indexing/) or rewriting it. **N+1 API calls** are the same shape
+over HTTP: one request per item to another service, with the same fix, a batch endpoint. And
+**over-fetching** is the opposite mistake: loading related rows the page never uses, which is what
+eager loading everything by default does. One line to remember each:
+
+- **Slow query**: one statement, too much work.
+- **N+1 queries**: many cheap statements, one per row.
+- **N+1 API calls**: the same, over HTTP.
+- **Over-fetching**: the cure taken too far, loading what nobody shows.
+
+Of the obvious fixes, only the JOIN cuts the number of trips, and it brings traps of its own. To
+find the fixes that work, start with where the extra queries come from.
 
 ## How it works, piece by piece
 
@@ -283,7 +369,8 @@ diagram shows what that object looks like from the inside.
 </Figure>
 
 The green values came with the page query; the two amber slots are the lazy relations, each one
-query away. The bottom lines are the counts from the building blocks, now including products.
+query away. The first line at the bottom is the count from Part 1; the second adds one more level of
+relations, which the paragraphs below count step by step.
 
 The loop that triggers it rarely looks like database code. It can be any of these:
 
@@ -309,27 +396,11 @@ default plainly: its `FETCH_ONE` mode fetches the missing field for the current 
 is how the N+1 queries problem arises
 ([Django 6.1 docs](https://docs.djangoproject.com/en/6.1/topics/db/fetch-modes/)).
 
-### The fixes at a glance
-
-There are four ways out, and the sections below take them one at a time. Three of them say "these
-50 orders" in one query: a list of keys (`WHERE id IN (...)`, batching), a JOIN that returns orders
-and customers side by side, or a query that nests each order's items inside the order's row. The
-fourth, **pipelining**, keeps all 101 queries but sends them without waiting for each answer.
-
-Before the details, here is how long each takes on the same page. Each bar is one request; the
-longer the bar, the longer the user waits.
-
-<Figure caption="The same page of 50 orders at a 1 ms round trip. The N+1 version spends its 112 ms waiting for 101 round trips, one after another; pipelining, batching or a JOIN each cut it to a few milliseconds.">
-  <Overview />
-</Figure>
-
-The top bar is striped because it is 101 trips laid end to end. The other three fit in under 7 ms.
-The time is almost the same for the three fixes; what differs between them is the data they send
-back and the work they give the database, which the next sections measure.
-
 ### What each extra query costs
 
-Three costs grow with N. The first two hide on a laptop.
+So the number of queries grows with N. Before fixing it, it is worth knowing what each extra query
+actually costs, because the fixes differ in which of these costs they remove. Three costs grow with
+N. The first two hide on a laptop.
 
 **Latency.** Latency is how long one request takes. Part 1 showed it is about one round trip per
 query. Plot it against the page size at a 1 ms round trip:
@@ -373,10 +444,16 @@ can serve 10 × 200 = 2,000 requests a second. The [connection pooling
 page](/databases/connection-pooling/) writes that as a rule: a pool of P connections, each held for
 H seconds per request, serves at most P ÷ H requests a second.
 
-A request holds its connection for all of its queries, round trips included. At a 1 ms round trip
-the batched page holds it for 5 ms, so a pool of 10 serves the 2,000 requests a second we worked
-out above. The N+1 page holds it for 112 ms. One connection can then serve 1,000 ms ÷ 112 ms = about
-8.9 requests a second, and 10 connections serve about 89. Past that, requests queue for a
+A request holds its connection for all of its queries, round trips included. Put the two versions
+of the page through the same pool of 10 at a 1 ms round trip:
+
+| | Batched page | N+1 page |
+|---|---|---|
+| Connection held per request | 5 ms | 112 ms |
+| Requests one connection serves a second | 1,000 ms ÷ 5 ms = 200 | 1,000 ms ÷ 112 ms = about 8.9 |
+| Requests the pool of 10 serves a second | 10 × 200 = 2,000 | 10 × 8.9 = about 89 |
+
+The same pool serves about 22 times fewer N+1 requests. Past 89 a second, requests queue for a
 connection, and they wait while the database itself sits mostly idle.
 
 The simulation below runs both versions behind their own pools, on the same random stream of
@@ -395,9 +472,67 @@ fall over on the day the network between them gets slower: a database moved to a
 further away, or a proxy added in between. Nothing in the code changed, and the database's CPU goes
 down, not up, because the requests spend their time waiting on the network, not on the database.
 
+### The map: five ways out
+
+Every fix attacks the same thing, the round trips the request waits for. They differ in what they
+send back and in the work they give the database. Here they all are before any detail, in the
+order the next sections teach them: from the one you met in Part 1 to the cleverest.
+
+| Fix | The idea in one line | Queries for the page of 50 | Round trips |
+|---|---|---|---|
+| Batch by key | one query per kind of data, with a list of keys: `WHERE id IN (...)` | 3 | 3 |
+| JOIN | one query that returns each order next to its customer | 1 | 1 |
+| JSON aggregate | one query that tucks each order's items inside the order's own row | 1 | 1 |
+| Loader | batching for code that handles one row at a time and never sees the list | 3 | 3 |
+| Pipelining | keep all 101 queries, but send them without waiting for each answer | 101 | 2 |
+
+Before the details, here is how long four of them take on the same page; the loader sends the same
+three queries as batching. Each bar is one request; the longer the bar, the longer the user waits.
+
+<Figure caption="The same page of 50 orders at a 1 ms round trip. The N+1 version spends its 112 ms waiting for 101 round trips, one after another; pipelining, batching or a JOIN each cut it to a few milliseconds.">
+  <Overview />
+</Figure>
+
+The top bar is striped because it is 101 trips laid end to end. The other bars fit in under 7 ms.
+The time is almost the same for every fix; what differs between them is the data they send back and
+the work they give the database, which the next sections measure.
+
+You rarely write these queries by hand. Your ORM writes them when you ask for eager loading, and
+each ORM call produces one of the fixes above. Here is what the common calls send:
+
+| You write | What the ORM sends | Which fix |
+|---|---|---|
+| Django `select_related("customer")` | one query: orders JOIN customers | JOIN |
+| Django `prefetch_related("items")` | one more query: items `WHERE order_id IN (...)` | batch by key |
+| SQLAlchemy `joinedload(Order.customer)` | the same query, with a JOIN added | JOIN |
+| SQLAlchemy `selectinload(Order.items)` | items `WHERE order_id IN (...)`, at most 500 keys per query | batch by key |
+| Rails `preload(:items)` | one more query with `IN` | batch by key |
+| Rails `eager_load(:items)` | the same query, with a JOIN added | JOIN |
+| Rails `includes(:items)` | `preload`, unless a condition mentions the items table; then `eager_load` | either |
+| Laravel `with('items')` | one more query with `IN` | batch by key |
+| Hibernate `@BatchSize` on a relation | lazy loads that collect many keys into one `IN` query | batch by key |
+| Prisma `include: { items: true }` | one query per table, merged in the app | batch by key |
+| Prisma `include` with `relationLoadStrategy: "join"` | one query that nests each order's items as JSON | JSON aggregate |
+
+Same page, two settings. In Django, the plain query `Order.objects.order_by("id")[:50]` with a loop
+that reads `order.customer` and `order.items.all()` runs 101 queries. Change that one line to
+`Order.objects.select_related("customer").prefetch_related("items").order_by("id")[:50]` and leave
+the loop alone:
+
+| | Without eager loading | With `select_related` and `prefetch_related` |
+|---|---|---|
+| Query for the orders | 1 | 1, now with the customers joined in |
+| Queries for the customers | 50, one per order | 0: they came with the orders |
+| Queries for the items | 50, one per order | 1, with all 50 order ids in `IN` |
+| Total | 101 | 2 |
+
+The loop did not change; the line that fetched the orders did. The next sections open each fix, in
+the order of the map.
+
 ### Batch by key: one query per relationship
 
-Part 1 introduced batching. Here is how the rows find their way back to the right orders.
+Part 1 introduced batching: collect the keys, ask once. One question is left: when 40 customers
+and 250 items come back in two piles, how does each row find its way to the right order?
 
 The tool for that is a **hash map** (a `dict` in Python, a `Map` in JavaScript): a table from key to
 value that answers "what is stored under key 42?" in one step, however many keys it holds. Without
@@ -411,6 +546,16 @@ the 50 orders in hand:
    from `order_id` to a list of items.
 4. Walk the orders and attach each one's customer and items from the two maps.
 
+Step 4 on three orders: orders 17 and 30 belong to customer 42 (Asha), order 18 to customer 7
+(Ravi). The customers query returned two rows, so the map holds two entries, 42 → Asha and
+7 → Ravi:
+
+| Order | Its `customer_id` | Looked up in the map | Customer attached |
+|---|---|---|---|
+| 17 | 42 | entry 42 | Asha |
+| 18 | 7 | entry 7 | Ravi |
+| 30 | 42 | entry 42 | Asha: the same row, fetched once, used twice |
+
 That is 3 queries for any page size, and nesting adds one query per level instead of one per row.
 The 351-query page with products becomes 4: orders, customers, items, and one query for the products
 of all 250 items.
@@ -421,11 +566,6 @@ belong to 50 different customers, the batched queries returned 50 orders + 50 cu
 text, and a KB (kilobyte) is a thousand bytes. The N+1 version sent 33 KB for the same content,
 because each of its 101 answers carries its own **result header**, a description of the columns
 that PostgreSQL sends before the rows.
-
-Every ORM has batching. Django calls it `prefetch_related`, Active Record `preload` (and `includes`
-picks it when it can), SQLAlchemy `selectinload`, Laravel `with()`, and Hibernate batch fetching with
-`@BatchSize`. Prisma's `include` does it by default, with one query per table merged in the
-application.
 
 Two details matter at scale. The first is the length of the list. An `IN` list sends every key as
 its own **bind parameter**: the SQL text holds a placeholder such as `$1` or `?`, and the value is
@@ -446,11 +586,26 @@ list of 41 are two different statements, so both fill up with one variant per li
 The other detail is the empty case. An order with no items has no rows in the second result, so code
 that reads `items[order_id]` must default to an empty list, not fail with a missing key.
 
+The sentence to remember: **batching asks once per kind of data, and a map by key puts every row
+back where it belongs.**
+
+Batching costs one trip per kind of data. For the customer, there is only one per order. Could
+the customer come back in the same trip as the order?
+
 ### JOIN, and when rows multiply
 
-A **JOIN** returns one row for every matching combination of rows from the tables it joins. Fetch 50
-orders joined to their customers and you get 50 rows, each with the order's columns and its
-customer's: one query, one round trip, nothing wasted.
+A **JOIN** returns one row for every matching combination of rows from the tables it joins. Picture
+the result as one spreadsheet: each row carries the order's columns and, next to them, the columns
+of the row it matched. Take two orders: order 17 by Asha and order 18 by Ravi. Joined to their
+customers, they come back like this:
+
+| `orders.id` | `orders.total` | `customers.name` |
+|---|---|---|
+| 17 | 1240 | Asha |
+| 18 | 560 | Ravi |
+
+One row per order, and the customer arrives in the same trip. For the page of 50 that is 50 rows:
+one query, one round trip, nothing wasted.
 
 That works because the relation is **many-to-one**: many orders point to one customer, and each
 order has exactly one. For a many-to-one relation the JOIN is the best fix, and it is what Django's
@@ -458,8 +613,19 @@ order has exactly one. For a many-to-one relation the JOIN is the best fix, and 
 documentation recommends joined loading for many-to-one and `selectinload` for collections.
 
 A **collection** is the other direction, **one-to-many**: one order has many items. That is where
-the JOIN turns. Join the orders to their 5 items each and you get 5 rows per order, and every one of
-them repeats the order's and the customer's columns. Join items and payments in the same query and
+the JOIN turns. Say order 17 has 2 items and order 18 has 3. Join the same two orders to their
+customers and their items:
+
+| `orders.id` | `orders.total` | `customers.name` | `order_items.sku` |
+|---|---|---|---|
+| 17 | 1240 | Asha | A12 |
+| 17 | 1240 | Asha | B07 |
+| 18 | 560 | Ravi | C03 |
+| 18 | 560 | Ravi | D44 |
+| 18 | 560 | Ravi | E19 |
+
+Two orders became 5 rows, and every row repeats its order's and its customer's columns. In our test
+data every order has 5 items, so every order comes back as 5 rows. Join items and payments in the same query and
 every item row is repeated once per payment: 5 items × 3 payments = 15 rows per order. That is a
 small **cartesian product**: every combination of two lists, the way 5 shirts and 3 trousers make
 15 outfits.
@@ -479,10 +645,20 @@ our fast test network the JOIN was still a little quicker (3.9 ms against 4.5 ms
 against three), but the multiplication grows with each collection's size: orders with 20 items and
 10 payments would send 20 × 10 = 200 rows each.
 
-The second trap is pagination. `LIMIT 50` on a JOIN limits joined rows, not orders. We ran
-`SELECT ... FROM orders JOIN order_items ... ORDER BY orders.id LIMIT 50` and got 10 orders: each
-order produces 5 rows, so 50 rows ÷ 5 rows per order = 10 orders, each with its 5 items. The page
-must be chosen first, in a **subquery** (a query inside another query), and joined after:
+The second trap is pagination, and it is the one beginners most often get wrong: **`LIMIT` counts
+rows of the result, not orders.** In the five-row table above, `LIMIT 2` returns the first two rows,
+which are both order 17: a "page of 2 orders" with one order on it. `LIMIT 3` returns order 17 and
+the first item of order 18, an order cut off halfway through its items.
+
+On the real page we ran `SELECT ... FROM orders JOIN order_items ... ORDER BY orders.id LIMIT 50`.
+Put it next to the version that picks the orders first:
+
+| | `LIMIT 50` on the JOIN | 50 orders chosen first, then joined |
+|---|---|---|
+| Rows returned | 50 | 50 orders × 5 items = 250 |
+| Orders on the page | 50 rows ÷ 5 rows per order = 10 | 50 |
+
+The page must be chosen first, in a **subquery** (a query inside another query), and joined after:
 
 ```sql
 SELECT o.*, i.*
@@ -491,13 +667,27 @@ LEFT JOIN order_items i ON i.order_id = o.id
 ORDER BY o.id, i.id;
 ```
 
-The inner query picks exactly 50 orders; the outer query attaches their items, however many rows
-that makes. (`LEFT JOIN` keeps an order on the page even when it has no items.) SQLAlchemy does this wrapping for you when a joined eager load meets `LIMIT`, `OFFSET` or
+The inner query picks exactly 50 orders, starting from the order id passed in as `$1`; the outer
+query attaches their items, however many rows that makes. (`LEFT JOIN` keeps an order on the page even when it has no items.) SQLAlchemy does this wrapping for you when a joined eager load meets `LIMIT`, `OFFSET` or
 `DISTINCT`. When you write the JOIN yourself, it is your job.
 
-PostgreSQL offers a way to get one query without repeated rows: build each order's items into a
-**JSON array** (a list written in JSON, like `[[1, "A12", 2, 499], [2, "B07", 1, 1299]]`) inside the
-order's own row.
+The sentence to remember: **JOIN what there is one of; a JOIN to a list multiplies rows and breaks
+`LIMIT`.**
+
+### One row per order: a JSON aggregate
+
+The JOIN repeats the order on every item row. Batching avoids that but takes one trip per table. Is
+there a query that sends each order once, with its items, in one trip? PostgreSQL offers one: build
+each order's items into a **JSON array** (a list written in JSON, like `["A12", "B07"]`) inside the
+order's own row. The same two orders as above would come back as two rows:
+
+| `orders.id` | `customers.name` | `items.list` (shortened to the SKUs) |
+|---|---|---|
+| 17 | Asha | `["A12", "B07"]` |
+| 18 | Ravi | `["C03", "D44", "E19"]` |
+
+One row per order, nothing repeated, and `LIMIT` counts orders again. The real query builds a
+small array for every item, with its id, SKU, quantity and price:
 
 ```sql
 SELECT o.*, c.name, items.list
@@ -519,12 +709,15 @@ It returned 50 rows and 14 KB, the smallest result of all, in one round trip. Pr
 ([Prisma, 2024](https://www.prisma.io/blog/prisma-orm-now-lets-you-choose-the-best-join-strategy-preview)).
 The price is on the server: building JSON took enough CPU that our 4 cores served 2,558 of these
 requests a second against 3,462 batched, about a quarter fewer (3,462 − 2,558 = 904, and
-904 ÷ 3,462 = 26%). One query is not automatically less work than three.
+904 ÷ 3,462 = 26%).
+
+The sentence to remember: **one query is not automatically less work than three; a JSON aggregate
+saves bytes and trips and spends database CPU.**
 
 ### When there is no loop to fix: batching loaders
 
-Batching assumes one piece of code can see all 50 orders. Sometimes none can. Three ideas explain
-where and why.
+Batching and JOINs both assume one piece of code can see all 50 orders and rewrite the query for
+them. Sometimes no code can.
 
 **GraphQL and resolvers.** **GraphQL** is a way of building APIs where the client sends a query
 describing the exact fields it wants, such as "orders, and for each order its customer's name".
@@ -533,6 +726,26 @@ endpoint can serve many screens without a custom endpoint each. For our page, th
 `Order.customer` is called once per order, with that one order, and has no idea that 49 others are
 being resolved next to it. Each call looks up one customer: N+1, with no loop anywhere in your code
 to fix. Nested serializers and per-row permission checks have the same shape.
+
+Picture a waiter at a table of six. A careless waiter takes the first person's order, walks to the
+kitchen, comes back, takes the second person's order, and walks again: six walks. A good waiter
+goes round the table writing every order on one notepad, and walks to the kitchen once, after
+everyone has had their turn. Nobody at the table ordered any differently; the waiter did the
+collecting.
+
+| At the restaurant | In the code |
+|---|---|
+| Each diner ordering one dish | Each resolver asking for one customer: `load(42)` |
+| The waiter with a notepad | A **loader**: an object that collects the keys the resolvers ask for |
+| Two diners ordering the same dish, written down once | The same customer asked for twice, fetched once |
+| "Everyone at the table has had their turn" | The end of the current tick of the event loop, explained below |
+| One walk to the kitchen | One batched query: `WHERE id IN (...)` |
+| Each diner getting their own plate | Each resolver getting its own customer back |
+
+The picture stops working in one place. A waiter can see the whole table and knows when everyone
+has ordered. A loader cannot see how many resolvers will call it. It needs a signal that everyone
+ready to ask has asked, and that signal comes from how asynchronous code runs, which takes two
+more ideas.
 
 **Promises.** A **promise** (in JavaScript; Python's asyncio calls it a **future**) is a placeholder
 for a value that will arrive later. Code that needs the value writes `await`, which pauses that
@@ -546,9 +759,23 @@ network or a timer, then runs the next set. One pass through "everything that is
 called a **tick**. When 50 resolvers start together, all 50 run up to their first `await` within one
 tick, before any database answer has arrived.
 
-A **loader**, popularised by Facebook's open-source DataLoader library, uses that tick. Each call to
-`load(key)` writes the key down and returns a promise. When the tick ends, the loader sends one
-query for every key it collected and fills in all the promises:
+A loader, popularised by Facebook's open-source DataLoader library, uses that tick as its "everyone
+has ordered" signal. Each call to `load(key)` writes the key down and returns a promise. The first
+call also schedules a send for the end of the tick. When the tick ends, the loader sends one query
+for every key it collected and fills in all the promises.
+
+Follow three orders through it: order 17 and order 30 belong to customer 42, and order 18 to
+customer 7. Their three resolvers start together.
+
+| Step | What happens | Keys on the loader's list | Queries sent |
+|---|---|---|---|
+| 1 | The resolver for order 17 calls `load(42)`. The loader writes 42 down, schedules a send for the end of the tick, and returns a promise | 42 | 0 |
+| 2 | The resolver for order 18 calls `load(7)` | 42, 7 | 0 |
+| 3 | The resolver for order 30 calls `load(42)`. 42 is already on the list, so it gets the same promise as order 17 | 42, 7 | 0 |
+| 4 | Every resolver is now paused at its `await`, so the tick ends and the scheduled send runs: `WHERE id IN (42, 7)` | empty | 1 |
+| 5 | Two rows come back. The loader fills in the promises: orders 17 and 30 get customer 42, order 18 gets customer 7 | empty | 1 |
+
+Three lookups, one query. The step-through shows the same thing at the size of the real page:
 
 <StepThrough
   title="A loader turns 50 customer lookups into one query"
@@ -576,19 +803,38 @@ have run, and requires the batch function to return one result per key, in the o
 ([graphql/dataloader](https://github.com/graphql/dataloader)). Our example builds the same thing in
 about 30 lines.
 
+One thing beginners often confuse: **a loader does not make the lookups run in parallel.** It
+delays each lookup by one tick so that all of them can share one query.
+
 ORMs have started doing the same for ordinary loops. Django 6.1 (August 2026) adds fetch modes: with
-`QuerySet.fetch_mode(models.FETCH_PEERS)`, the first time any book reads `book.author`, Django
-fetches the authors of every book that came from the same query, in one query. It covers foreign keys
-(a column pointing at another table's row, like `customer_id`) and one-to-one fields, not reverse
-collections such as `author.books`. Laravel 12.8 (April 2025) added
+`QuerySet.fetch_mode(models.FETCH_PEERS)`, the first time any order reads `order.customer`, Django
+fetches the customers of every order that came from the same query, in one query. It covers foreign
+keys (a column pointing at another table's row, like `customer_id`) and one-to-one fields, not
+reverse collections such as `customer.orders`. Laravel 12.8 (April 2025) added
 `Model::automaticallyEagerLoadRelationships()`, which does the same for Eloquent collections. Both
 turn N+1 into 2 queries (the list, then all its peers' related rows) without touching the loop, at
 the cost of loading for all peers whether the code needs them or not.
 
+The sentence to remember: **a loader is a waiter with a notepad: it waits one tick so that many
+one-row lookups become one query.**
+
 ### Pipelining: the same queries, one round trip
 
-Sometimes the code cannot be restructured: a library's loop, a **migration** script (one that changes the database's structure or data), a
-batch of writes.
+Every fix so far changed the queries. Sometimes the code cannot be restructured at all: a library's
+loop, a **migration** script (one that changes the database's structure or data), a batch of
+writes. Can the waiting go away while the queries stay exactly as they are?
+
+Go back to the library. Batching wrote 50 titles on one slip. There is a third way to work: write
+50 separate slips, hand them all over in one visit, and let the clerk pass each book back as it is
+found. You still made 50 requests, and the clerk still read 50 slips, but you walked to the counter
+once.
+
+| In the library | With pipelining |
+|---|---|
+| 50 separate slips | 50 separate queries, unchanged |
+| Handing them all over in one visit | Sending every query without waiting for the answer to the one before |
+| The clerk working through the slips in order | The database running the queries one by one, in the order sent |
+| Books passed back as each is found | Answers streaming back, in the same order |
 
 **What it is.** **Pipelining** sends many queries one after another without waiting for each
 answer, and reads the answers as they stream back.
@@ -609,16 +855,25 @@ the 33 KB of results is the same. And a pipeline only helps queries that do not 
 answers. The lookups need the customer ids from the page query, so a real pipeline here takes two
 round trips: the page, then the 100 lookups together.
 
+One thing beginners often confuse: **pipelining is neither batching nor running queries in
+parallel.** The database still receives 101 separate statements and runs them one after another on
+one connection. Only the waiting between them is gone.
+
+The sentence to remember: **pipelining removes the waiting, not the work.**
+
 ### Catching it before production
 
-N+1 comes back quietly, because adding one field to a serializer can add N queries. Three defences
+Every fix above can come undone quietly: adding one field to a serializer can add N queries, and
+the page still passes its tests with three rows. How do you notice before users do? Three defences
 work, from cheapest to most thorough.
 
 **Make lazy loading loud in development and tests.** Most ORMs can turn a lazy load into an error,
 often called **strict loading**: Rails' `strict_loading` (with `mode: :n_plus_one_only`, only loads
 that would cause N+1 raise), SQLAlchemy's `raiseload("*")`, Django 6.1's `FETCH_RAISE`, Laravel's
-`Model::preventLazyLoading(! app()->isProduction())`. Run the test suite with it on; in production,
-log the violation instead of failing the request.
+`Model::preventLazyLoading(! app()->isProduction())`. With it on, the loop from situation 3 stops at
+its first `order.customer` with an error that names the relation, instead of quietly running 100
+queries. Run the test suite with it on; in production, log the violation instead of failing the
+request.
 
 **Test the query count, not the query.** Run the endpoint with 10 rows, then with 100, and fail if
 the number of queries changed. A fixed number such as "at most 5 queries" breaks every time someone
@@ -630,6 +885,9 @@ slowest requests run far more queries than usual. An **APM** (application perfor
 tool records how long each step of a request took; each step it records is a **span**, and one span
 can contain others, so a request's span contains one span per query. Such a tool can spot the
 pattern itself: a run of similar query spans one after another, all inside one parent.
+
+The sentence to remember: **test that the query count stays flat as the data grows, because the
+count, not the time, is what a laptop cannot hide.**
 
 ## Choosing between them
 
@@ -650,6 +908,14 @@ where resolvers or serializers hide the loop. Reach for a JSON aggregate when th
 nested JSON anyway and the database has CPU to spare, and for pipelining only when the queries cannot
 be merged. Whatever you pick, add the query-count test, because the fix is one new field away from
 coming undone.
+
+One line to remember each:
+
+- **Batch by key**: one query per kind of data, rows matched back by key.
+- **JOIN**: for what there is one of; lists multiply rows.
+- **JSON aggregate**: one row per order, paid for in database CPU.
+- **Loader**: a waiter with a notepad, for code that never sees the list.
+- **Pipelining**: the same queries, without the waiting between them.
 
 ## Build it yourself
 
