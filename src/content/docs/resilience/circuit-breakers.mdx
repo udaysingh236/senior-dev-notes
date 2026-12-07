@@ -1,12 +1,12 @@
 ---
 title: Circuit Breakers
-description: Why a service that keeps calling a dead dependency goes down with it, even with a good timeout, and how a circuit breaker stops the calls for a while and then checks for recovery, explained from zero with one page and one Reviews service, then in depth. The closed, open and half-open states, what counts as a failure, count and time windows, minimum calls, how long to stay open, trial calls, where breaker state lives, why one breaker for a sharded service turns a partial failure into a total one, fallbacks, breakers with retries, adaptive throttling, and the defaults of Resilience4j, Polly, Envoy and opossum.
+description: Why a service that keeps calling a dead dependency goes down with it, even with a good timeout, and how a circuit breaker stops the calls for a while and then checks for recovery, explained from zero with one page and one Reviews service, then in depth. The closed, open and half-open states, what counts as a failure, the five ways to decide "stop calling", count and time windows, minimum calls, how long to stay open, trial calls, where breaker state lives, why one breaker for a sharded service turns a partial failure into a total one, fallbacks, breakers with retries, adaptive throttling, and the defaults of Resilience4j, Polly, Envoy and opossum.
 tagline: When another service keeps failing, stop calling it for a while, so your own service stays up and the other one gets room to recover.
 difficulty: intermediate
 track: resilience
 prerequisites: [timeouts, retries-and-backoff]
 next: [bulkheads, load-shedding, graceful-degradation, health-checks-and-probes]
-lastReviewed: 2026-11-18
+lastReviewed: 2026-12-07
 sidebar:
   order: 3
 ---
@@ -37,43 +37,175 @@ through to check whether Reviews is back, and when that call succeeds, normal ca
 
 ## The idea in plain words
 
-Follow one page through one bad minute. The **Product** service builds product pages. For every
-page it calls the **Reviews** service and waits for the answer. Reviews is a **dependency** of
-Product: a service Product calls while it works.
+### The picture: a phone nobody answers
 
-1. **The setup.** Product can work on 20 pages at the same time and no more. Each of those 20
-   places is called a **worker** (the building blocks below explain workers). A page keeps its
-   worker from the moment it starts until it is sent, including the time spent waiting for Reviews.
-2. **A normal day.** 200 pages are requested every second. Each page needs 10 ms of Product's own
-   work plus a call to Reviews that takes about 40 ms, so a page holds its worker for
-   10 + 40 = 50 ms. Every second, Product needs 200 × 50 ms = 10,000 ms of worker time, which is 10
-   seconds of work packed into each second. Each worker gives one second of its time per second, so
-   about 10 workers are busy at any moment, out of 20. Plenty of room.
-3. **The timeout.** Product waits at most 300 ms for Reviews. On a normal day almost no call comes
-   near that, so the limit never fires. It is there for the bad day.
-4. **The bad day.** At 10:00:00, the database behind Reviews stops answering, and Reviews stops
-   answering too. Every call from Product now waits the full 300 ms and then fails. So every page
-   holds its worker for 10 + 300 = 310 ms, which is 0.31 seconds.
-5. **Product runs out of workers.** 200 pages a second, each holding a worker for 0.31 seconds,
-   need 200 × 0.31 = 62 workers busy at any moment. Product has 20. Turned around, 20 workers that
-   are each held for 0.31 s can finish at most 20 ÷ 0.31 ≈ 64 pages a second. The other
-   200 − 64 = 136 pages a second find no free worker and fail. That is 136 out of every 200, about
-   2 pages in 3. The timeout worked exactly as designed; there are too many timeouts.
-6. **Catching the error does not help.** Product already shows the page without reviews when the
-   call fails. But the error arrives only after the 300 ms wait. The fallback is right; it comes
-   300 ms too late, and the worker is held all that time.
-7. **The idea: stop calling.** Product keeps a record of how its last 20 calls to Reviews ended.
-   When at least 10 of those 20 have failed, it concludes that Reviews is down and stops calling it
-   for 5 seconds. This switch is the circuit breaker, and "stopped" is called **open**.
-8. **While the breaker is open.** A page does not call Reviews at all. It gets an immediate "not
-   calling Reviews" error, shows the page without reviews, and is done in 10 ms. 200 pages a second
-   × 0.01 s = 2 workers busy. Every page is served again, without reviews.
-9. **Reviews gets room to recover.** Without the breaker, Reviews kept receiving about 64 calls a
-   second, all the calls Product's 20 workers could send, each one asking a struggling service for
-   work. With the breaker open it receives almost nothing, which makes restarting much easier.
-10. **Checking whether Reviews is back.** After 5 seconds the breaker lets one call through, a
-    **trial call**. If it fails, the breaker stays open for another 5 seconds. If it succeeds, the
-    breaker **closes**: normal calls resume and pages show reviews again.
+Picture a bank branch with 20 counter clerks. For every customer, the clerk phones the rewards
+desk at head office to look up the customer's reward points, so they can be printed on the receipt.
+The points are a nice extra: a receipt without them is still a receipt. While a clerk waits on the
+phone, they cannot serve anyone else. The branch already has a rule on the wall: "if the rewards
+desk has not answered in 30 seconds, hang up and print the receipt without points".
+
+One morning the rewards desk's phones go dead. Every clerk now waits the full 30 seconds for every
+customer, hangs up, and prints the receipt without points. The rule works exactly as written, and
+yet the line at the door grows, because every customer now takes 30 seconds longer than needed.
+The clerks spend most of their day listening to a phone that nobody will pick up.
+
+A sensible manager steps in. A sheet by the phones records how the last 20 calls ended: answered,
+or not. When 10 of those 20 went unanswered, the manager hangs a sign: "Rewards desk not answering.
+Do not phone for the next 5 minutes; print receipts without points." The clerks skip the call and
+serve every customer at normal speed. When the 5 minutes are up, one clerk tries one call. If
+nobody answers, the sign stays up for another 5 minutes. If someone answers, the sign comes down
+and every clerk phones again.
+
+That manager, with the sheet and the sign, is a circuit breaker. Every part of the picture has a
+twin in software:
+
+| At the bank | In software |
+|---|---|
+| The branch | Your service, here called **Product**, which builds product pages |
+| One customer | One request, here one product page |
+| A clerk | A **worker**: the part of a server that handles one request at a time |
+| The 20 clerks | The **worker pool**: the fixed number of workers the server has |
+| The line at the door | The **queue**: requests waiting for a free worker |
+| The rewards desk | The **Reviews** service, which Product calls for every page |
+| Reward points on the receipt | Reviews on the page: nice to have, not needed |
+| "Hang up after 30 seconds" | A **timeout**: a limit on how long one call waits (here 300 ms) |
+| A receipt printed without points | A **fallback**: the page shown without reviews |
+| The sheet of the last 20 calls | The breaker's record of how recent calls ended |
+| The sign "do not phone" | The breaker is **open**: calls are not made |
+| One clerk trying one call after 5 minutes | A **trial call**, made while the breaker is **half-open** |
+| Taking the sign down | The breaker **closes**: calls are made again |
+
+Reviews is a **dependency** of Product: a service Product calls while it works.
+
+The picture stops working in two places. In the branch, the manager is one person who sees every
+call; in software, the breaker is a small piece of code that runs before and after every call and
+checks its record in far less than a millisecond. And a busy service runs as many identical copies
+on many servers, each with its own breaker that learns on its own. Part 2 comes back to that.
+
+:::caution[One thing beginners often confuse: "open" means stopped]
+The name comes from the circuit breaker in your home's fuse box (in India, the MCB, short for miniature circuit breaker). When a fault
+makes too much current flow, it trips and cuts the circuit, so the wires do not overheat and the
+rest of the house keeps working. In electrical words, a **closed** circuit lets current flow and an
+**open** one does not. Software kept those words: a closed breaker lets calls through, and an open
+breaker stops them. So "the breaker is open" does not mean "open for business"; it means "no calls
+are going out". One more difference from your fuse box: a home breaker stays off until a person
+flips it back, while a software breaker tests the line itself, with a trial call, and closes on its
+own.
+:::
+
+### One small setup
+
+Fix the numbers once. Every scenario below uses them and changes one thing.
+
+- Product has **20 workers**.
+- **200 pages** are requested every second, and every page calls Reviews once. A page arrives
+  every 1,000 ms ÷ 200 = 5 ms.
+- A page needs **10 ms** of Product's own work plus a call to Reviews that takes about **40 ms**. A
+  page keeps its worker from start to finish, waiting included, so it holds the worker for
+  10 + 40 = **50 ms**.
+- Product waits at most **300 ms** for Reviews: that is the timeout.
+- A page that finds all 20 workers busy waits in a **queue** of at most **40** pages. When the
+  queue is full, Product refuses the new page at once with `503 Service Unavailable`.
+- The breaker keeps the results of the **last 20 calls**. It opens when **10 of those 20** have
+  failed, stays open for **5 seconds**, and then lets **one trial call** through.
+
+Two small pieces of arithmetic carry the rest of Part 1.
+
+**How many workers a load keeps busy.** If one page arrives each second and holds a worker for half
+a second, a worker is busy half of every second: on average, half a worker. If 4 such pages arrive
+each second, they keep 4 × 0.5 = 2 workers busy. The rule is: workers busy = pages per second ×
+seconds each page holds a worker. For our setup, 50 ms is 50 thousandths of a second, which is
+0.05 s, so 200 × 0.05 = **10 workers** are busy on a normal day, out of 20. The
+[timeouts page](/resilience/timeouts/) builds this rule step by step.
+
+**A share as a percentage.** "10 of the last 20 failed" is a share: 10 ÷ 20 = 0.5, a half. A
+percentage is the same share written as a number out of 100: 0.5 × 100 = 50%. So the breaker opens
+when **50%** of the last 20 calls failed, and 50% is its **threshold**, the line it acts at.
+
+### Scenario 1: a normal day
+
+Reviews is healthy, but even healthy services fail now and then: say 1 call in 1,000 gets an
+error. At 200 calls a second, that is 200 ÷ 1,000 = 0.2 failures a second, or one failure every
+1 ÷ 0.2 = 5 seconds. The last 20 calls are the calls of the last 20 × 5 ms = 100 ms.
+
+| Moment | Failures in the last 20 calls | Share failed | Breaker | Workers busy |
+|---|---|---|---|---|
+| Most of the time | 0 | 0 ÷ 20 = 0% | closed | 10 |
+| Right after the odd failure | 1 | 1 ÷ 20 = 5% | closed | 10 |
+| 100 ms later, 20 newer calls | 0 | 0% | closed | 10 |
+
+What to notice: on a normal day the breaker does nothing at all. A single failure stays in its
+record for only a tenth of a second, until 20 newer calls push it out.
+
+### Scenario 2: a short blip, right at the edge
+
+Now Reviews restarts, and for a moment every call gets an error back at once instead of an answer.
+Watch the record as the failures arrive one by one (the calls before them all succeeded):
+
+| After failure number | Failures in the last 20 calls | Share failed | Breaker |
+|---|---|---|---|
+| 1 | 1 | 1 ÷ 20 = 5% | closed |
+| 5 | 5 | 5 ÷ 20 = 25% | closed |
+| 9 | 9 | 9 ÷ 20 = 45% | closed |
+| 10, if one more fails | 10 | 10 ÷ 20 = 50% | **opens** |
+
+What to notice: a blip of up to 9 failures leaves the breaker closed; it does not even notice. If
+the blip ends at 9, the next 20 calls succeed and push those failures out of the record within
+100 ms. The tenth failure is the edge: 50% is "at the threshold", and the breaker opens at or
+above it. Where to draw that line is a setting, and Part 2 shows how to choose it.
+
+### Scenario 3: Reviews stops answering, and there is no breaker
+
+At 10:00:00, the database behind Reviews stops answering, and Reviews stops answering too. Every
+call from Product now waits the full 300 ms and then fails. So every page holds its worker for
+10 + 300 = 310 ms, which is 0.31 s. (To keep the table simple, assume the calls already in progress
+at 10:00:00 still get their answers.)
+
+| Time after 10:00:00 | Pages stuck waiting on Reviews | Free workers | What happens to new pages |
+|---|---|---|---|
+| 0 ms | 0; 10 workers are finishing normal pages | 10 | served, but they get stuck too |
+| 50 ms | one page every 5 ms, so 50 ÷ 5 = 10 | 10; the normal pages took at most 50 ms and are done | served, and stuck |
+| 100 ms | 100 ÷ 5 = 20 | 0: the pool is full | join the queue; its 40 places fill in 40 × 5 = 200 ms, so from about 300 ms new pages are refused with `503` |
+| 1 s, 10 s, until Reviews returns | 20 | 0 | 64 a second get a worker; the queue stays full, so the other 136 a second are refused |
+
+Where the last row comes from: each worker is now busy 0.31 s per page, so 20 workers finish at
+most 20 ÷ 0.31 ≈ 64 pages a second. The other 200 − 64 = 136 pages a second find no free worker and
+a full queue, and are refused. That is 136 out of every 200, about 2 pages in 3. Seen the other way, 200 pages a second
+holding a worker for 0.31 s each would need 200 × 0.31 = 62 workers, and Product has 20.
+
+The fallback is not the problem. Product does show the page without reviews when the call fails;
+but the failure arrives only after the 300 ms wait, and the worker is held all that time. The
+fallback is right; it comes 300 ms too late. The timeout worked exactly as designed. There are too
+many timeouts.
+
+### Scenario 4: the same outage, with the breaker
+
+Same outage, same traffic. This time the breaker counts the failures as they arrive:
+
+| Time | What happens | Failures in the last 20 calls | Breaker | Workers stuck on Reviews |
+|---|---|---|---|---|
+| 10:00:00.000 | Reviews stops answering; pages keep calling it | 0 | closed | climbing; all 20 by .100 |
+| 10:00:00.300 | the first call's 300 ms runs out: the first failure | 1 | closed | 20 |
+| 10:00:00.345 | the tenth failure | 10 of 20 = 50% | **open** | 20, still waiting |
+| 10:00:00.645 | the last calls made before the breaker opened time out | (not counted) | open | 0 |
+| after .645 | pages skip Reviews and take 10 ms each | (not counted) | open | 0; 200 × 0.01 = 2 workers busy |
+
+Where the times come from. Calls were made 5 ms apart, so they fail 5 ms apart: the tenth failure
+comes 9 gaps after the first, 9 × 5 = 45 ms later, at 300 + 45 = 345 ms. The other 10 places in
+the record still hold successes from right before the outage, so that is 10 failures in 20. The
+last calls made before the breaker opened started right before .345 and end 300 ms later, at
+.345 + .300 = .645. Their results are ignored: the breaker has already decided.
+
+For about half a second pages still fail, the price of learning that Reviews is down. After that,
+every page is served, without reviews, in 10 ms. The two runs side by side:
+
+| Reviews down, same traffic | No breaker | With the breaker, once open |
+|---|---|---|
+| A page holds a worker for | 10 + 300 = 310 ms | 10 ms |
+| Workers needed | 200 × 0.31 = 62, out of 20 | 200 × 0.01 = 2 |
+| Pages that fail, each second | 136 of 200 | 0 |
+| Calls Reviews receives, each second | about 64, all Product's workers can send | almost none: one trial every few seconds |
 
 <Figure caption="Reviews has stopped answering. Without a breaker, every page waits the 300 ms timeout, which needs about 62 workers when Product has 20, so about 2 pages in 3 fail. With the breaker open, pages skip the call and are served without reviews in 10 ms, which needs 2 workers.">
   <MentalModel />
@@ -83,82 +215,62 @@ The picture shows the trade. Without the breaker, the page pays 300 ms per call 
 it already knows: Reviews is down. With the breaker, it pays that price for the first few calls,
 then stops paying and serves a slightly poorer page at full speed.
 
-Here is the bad minute with real times, from the runnable example on this page. Reviews stops
-answering at 10:00:00.000. The first call fails when its 300 ms timeout runs out, at
-10:00:00.300. Product makes a call every 1,000 ÷ 200 = 5 ms, so the calls behind it fail 5 ms apart:
-the tenth failure comes 9 gaps of 5 ms after the first, 9 × 5 = 45 ms later, at 300 + 45 = 345 ms,
-which is 10:00:00.345. The other 10 places in the 20-call record still hold successes from right
-before the outage, so that makes 10 failures in the last 20 calls, and the breaker opens. Trials at 10:00:05.345, 10:00:10.645 and 10:00:15.945 each fail after 300 ms. Each
-trial starts 5 seconds after the last one failed, so the trials are 5 + 0.3 = 5.3 seconds apart.
-Reviews comes back at 10:00:20. The next trial, at 10:00:21.245, succeeds, and the breaker closes.
-For the rest of its 20-second outage Reviews received 3 trial calls, instead of about
-64 × 20 = 1,280 calls without a breaker, and pages showed reviews again 1.2 seconds after Reviews
-recovered.
+The last row of the table is the second gift. Without the breaker, a struggling Reviews keeps
+receiving about 64 calls a second, each one asking it for work while it tries to restart. With the
+breaker open, it receives almost nothing, which makes recovering much easier.
 
-An everyday picture: the circuit breaker in your home's fuse box (in India, the MCB). When a fault
-makes too much current flow, the breaker trips and cuts the circuit, so the wires do not overheat
-and the rest of the house keeps working. The software breaker borrowed the name and its words: in a
-home, a **closed** circuit lets current flow, so a closed software breaker lets calls flow, and an
-open one stops them. The picture stops working in one place: a home breaker stays off until a
-person flips it back. A software breaker tests the line itself, with a trial call, and closes on
-its own.
+### Scenario 5: finding out that Reviews is back
+
+The breaker cannot stay open for ever; Reviews will come back. Five seconds after it opened, the
+breaker goes half-open, and the next page's call becomes the trial. Reviews comes back at
+10:00:20.
+
+| Time | Event | Breaker |
+|---|---|---|
+| 10:00:05.345 | 5 s since it opened: the next call is the trial | half-open |
+| 10:00:05.645 | the trial times out after 300 ms | open, for another 5 s |
+| 10:00:10.645 | the next trial | half-open |
+| 10:00:10.945 | it times out | open |
+| 10:00:15.945 | the next trial | half-open |
+| 10:00:16.245 | it times out | open |
+| 10:00:20.000 | Reviews is back, but nobody has checked yet | still open |
+| 10:00:21.245 | the next trial | half-open |
+| 10:00:21.277 | Reviews answers in 32 ms | **closed**: pages show reviews again |
+
+What to notice: each trial starts 5 seconds after the last one failed, and a failing trial takes
+0.3 seconds, so trials are 5 + 0.3 = 5.3 seconds apart. During its 20-second outage Reviews received
+3 trial calls, instead of about 64 a second × 20 seconds = 1,280 calls without a breaker. And pages
+showed reviews again at 21.277 − 20 = 1.277 seconds, about 1.3 seconds, after Reviews recovered:
+the cost of only checking every few seconds.
+
+These times are not made up for the page: they come from the runnable example in "Build it
+yourself", which runs exactly this setup.
 
 ## The building blocks
 
-Seven ideas carry the rest of the page. Each gets a plain sentence, the reason it exists, a small
-example, and then its precise version.
+The scenarios used five ideas in plain words. Here each one gets its precise version.
 
-### A worker and a worker pool
+### A worker pool and a timeout
 
-**What it is.** A **worker** is the part of a server that handles one request at a time. A **worker
-pool** is the fixed set of workers the server has.
+**What they are.** A **worker** handles one request at a time, and the **worker pool** is the fixed
+set of workers a server has. A **timeout** is a limit on how long the caller waits for one call;
+when it runs out, the caller stops waiting and gets an error.
 
-**Why it exists.** Every request in progress uses memory and other resources, so a server cannot
-take on unlimited requests at once. It sets a fixed number and makes the rest wait or turns them
-away.
+**Why they exist.** Every request in progress uses memory and other resources, so a server takes on
+a fixed number at once and makes the rest wait in a **queue** or turns them away, usually with
+`503 Service Unavailable`. A call can end three ways: an answer, an error, or never; a timeout turns
+"never" into an error after a known time, so a worker is not held for ever.
 
-**Example.** Product has a pool of 20 workers. Page request number 21 arrives while all 20 are
-busy. It waits in a line, called a **queue**, until a worker is free. If the queue is full too,
-Product refuses it at once, usually with `503 Service Unavailable`.
+**Example.** Product's pool has 20 workers and its timeout on Reviews is 300 ms. A call that gets no
+answer fails at 300 ms, and its worker is free again.
 
 **The technical version.** A worker can be a **thread** (one line of work inside a program), a
-**process** (one running copy of the program), or a slot under a limit on how many requests an
+**process** (one running copy of a program), or a slot under a limit on how many requests an
 **async** server handles at once (an async server handles many requests on one thread, switching
-between them while they wait). In every case a request holds its worker until it finishes, and
-waiting for a dependency counts as holding it. The [timeouts page](/resilience/timeouts/) covers
-workers in depth.
-
-### How many workers a load keeps busy
-
-**What it is.** The number of workers busy at any moment is, on average, the number of requests per
-second times how many seconds each request holds its worker.
-
-**Why it exists.** It turns "Reviews is slow" into a number you can compare with the pool. Double
-how long each page holds a worker and you need twice the workers, at the same traffic.
-
-**Example.** 200 pages a second, each holding a worker for 50 ms. First turn milliseconds into
-seconds: 50 ms is 0.05 s. Then multiply: 200 × 0.05 = 10 workers busy. If each page instead holds
-its worker for 310 ms, that is 0.31 s, and 200 × 0.31 = 62 workers.
-
-**The technical version.** This is **Little's law**: items in a system = arrival rate × time each
-item spends there. Read the other way round, a pool can serve at most workers ÷ time held:
-20 ÷ 0.31 s ≈ 64 requests a second.
-
-### A timeout
-
-**What it is.** A **timeout** is a limit on how long the caller waits for one call. When it runs
-out, the caller stops waiting and gets an error instead of an answer.
-
-**Why it exists.** A call can end three ways: an answer, an error, or never. "Never" holds a worker
-for ever. A timeout turns "never" into an error after a known time.
-
-**Example.** Product's timeout on Reviews is 300 ms. A call that gets no answer fails at 300 ms, and
-the worker is free again.
-
-**The technical version.** A timeout limits what one failing call costs. It does nothing about how
-many calls fail. When a dependency is completely down, every call costs the full timeout, which is
-the problem this page solves. How to choose the number is on the
-[timeouts page](/resilience/timeouts/#choosing-the-number).
+between them while they wait). The rule "workers busy = arrival rate × time held" is **Little's
+law**. A timeout limits what one failing call costs; it does nothing about how many calls fail.
+The [timeouts page](/resilience/timeouts/) covers all of this in depth, including
+[how to choose the number](/resilience/timeouts/#choosing-the-number).
 
 ### Failing fast
 
@@ -196,37 +308,44 @@ returned fast. Part 2 covers what makes a fallback safe.
 **What it is.** A **failure rate** is the share of calls that failed. A **window** is the set of
 recent calls it is counted over, such as the last 20 calls or the last 10 seconds.
 
-**Why it exists.** One failure tells you nothing; healthy services fail now and then. Many failures
-among the recent calls tell you something is wrong now. Old calls must drop out of the count, or a
-failure from last week would still count today.
+**Why it exists.** One failure tells you nothing; healthy services fail now and then, as scenario 1
+showed. Many failures among the recent calls tell you something is wrong now. Old calls must drop
+out of the count, or a failure from last week would still count today.
 
-**Example.** A share is often written as a percentage: a number out of 100. 10 failures out of 20
-calls is 10 ÷ 20 = 0.5, and 0.5 × 100 = 50%. Now the next call fails too: it enters the window and
-the oldest call leaves. If the oldest one had succeeded, the window now holds 11 failures out of 20,
-which is 11 ÷ 20 = 0.55, or 55%.
+**Example.** 10 failures out of 20 calls is 10 ÷ 20 = 0.5, which is 50%. Now the next call fails
+too: it enters the window and the oldest call leaves. If the oldest one had succeeded, the window
+now holds 11 failures out of 20, which is 11 ÷ 20 = 0.55, or 55%.
 
 **The technical version.** The breaker opens when the failure rate in the window reaches a
-**threshold**, such as 50%, and only once the window holds enough calls to judge, a **minimum
-number of calls**. Part 2 compares windows counted in calls with windows counted in seconds.
+threshold, such as 50%, and only once the window holds enough calls to judge, a **minimum number
+of calls**. Part 2 compares windows counted in calls with windows counted in seconds.
 
-### Three states: closed, open and half-open
+### Three states, as a state machine
 
-**What it is.** A circuit breaker is always in one of three **states**, and each state has its own
-rule for what to do with a call.
+**What it is.** A circuit breaker is always in one of three **states**, closed, open or half-open,
+and each state has its own rule for what to do with a call.
 
-**Why it exists.** The breaker has to do three different jobs: let calls through and watch them,
-refuse calls while the dependency is down, and test carefully whether it is back. One state for each
-job keeps the rules small.
+**Why it exists.** The breaker has three different jobs: let calls through and watch them, refuse
+calls while the dependency is down, and test carefully whether it is back. One state for each job
+keeps each rule small.
 
-**Example.** **Closed**: Product calls Reviews and records each result. 10 of the last 20 fail, so
-the breaker moves to **open**: for 5 seconds, every call is refused at once. Then it moves to
-**half-open**: the next call is a trial and goes through, and the others are still refused until
-it ends. The trial succeeds, so the breaker moves to closed.
+**Example.** Scenarios 4 and 5 in one line: closed, 10 of the last 20 fail, open for 5 s,
+half-open with one trial, the trial fails, open again, and later a trial succeeds, closed.
 
 **The technical version.** A set of states with fixed rules for moving between them is called a
-**state machine**. The breaker's has four moves: closed to open when the failure rate reaches the
-threshold, open to half-open when the open time is up, half-open to closed when the trial
-succeeds, and half-open to open when it fails.
+**state machine**. The breaker remembers four things: its state, the results of the last 20 calls,
+the time it opened, and whether a trial call is running. It runs two steps around every call:
+
+1. **Before the call, "may I call?"** Closed: yes. Open: if the open time is up, switch to
+   half-open and let this call be the trial; otherwise no, and the code uses the fallback at once.
+   Half-open: no, while the trial is running.
+2. **After the call, "here is how it ended."** Closed: add the result to the record, and open if
+   the failure rate reached the threshold. A trial: success closes the breaker and clears the
+   record; failure opens it again.
+
+That gives four moves: closed to open when the failure rate reaches the threshold, open to
+half-open when the open time is up, half-open to closed when the trial succeeds, and half-open to
+open when it fails.
 
 :::tip[If you stop here]
 - A timeout limits what each failing call costs, but when a dependency is down, every call fails
@@ -237,24 +356,45 @@ succeeds, and half-open to open when it fails.
   calls resume; failure keeps it open a while longer.
 - It protects twice: your workers stop waiting for a dead service, and the dead service stops
   receiving calls while it tries to recover.
+
+In one sentence: a circuit breaker stops paying the timeout on calls you already expect to fail,
+and checks now and then whether they would work again.
 :::
 
 ## Going deeper
 
-Part 1's breaker had round numbers and one outage. Real breakers decide from a small number of recent calls, which can mislead by chance,
-alone, inside each running copy of your service (a busy service runs many identical copies on many
-servers), whether a whole other service is down. How many
-failures prove that it is, and which errors count as failures? How long should it stay open, when
-every extra second open is a second without reviews after recovery? And when "Reviews" is really
-four servers and only one of them is broken, does your breaker cut off the three healthy ones too?
+Part 1's breaker had round numbers and one outage. Real breakers decide from a small number of
+recent calls, which can mislead by chance, alone, inside each running copy of your service (a busy
+service runs many identical copies on many servers), whether a whole other service is down. How
+many failures prove that it is, and which errors count as failures? How long should it stay open,
+when every extra second open is a second without reviews after recovery? And when "Reviews" is
+really four servers and only one of them is broken, does your breaker cut off the three healthy
+ones too?
 
 A breaker is a guess, made on every call, from the last few seconds of evidence. A wrong guess
-costs in both directions. Open too late, or never, and Product loses its workers, as in Part 1.
+costs in both directions. Open too late, or never, and Product loses its workers, as in scenario 3.
 Open when Reviews is fine, or stay open after it recovers, and every customer loses reviews they
-could have had. Each knob of a breaker trades one of those mistakes against the other, and the
+could have had. Each setting of a breaker trades one of those mistakes against the other, and the
 rest of this page is about how to set each one.
 
 ## The obvious fix, and why it breaks
+
+Part 1's breaker decided "Reviews is down" from the share of failures among the last 20 calls.
+That is one of five ways to decide in use today. Here is the whole map first, from the simplest to
+the cleverest; we go through them in this order.
+
+| # | How it decides "stop calling" | In one line | Where on this page |
+|---|---|---|---|
+| 1 | A failure total | count failures, stop at a limit, never forget | this section |
+| 2 | Failures in a row | stop after a streak of failures; any success resets the streak | this section |
+| 3 | A count window | the failure rate over the last *N* calls: Part 1's breaker | "Counting over a window" |
+| 4 | A time window | the failure rate over the last *T* seconds | "Counting over a window" |
+| 5 | Adaptive throttling | no on/off: refuse a share of calls that grows with the failures | "A dimmer instead of a switch" |
+
+A separate question, for all five, is how much one breaker covers: a whole service or one server
+of it. "Where the breaker lives" takes that on.
+
+### 1. A failure total
 
 The first breaker most people write counts failures and stops after a limit:
 
@@ -275,46 +415,44 @@ class NaiveBreaker:
 It has two flaws, and the runnable example shows both. First, it never forgets. A healthy Reviews
 where 1 call in 1,000 fails still collects failures: at 200 calls a second it fails about 200 ÷
 1,000 = 0.2 times a second, so 10 failures arrive in about 10 ÷ 0.2 = 50 seconds. In the example's
-run the tenth failure came after 7,518 calls, which is 7,518 ÷ 200 = 37.6 seconds of a
-perfectly healthy day. Second, it never checks again. Once off, it stays off, through the outage
-and after it, until someone restarts the service.
+run the tenth failure came after 7,518 calls, which is 7,518 ÷ 200 = 37.6 seconds of a perfectly
+healthy day. Second, it never checks again. Once off, it stays off, through the outage and after
+it, until someone restarts the service.
 
-The common upgrade counts **consecutive** failures instead: open after about 5 failures in a row, and any
-success resets the count. It forgets, and that is the default in two popular libraries, `pybreaker`
-for Python and `gobreaker` for Go. But a streak measures luck, not a rate. Here is why, with one
-idea from school.
+### 2. Failures in a row
+
+The common upgrade counts **consecutive** failures instead: open after about 5 failures in a row,
+and any success resets the count to 0. It forgets, and it is the default in two popular libraries,
+`pybreaker` for Python and `gobreaker` for Go. But a streak measures luck, not a rate. Here is why,
+with one idea from school.
 
 A **probability** is a number from 0 to 1 for how likely something is: 1 in 4 is 0.25. When two
-things happen independently (one does not affect the other), the chance that both happen is the two chances multiplied: two calls
-that each fail 1 time in 4 both fail with chance 0.25 × 0.25 = 0.0625, about 1 in 16.
+things happen independently (one does not affect the other), the chance that both happen is the
+two chances multiplied: two calls that each fail 1 time in 4 both fail with chance
+0.25 × 0.25 = 0.0625, about 1 in 16.
 
 Now suppose one Reviews server in four is broken, so 1 call in 4 fails. The chance that a given
 call and the 4 after it all fail is 0.25 × 0.25 × 0.25 × 0.25 × 0.25 ≈ 0.001, about 1 in 1,000. At
 200 calls a second there are 200 new places a second where such a run can start, so one appears
 about every 1,000 ÷ 200 = 5 seconds (a little less often in practice, because overlapping runs
 count once, but still every few seconds). The breaker opens every few seconds, cutting off the three
-healthy servers each time. Meanwhile a dependency that fails 1 call in 50 almost never strings 5
-together (0.02 multiplied by itself five times is about 3 in a billion), even when those failures cost a 300 ms timeout each. The threshold you meant ("too many
-failures") is not the one you got ("an unlucky streak").
+healthy servers each time.
 
-What the breaker needs is a failure **rate** over a window that forgets, a minimum number of calls
-before it judges, and a way to test for recovery. Before building that, it helps to separate the
-breaker from five ideas it is often confused with:
+Run three kinds of trouble through both kinds of breaker and the difference is plain:
 
-- A **timeout** limits how long one call waits. A breaker decides whether to make the call at all.
-  You need both: the timeout produces the failures the breaker counts.
-- A **retry** sends a failed call again. A breaker that is open stops retries along with first
-  attempts. A **retry budget** caps only the extra calls retries add (the
-  [retries page](/resilience/retries-and-backoff/#retry-budgets-capping-the-extra-load) compares the
-  two).
-- **Rate limiting** is the opposite side: a server capping how many requests one client may send
-  ([rate limiting](/resilience/rate-limiting/)). A breaker is a client protecting itself from a
-  server.
-- A **bulkhead** gives each dependency its own small pool of workers, so one slow dependency can
-  hold at most its own pool. It limits the damage while calls still fail; the breaker stops the
-  calls.
-- **Load shedding** is a server refusing work it cannot finish because it is itself overloaded.
-  A breaker refuses work because someone else is failing.
+| Reviews | Breaker 2: 5 failures in a row | Breaker 3: 50% of the last 100 calls |
+|---|---|---|
+| 1 call in 50 fails | almost never opens: 0.02 multiplied by itself five times is about 3 in a billion | stays closed: about 2%, far below 50% |
+| 1 call in 4 fails | opens by luck every few seconds, as worked out above | stays closed: about 25%, below 50% |
+| 3 calls in 5 fail | opens within a fraction of a second: 0.6 multiplied by itself five times is about 0.08, so a streak starts about 200 × 0.08 = 16 times a second | opens: about 60%, above 50% |
+
+What to notice: the streak breaker treats "1 in 4" almost like "3 in 5", and it ignores "1 in 50"
+even when each of those failures costs a 300 ms timeout. The rate breaker draws its line at 50%,
+exactly where you put it. The threshold you meant with a streak ("too many failures") is not the
+one you got ("an unlucky run").
+
+What the breaker needs, then, is a failure **rate** over a window that forgets, a minimum number of
+calls before it judges, and a way to test for recovery. That is breakers 3 and 4, next.
 
 ## How it works, piece by piece
 
@@ -342,7 +480,8 @@ opened still finish, and their results are ignored: the decision is already made
 
 **Half-open.** Most libraries move to half-open lazily: the first call after the open time ends
 finds the time is up, switches the state and becomes the trial. Only a fixed number of trial calls
-are allowed through, one in `pybreaker`, `gobreaker` and opossum, 10 by default in Resilience4j.
+are allowed through, one in `pybreaker`, `gobreaker` and opossum (the common Node.js library), 10
+by default in Resilience4j.
 Every other call is refused while the trials run, exactly as when open. If the trials succeed, the
 breaker closes and clears the window, so the outage's failures do not count against the recovered
 service. If a trial fails, the breaker opens again.
@@ -353,7 +492,8 @@ example to switch off a feature during an incident), `DISABLED` (always allow) a
 one: they let you test the fallback in a **staging environment** (a copy of production used for
 testing) by forcing the breaker open.
 
-Here is Part 1's outage again, call by call.
+Here is Part 1's outage once more, drawn as messages, so you can see the breaker sitting between
+Product and Reviews and being asked before every call.
 
 <StepThrough
   title="One outage, call by call"
@@ -375,27 +515,35 @@ Here is Part 1's outage again, call by call.
     { from: 'reviews', to: 'breaker', label: '200 OK', text: 'Reviews recovered at 10:00:20. The trial at 10:00:21.245 succeeds in about 30 ms.', tone: 'ok', dashed: true },
     { from: 'breaker', to: 'breaker', label: 'CLOSED', text: 'The breaker closes and clears its window. Pages call Reviews and show reviews again.', tone: 'ok' },
   ]}
-  summary="The breaker paid for ten failures to learn that Reviews was down, then refused about 4,000 calls (200 a second for about 21 seconds), each in no time at all. Reviews received 3 trial calls while it was down and a fourth, successful one after it recovered, and pages showed reviews again 1.2 s after it came back."
+  summary="The breaker paid for ten failures to learn that Reviews was down, then refused about 4,000 calls (200 a second for about 21 seconds), each in no time at all. Reviews received 3 trial calls while it was down and a fourth, successful one after it recovered, and pages showed reviews again about 1.3 s after it came back."
 />
+
+To remember: only two things move a breaker, the results of calls and the clock, and calls that were
+already running when it changed state do not change its mind.
 
 ### What counts as a failure
 
-The breaker's window is only as good as what goes into it. The question is not "did the call
-fail?" but "does this failure say that Reviews is unwell?"
+The breaker's window is only as good as what goes into it. Back at the bank, the manager's sheet
+should record "the rewards desk did not answer", not "the customer gave a wrong card number": the
+second is the customer's mistake and says nothing about the desk. In the same way, the question for
+each call is not "did the call fail?" but "does this failure say that Reviews is unwell?"
 
-**Count these:** a timeout, a refused or reset connection, and a `5xx` status such as `500` or
-`503`. Each says the dependency could not do the work.
+| How the call ended | Count it? | Why |
+|---|---|---|
+| A timeout, or a refused or reset connection | yes | Reviews could not answer at all |
+| A `5xx` status, such as `500` or `503` | yes | Reviews answered, but could not do the work |
+| A `4xx` status, such as `400 Bad Request` or `404 Not Found` | no | the caller asked for something wrong, and Reviews answered correctly |
+| A call your own code cancelled, for example because the user closed the page | no | Reviews did nothing wrong |
+| `429 Too Many Requests`, or `503` with a `Retry-After` header | your choice | both mean "slow down" rather than "broken" |
+| A success that took far too long | yes, past a set duration | a slow answer holds a worker almost as long as no answer |
 
-**Do not count these:** `4xx` statuses such as `400 Bad Request` or `404 Not Found`. They say the
-caller asked for something wrong, and Reviews answered correctly. Imagine a bot requests 2,000 product pages
-for products that do not exist, and Reviews answers `404` to each. Counting those would open the
-breaker against a healthy Reviews and hide reviews from every real customer. The production example
-on this page sends 2,000 calls that all return `404` and stays closed. Also do not count calls
-your own code cancelled, for example because the user closed the page.
+What to notice: an error is not automatically a failure. Imagine a bot requests 2,000 product
+pages for products that do not exist, and Reviews answers `404` to each. Counting those would open
+the breaker against a healthy Reviews and hide reviews from every real customer. The production
+example on this page sends 2,000 calls that all return `404` and stays closed.
 
-**Decide about these:** `429 Too Many Requests` and `503` with a `Retry-After` header mean "slow
-down". Counting them lets the breaker back off for everyone, which is usually what the dependency
-wants; also honour `Retry-After` itself, as the
+The "slow down" row is a real choice. Counting `429` lets the breaker back off for everyone, which
+is usually what the dependency wants; also honour `Retry-After` itself, as the
 [retries page](/resilience/retries-and-backoff/#listening-to-the-server) describes. The example code
 on this page takes the other choice: it treats every `4xx`, `429` included, as not a failure and
 leaves slowing down to the retry logic.
@@ -414,16 +562,31 @@ fires.
 There is a subtlety in when a slow call is judged. A call that takes 2.5 s reaches the window only
 when it ends, 2.5 s after it started, and by then the window also holds seconds of earlier
 successes. The production example makes Reviews answer in 2.5 s from 10 s onward, with a
-10-second window and a 1-second slow threshold. From 10 s to 12.5 s no slow call has ended yet, so
-the window sees nothing wrong. From 12.5 s, slow calls end at 200 a second, but the window still
-holds about 7 seconds of fast calls from before 10 s, which drop out one second at a time. Only at
-16 s do the slow ones (701) outnumber what is left (608 fast), and the breaker opens, 6 seconds
-into the slowdown. Setting the timeout close to the slow threshold fixes most of this: a call is then cut off,
+10-second window kept as ten 1-second buckets, and a 1-second slow threshold. Calls start every
+5 ms; a fast one ends 40 ms after it starts, a slow one 2.5 s after.
+
+- **From 10 s to 12.5 s** no slow call has ended yet, so the window sees nothing wrong.
+- **At 15.995 s** the window holds the buckets for seconds 6 to 15. The fast calls in it ended
+  between 6.000 s and 10.035 s (the last fast call started at 9.995 s): that is 4.035 s of calls at
+  one per 5 ms, 4,035 ÷ 5 + 1 = 808 calls. The slow calls ended between 12.500 s and 15.995 s:
+  3,495 ÷ 5 + 1 = 700 calls. 700 slow out of 808 + 700 = 1,508 is 700 ÷ 1,508 ≈ 46%, under 50%.
+- **At 16.000 s** a new second starts, so the bucket for second 6 is wiped and the window covers
+  seconds 7 to 16. The fast calls left ended between 7.000 s and 10.035 s: 3,035 ÷ 5 + 1 = 608.
+  One more slow call ends at exactly 16.000 s: 701. Now 701 ÷ (608 + 701) = 701 ÷ 1,309 ≈ 54%, and
+  the breaker opens, 6 seconds into the slowdown. Setting the timeout close to the slow threshold fixes most of this: a call is then cut off,
 and judged, at 1 s instead of 2.5 s.
 
-### Counting: windows and minimum calls
+To remember: count what says "the dependency is unwell" (no answer, `5xx`, too slow), never what
+says "the caller asked wrongly" (`4xx`).
 
-There are two ways to keep "the recent calls", and the libraries split between them.
+### Counting over a window: the last N calls or the last T seconds
+
+Breakers 3 and 4 on the map both measure a failure rate; they differ in what "recent" means. Back
+at the bank, there are two ways to keep the manager's sheet. One is Part 1's: a sheet with exactly
+20 lines, where each new call is written at the bottom and the top line is crossed out. The other
+is a notebook with one page per minute, where the manager tallies calls and unanswered calls on the
+current page and tears out any page older than 10 minutes. The first always holds 20 calls, however
+long they took to happen; the second always holds 10 minutes, however many calls happened in them.
 
 <Figure caption="Top: a count window keeps the results of the last 10 calls; 5 failed, so the rate is 50%, and each new result pushes out the oldest. Bottom: a time window keeps one bucket per second for the last 10 seconds, each holding a count of calls and failures; each new second wipes the oldest bucket.">
   <Window />
@@ -433,9 +596,7 @@ The top half reads as a fixed list of results, the bottom half as a short histor
 question, "what share of recent calls failed?", with different meanings of "recent".
 
 **A count window** holds the last *N* results in a fixed list. When a new result arrives, the
-oldest one leaves. Its memory never grows: *N* entries. At 200 calls a second a 100-call window
-covers the last 100 ÷ 200 = 0.5 seconds; at 2 calls a second the same window covers the last 50
-seconds, which may include an outage that ended long ago. Resilience4j uses a count window of 100
+oldest one leaves. Its memory never grows: *N* entries. Resilience4j uses a count window of 100
 calls by default.
 
 **A time window** covers the last *T* seconds, kept as one **bucket** per second. Each bucket holds
@@ -443,6 +604,19 @@ two counters, calls and failures. When a new second starts, its bucket replaces 
 wiping it. The rate is the failures in all buckets divided by the calls in all buckets. Memory is
 *T* buckets of two numbers, whatever the traffic. Polly uses 30 seconds by default, opossum 10
 seconds in 10 buckets.
+
+Run the same two kinds of traffic through both, a busy 200 calls a second and a quiet 2 calls a
+second:
+
+| Traffic | A count window of 100 calls covers | A time window of 10 seconds holds |
+|---|---|---|
+| 200 calls a second | 100 ÷ 200 = 0.5 seconds | 200 × 10 = 2,000 calls |
+| 2 calls a second | 100 ÷ 2 = 50 seconds | 2 × 10 = 20 calls |
+
+What to notice: a count window always judges from the same number of calls, but on quiet traffic
+those calls stretch back 50 seconds and may include an outage that ended long ago. A time window
+always looks at the same stretch of time, but on quiet traffic it holds only a handful of calls.
+Each one's weak spot is the other's strength, and that weak spot is what the next setting guards.
 
 **The minimum number of calls** stops the breaker judging from a handful. Without one, a single
 failure out of a single call is a 100% failure rate. The production example sends 4 calls in 2
@@ -454,30 +628,119 @@ breaker. opossum's default minimum, `volumeThreshold`, is 0, so its breaker can 
 out of 1 call. Neither default is wrong; each is a choice about traffic you have to check against
 your own.
 
-**Small windows are noisy.** In a window of 20 calls with 1 call in 4 failing, you expect 5
-failures. Getting 10 or more is rare, about 1 time in 70 by a statistics formula we will not need here. But
-the breaker checks after every call, 200 times a second. Those checks overlap (each window shares 19
-calls with the one before), so it does not open 200 ÷ 70 ≈ 3 times a second, but a rare pattern
-with that many chances still turns up within seconds. The sim below shows it: with a window of 20, a 25% failure rate opens the
-breaker by chance; with a window of 100, it does not. In practice, size the window so it holds at
-least 50–100 calls at your normal traffic: then a stretch of bad luck is too short to fill half of
-it, as the sim's 100-call window shows.
+**Small windows are noisy.** Take Reviews with 1 call in 4 failing, a 25% rate, well below the
+50% threshold, and run it through two window sizes:
+
+| 1 call in 4 fails | A window of 20 calls | A window of 100 calls |
+|---|---|---|
+| Failures you expect in the window | 20 × 0.25 = 5 | 100 × 0.25 = 25 |
+| Failures needed to reach 50% | 10 | 50 |
+| Chance that one look at the window finds that many failures by luck alone, when the true rate is still 1 in 4 | about 1 in 70 | about 1 in 15 million |
+| What happens at 200 calls a second | opens by chance within seconds | stays closed |
+
+The chances in the third row come from the binomial distribution, the standard statistics formula
+for how often a given number of failures turns up by chance in a fixed number of tries; we will not
+need the formula itself. What matters is how fast the chance shrinks as the window grows. With 20 calls, 1 in 70 sounds rare, but the breaker looks
+after every call, 200 times a second. Those looks overlap (each window shares 19 calls with the one
+before), so it does not open 200 ÷ 70 ≈ 3 times a second, but a rare pattern with that many chances
+still turns up within seconds. In practice, size the window so it holds at least 50–100 calls at
+your normal traffic: then a stretch of bad luck is too short to fill half of it.
 
 Now try the whole thing. The sim runs Part 1's setup: 20 workers, 200 pages a second, 10 ms of own
 work, a 300 ms timeout, and a breaker that opens at 50% of the last 20 calls and stays open for 5 s.
 
 <BreakerSim />
 
-Things to try beyond the caption (the script stops Reviews at 3 s and brings it back at 20 s): set
-"Stays open for" to 30 s and press Reset. The breaker opens at about 3.4 s. Reviews recovers at
-20 s, but the breaker stays open until about 33 s, 13 seconds of pages without reviews for no
-reason. Set it to 1 s and the breaker sends a trial roughly every 1.3 seconds instead of every 5.3.
+To see the window's noise for yourself, press "Reviews: 1 call in 4 hangs" with the window at 20,
+then set the window to 100 and press it again: the same trouble opens the 20-call breaker by chance
+and leaves the 100-call breaker closed. One more thing to try (the script
+stops Reviews at 3 s and brings it back at 20 s): set "Stays open for" to 30 s and press Reset.
+Reviews recovers at 20 s, but the breaker stays open until about 33 s. The section after next
+explains why.
+
+At the defaults, notice that the sim closes about 4 s after Reviews recovers, at about 24 s, where
+Part 1 closed after 1.3 s. Nothing is different except where the trials happen to fall. In the sim
+the breaker opens at about 3.35 s, so trials, 5.3 s apart, go out at about 8.35, 13.65 and 18.95 s.
+The last one starts before 20 s, fails at 19.25 s, and the next trial waits until about
+19.25 + 5 = 24.25 s. In Part 1 the trial before recovery went out at 15.945 s, so the next one fell
+at 21.245 s, soon after 20 s. With a 5 s open time, the delay can be anything from almost 0 to about
+5.3 s, depending on where the last trial before recovery fell.
+
+To remember: a count window always judges the same number of calls, a time window always the same
+stretch of time; give either one a minimum, and make it big enough that bad luck cannot fill half
+of it.
+
+### A dimmer instead of a switch: adaptive throttling
+
+Every breaker so far is a switch: a light that is either on or off. Adaptive throttling is a
+dimmer: it turns the calls down as the failures rise, and back up as they fall. Back at the bank,
+a softer manager would not hang a "do not phone" sign. Seeing that the rewards desk answers only a
+quarter of the calls, they would say "skip about three calls in four, and keep trying the rest".
+That is breaker 5 on the map.
+
+**Adaptive throttling** refuses a share of calls that grows with the failures. Envoy's admission
+control filter, based on client-side throttling from Google's SRE book, works it out over a
+30-second window. It needs one setting first.
+
+**The target success rate** is the share of calls you expect to succeed on a healthy day. Envoy's
+default is 95%: on a good day at least 95 calls in 100 should work. The breaker uses it to ask
+"how many calls do the successes I saw justify?" If 95 calls in 100 should succeed, each success
+stands for 100 ÷ 95 ≈ 1.05 calls, which is the same as dividing the successes by 0.95.
+
+One worked sentence: at a 95% target, 3,000 successes justify 3,000 ÷ 0.95 ≈ 3,158 calls; if
+6,000 calls were made, the other 6,000 − 3,158 = 2,842 were excess, and the breaker refuses that
+share of new calls, 2,842 ÷ 6,001 ≈ 0.47, about 47%. (The divisor is the calls plus 1, so the
+sum never divides by zero when no calls were made.)
+
+The same steps for three levels of trouble, with 6,000 calls in the window:
+
+| Calls succeeded | Calls the successes justify (÷ 0.95) | Excess calls (6,000 − that) | Excess ÷ 6,001 | Share refused |
+|---|---|---|---|---|
+| 5,990, a healthy day | 5,990 ÷ 0.95 ≈ 6,305 | 6,000 − 6,305 = −305 | below 0 | 0%: nothing refused |
+| 3,000, half failing | 3,000 ÷ 0.95 ≈ 3,158 | 6,000 − 3,158 = 2,842 | 2,842 ÷ 6,001 ≈ 0.47 | about 47% |
+| 1,500, three in four failing | 1,500 ÷ 0.95 ≈ 1,579 | 6,000 − 1,579 = 4,421 | 4,421 ÷ 6,001 ≈ 0.74 | about 74% |
+
+Written as a formula: refuse probability = (calls − successes ÷ target) ÷ (calls + 1), never below 0.
+
+Now a small scenario over time, with Reviews going fully down and then coming back:
+
+1. **Reviews goes down.** As the window fills with failures, the successes in it fall towards 0,
+   and the formula climbs towards 6,000 ÷ 6,001, nearly 100%. Envoy caps it at 80% by default, so
+   1 call in 5 still goes out. Each of those holds a worker for the timeout, but 4 pages in 5 skip
+   the call and are served at once.
+2. **Reviews recovers.** The 1 call in 5 that still goes out starts succeeding at once. There is no
+   open time to wait out and no trial to schedule.
+3. **The dimmer turns back up.** Each new success enters the window and each old failure leaves,
+   so the refused share falls step by step, through the rows of the table above in reverse, to 0%.
+
+What to notice: a switch is cheap while open but blind to recovery until its next trial; a dimmer
+keeps paying for some failing calls (the 1 in 5 the cap lets through) but sees recovery the moment
+it happens.
+
+To remember: a breaker is a switch that waits out an open time; throttling is a dimmer that turns
+down as failures rise and back up as they fall.
 
 ### How long to stay open, and how to test
 
-The open time is a bet on how long outages last. Short open times find recovery quickly but send
-more trials into a dependency that may still be down. Long ones are quiet but keep the breaker open
-after the dependency has recovered.
+Back at the bank: if the sign says "do not phone for 1 minute", the clerks keep bothering a dead
+desk; if it says "for an hour", the desk can be back for 55 minutes before anyone notices. The open
+time is a bet on how long outages last. Here is Part 1's 20-second outage, run through the same
+breaker with three open times (the runnable example prints this table):
+
+| Open time | Trials sent while Reviews is down | Breaker closes at | Pages without reviews after Reviews recovered |
+|---|---|---|---|
+| 1 s | 15 | 20.88 s | 0.88 s, about 200 × 0.88 ≈ 176 pages |
+| 5 s | 3 | 21.28 s | 1.28 s, about 200 × 1.28 ≈ 256 pages |
+| 30 s | 0 | 30.38 s | 10.38 s, about 200 × 10.38 ≈ 2,076 pages |
+
+(Times count from the moment Reviews stopped, as in Part 1; the example's own clock starts 10 s
+earlier.) Where the numbers come from: the breaker opens at 0.345 s. With 1 s open, a failed trial
+cycle is 1 + 0.3 = 1.3 s, so trials go out every 1.3 s, and 15 of them fit before 20 s. With 30 s
+open, the first trial goes out at 0.345 + 30 = 30.345 s, long after recovery, and succeeds.
+
+What to notice: shorter open times find recovery sooner but send more calls into a dependency that
+may still be down; longer ones are quiet but keep serving the poorer page long after it was
+needed. The rest of this section is about getting both.
 
 **What the trials cost you.** In Part 1, each cycle is 5 seconds open plus a trial that holds one
 worker for 0.3 seconds. That is one worker busy for 0.3 s out of every 5.3 s:
@@ -490,8 +753,9 @@ across many processes, and argues that a slightly misconfigured breaker can be a
 **What the trials cost the dependency.** Every running copy of Product has its own breaker. Suppose
 Product runs as 50 copies, each as busy as Part 1's. Each sends one trial per 5.3 s, so Reviews
 receives 50 ÷ 5.3 ≈ 9.4 calls a second while it is down. Without breakers, each copy would send
-about 64 a second, the most its 20 workers can, so 50 × 64 = 3,200 calls a second. Small, unless all 50 open in the same instant and
-then send their trials in the same instant, every 5.3 seconds, as a burst of 50.
+about 64 a second, the most its 20 workers can, so 50 × 64 = 3,200 calls a second. Next to that, 9.4 a second is small, unless all 50
+open in the same instant and then send their trials in the same instant, every 5.3 seconds, as a
+burst of 50.
 
 **Two improvements fix most of that:**
 
@@ -514,6 +778,9 @@ of its trials to succeed; Resilience4j needs its 10 to stay under the failure th
 returns in one step; a dependency that has only now restarted, with its cache empty, may fail again
 under it. If you see the breaker flapping between open and closed every few seconds, that is the
 usual cause.
+
+To remember: the open time trades how fast you notice recovery against how often you knock on a
+door that may still be shut; jitter it, grow it, cap it, and judge recovery on more than one trial.
 
 ### Where the breaker lives, and what it covers
 
@@ -559,6 +826,9 @@ server that keeps failing, which Envoy calls **outlier detection** (by default, 
 eject a server for 30 s, and never more than 10% of the servers at once; the
 [load balancer filters page](/traffic/load-balancing-filters/#outlier-ejection) covers it).
 
+To remember: one breaker per thing that fails together, kept in each process, with a window sized
+to the traffic that one process sees.
+
 ### Fallbacks: what to do instead
 
 An open breaker needs an answer for every refused call. Four kinds, from best to worst for the
@@ -587,6 +857,9 @@ of the breaker to your metrics and alert on "open for more than a few minutes". 
 this page all have an `on_change` hook for exactly that.
 :::
 
+To remember: a fallback must not lean on what failed, must cost less than the call, and must be
+tested before the bad day.
+
 ### Breakers with timeouts and retries
 
 A breaker rarely works alone. On a call to Reviews, three policies wrap each other, and their order
@@ -597,47 +870,42 @@ matters. From the outside in:
 2. **Circuit breaker**, asked before every attempt, including retries.
 3. **Timeout**, on each attempt, so a hung attempt becomes a failure the breaker can count.
 
-In code the order looks like `retry(lambda: breaker.call(lambda: get_reviews(timeout=0.3)))`: each
-layer calls the one inside it. With this order, an open breaker refuses retries as well as first attempts, and each attempt's
-timeout feeds the breaker. Configure the retry not to retry the breaker's own "refused" error: it
+With the breaker class from "Build it yourself", that means each attempt the retry loop makes first
+asks `breaker.allow(now)`. If the answer is no, the loop stops and the page uses the fallback. If
+yes, the attempt calls Reviews with its 300 ms timeout and reports how it ended with
+`breaker.record(ok, now)`. With this order, an open breaker refuses retries as well as first
+attempts, and each attempt's timeout feeds the breaker. Configure the retry not to retry the breaker's own "refused" error: it
 will be refused again, at once. Polly's docs make the same point: the breaker does not retry, and
 it is meant to be combined with a retry strategy.
 
-**A breaker or a retry budget?** Both stop retries from piling onto a failing dependency, in
-different ways. Marc Brooker's 2022 simulations compared them. A breaker adds no extra load at
-high failure rates, because it stops all calls. But it also stops the first attempts that would have
-succeeded, and it trips early when only some calls fail. A retry budget keeps every first attempt
-and caps only the retries, so it degrades smoothly, and Brooker preferred it for retries. They
-combine well: a budget for retries, a breaker (scoped per server or shard) for the case where a
-dependency is truly down.
-
-**A dimmer instead of a switch.** A breaker is a switch: all calls or none. **Adaptive throttling**
-refuses a share of calls that grows with the failure rate. Envoy's admission control filter, based
-on client-side throttling from Google's SRE book, works it out over a 30-second window like this.
-Suppose 6,000 calls were made and 1,500 succeeded, and the target success rate is 95%. Divide the
-successes by the target: 1,500 ÷ 0.95 ≈ 1,579, the number of calls the successes "justify". Take
-that from the calls made: 6,000 − 1,579 = 4,421 calls more than justified. Divide by the calls made
-plus one (the one keeps the sum from dividing by zero when no calls were made): 4,421 ÷ 6,001 ≈ 0.74. So about 74% of new calls are refused at once, and 26% still go
-through and keep measuring. On a healthy day, with 5,990 successes out of 6,000,
-5,990 ÷ 0.95 ≈ 6,305 is more than 6,000, the result is below zero, and nothing is refused. In
-general: refuse probability = (calls − successes ÷ target) ÷ (calls + 1), never below 0, and Envoy
-caps it at 80% by default so some traffic always keeps testing. There is no open state to wait out,
-so recovery shows up as soon as the success rate improves.
+To remember: retry outside, breaker in the middle, timeout inside; and never retry the breaker's
+own refusal.
 
 ## Choosing between them
 
-Five ways to decide "stop calling", side by side:
+The five ways to decide "stop calling" from the map, side by side, plus per-server ejection, which
+is a choice of scope rather than a way of counting:
 
 | | Decides from | A dependency 1 in 4 broken | Low traffic | Recovery found | Used by |
 |---|---|---|---|---|---|
+| Failure total | every failure ever | opens after a while, on any dependency | opens eventually, even when healthy | never: stays off | nobody, on purpose |
 | Consecutive failures | the current streak | opens by luck, every few seconds | works, but noisy | next trial after a fixed wait | `pybreaker`, `gobreaker` defaults |
-| Count window | rate over the last *N* calls | stays closed or cuts everything, by threshold | window spans minutes | trials after the open time | Resilience4j default |
+| Count window | rate over the last *N* calls | stays closed or cuts everything, by threshold | at 2 calls a second, a 100-call window reaches back 50 s | trials after the open time | Resilience4j default |
 | Time window | rate over the last *T* seconds | same as count window | may never reach the minimum | trials after the open time | Polly, opossum |
 | Adaptive throttling | success rate, as a share to refuse | refuses about the broken share | small samples, noisy share | continuously, no open state | Envoy admission control |
 | Per-server ejection | each server's own failures | ejects only the broken server | per-server counts are small | after the ejection time | Envoy outlier detection |
 
 Notice that only the last row handles the one-broken-server case well, and only because it is
 scoped per server, not because of its counting.
+
+One line to remember each:
+
+- **Failure total:** a counter that never forgets; a bug, not a breaker.
+- **Failures in a row:** measures luck, not a rate.
+- **Count window:** the last *N* calls, however long ago they were.
+- **Time window:** the last *T* seconds, however few calls they hold.
+- **Adaptive throttling:** a dimmer, not a switch.
+- **Per-server ejection:** the same idea, aimed at one server instead of the whole service.
 
 How to choose. Start with a time window of 10–30 seconds, a minimum of calls that your traffic
 reaches within that window, a threshold of 50%, an open time of 5–10 seconds with jitter and
@@ -782,12 +1050,18 @@ breaker    calls made   3,817   refused   4,183   workers waiting on Reviews in 
 10 healthy minutes, 1 call in 1,000 fails, no outage at all
 naive      calls made   7,518   refused 112,482
 breaker    calls made 120,000   refused       0
+
+The same 20 s outage, three open times
+  open  1 s   trials while down 15   closed at t=30.877s, 0.88 s after Reviews recovered
+  open  5 s   trials while down  3   closed at t=31.277s, 1.28 s after Reviews recovered
+  open 30 s   trials while down  0   closed at t=40.377s, 10.38 s after Reviews recovered
 ```
 
 Read the "workers waiting" column: during the outage, with no breaker, 60 workers' worth of time
 went to waiting on Reviews (the example has no pool limit, so it shows the demand: 200 calls a
 second × 0.3 s = 60); with the breaker, about 1. The naive breaker also gets the outage
-right, then never calls Reviews again, and on a healthy day it shuts Reviews off after 37.6 s.
+right, then never calls Reviews again, and on a healthy day it shuts Reviews off after 37.6 s. The
+last three lines are the open-time table from "How long to stay open".
 
 The production-shaped version changes three things you have met above: a classifier that ignores
 `4xx` and counts slow calls, an open time that grows and is jittered, and several trials. In the
@@ -858,7 +1132,8 @@ All values below are as of November 2026, read from each project's source or doc
 
 **Resilience4j (Java)**, the library Netflix points to for new projects. A count window of 100
 calls, a minimum of 100 calls, a 50% failure threshold, 60 s open, and 10 trial calls in half-open.
-Slow calls count only past 60 s, and only when 100% are slow, so set those two settings yourself. Extra
+Its slow-call check is off in practice by default (see "What counts as a failure"), so set those
+two settings yourself. Extra
 calls in half-open get `CallNotPermittedException`, the same as when open. A typical Spring Boot
 setup for Reviews:
 
@@ -878,6 +1153,20 @@ resilience4j.circuitbreaker:
         - com.example.reviews.NotFoundException   # 4xx: do not count
 ```
 
+Line by line, in this page's words:
+
+| Setting | What it means | In Part 1's terms |
+|---|---|---|
+| `slidingWindowType: TIME_BASED` | use a time window, not a count window | breaker 4 on the map |
+| `slidingWindowSize: 10` | the window covers the last 10 seconds | the manager's notebook keeps 10 pages |
+| `minimumNumberOfCalls: 20` | do not judge until the window holds 20 calls | too few calls to tell luck from trouble |
+| `failureRateThreshold: 50` | open when 50% or more of the calls failed | Part 1's "10 of 20" |
+| `slowCallDurationThreshold: 1s` | a call that takes 1 s or more counts as slow | the "too slow" row of "What counts as a failure" |
+| `slowCallRateThreshold: 50` | also open when 50% or more of the calls were slow | slow is treated like failed |
+| `waitDurationInOpenState: 5s` | stay open 5 s before trying again | Part 1's open time |
+| `permittedNumberOfCallsInHalfOpenState: 3` | let 3 trial calls through, and judge them together | more than one trial |
+| `ignoreExceptions` | errors that never count as failures | the `4xx` row: the caller's mistake |
+
 **Polly (.NET)**, version 8. A 30-second time window, a minimum of 100 calls, a 10% failure
 ratio, 5 s open and one probe call. `BreakDurationGenerator` makes the open time dynamic. Below the
 minimum, the ratio is ignored, so quiet dependencies never open. The docs warn against checking
@@ -886,8 +1175,9 @@ arrives to become the trial.
 
 **Envoy**, the proxy behind many service meshes, uses the name "circuit breaking" for something
 else: limits on concurrent connections, pending requests, requests and retries per **upstream
-cluster**, the group of servers behind one service (1,024 connections and 3 concurrent retries by default). Those are bulkheads, not breakers;
-they refuse the excess, not everything. The classic breaker idea lives in **outlier detection**,
+cluster**, the group of servers behind one service (1,024 connections and 3 concurrent retries by default). Those are bulkheads (separate, capped
+pools for each dependency; see "Neighbours" below), not breakers; they refuse the excess, not
+everything. The classic breaker idea lives in **outlier detection**,
 per server:
 
 ```yaml title="envoy cluster (excerpt)"
@@ -910,7 +1200,8 @@ an `exclude` list for errors that should not count.
 **Semian (Ruby)**, Shopify's library, counts errors per worker process within
 `error_threshold_timeout`, stays open for `error_timeout`, needs `success_threshold` successes to
 close, and gives trials a shorter `half_open_resource_timeout`. A newer mode uses an error rate
-with a minimum of 10 requests in a 10-second window. It also has bulkheads.
+with a minimum of 10 requests in a 10-second window. It also has bulkheads: a cap on how many calls to one dependency
+may run at once.
 
 **Hystrix**, Netflix's Java library that made the pattern famous, has been in maintenance mode for
 years, with 1.5.18 as its final release. You will meet it in older codebases and in many tutorials.
@@ -920,13 +1211,6 @@ streak of 6; open times run from 5 s to 60 s. There is no standard breaker. Read
 the one you use, and set every number for your own traffic.
 
 ## Gotchas and war stories
-
-:::danger[One breaker for a sharded or multi-server dependency]
-A breaker that covers a whole service turns one dead shard or server into a full outage, or, below
-its threshold, does nothing while a quarter of your calls time out. A classic pattern: a breaker
-with a 10% threshold in front of a database split into eight shards, where one shard going down
-blacks out all eight. Scope breakers to the unit that fails together.
-:::
 
 **The breaker blames the dependency for your own trouble.** Your calls to Reviews can time out
 because *your* process is struggling: its CPU is maxed out, its language runtime pauses the program to free unused memory (garbage
@@ -954,8 +1238,7 @@ bigger window and a growing open time calm it; alert on the number of state chan
 
 **The fallback that was never run.** It throws a null-pointer exception, or calls the same failing
 database, or renders a broken page, and nobody knew, because the breaker had never opened in
-production. Force breakers open regularly in a test environment (`FORCED_OPEN`, Polly's manual
-isolate) and look at the result.
+production. Make the forced-open test from "Fallbacks" a regular check, not a one-off.
 
 ## Trade-offs and when not to use it
 
@@ -964,7 +1247,6 @@ What a breaker costs:
 - **False opens.** A breaker that guesses wrong removes a working feature for everyone, at least
   for one open time.
 - **Recovery delay.** Up to one open time after the dependency recovers, longer with growth.
-- **Partial becomes total**, unless the breaker is scoped per server or shard.
 - **Tuning and testing.** Five or six numbers per breaker, each tied to your traffic, and a
   fallback path that only runs on bad days.
 
@@ -983,6 +1265,37 @@ When not to reach for one first:
 - **Work that must not be dropped**, such as writing an order. Refusing at once is wrong there;
   put the work in a queue and process it when the dependency is back.
 
+### Neighbours: what a circuit breaker is not
+
+Now that the breaker is clear, here are six ideas it is often confused with:
+
+- A **timeout** limits how long one call waits. A breaker decides whether to make the call at all.
+  You need both: the timeout produces the failures the breaker counts.
+- A **retry** sends a failed call again. An open breaker stops retries along with first attempts.
+- A **retry budget** caps retries as a share of first attempts, for example "retries may add at
+  most 10% to the calls"; the
+  [retries page](/resilience/retries-and-backoff/#retry-budgets-capping-the-extra-load) builds it.
+  It and a breaker both stop retries from piling onto a failing dependency, in different ways.
+  Marc Brooker's 2022 simulations compared them. A breaker adds no extra load at high failure
+  rates, because it stops all calls, but it also stops the first attempts that would have
+  succeeded, and it trips early when only some calls fail. A retry budget keeps every first attempt
+  and caps only the retries, so it degrades smoothly, and Brooker preferred it for retries. They
+  combine well: a budget for retries, a breaker for the case where a dependency is truly down.
+- **Rate limiting** is the other side of the line: a server capping how many requests one client
+  may send ([rate limiting](/resilience/rate-limiting/)). A breaker is a client protecting itself
+  from a server.
+- A **bulkhead** gives each dependency its own small pool of workers, so one slow dependency can
+  hold at most its own pool (the [timeouts page](/resilience/timeouts/#interview-corner) meets it
+  in one line, and a bulkhead page is planned for this track). It limits the damage while calls still
+  fail; the breaker stops the calls.
+- **Load shedding** is a server refusing work it cannot finish because it is itself overloaded.
+  A breaker refuses work because someone else is failing.
+
+One line to tell them apart: a timeout limits one wait, a retry tries again, a retry budget caps
+the retries, rate limiting caps
+what a client may send, a bulkhead caps what one dependency may hold, load shedding refuses work
+when you are full, and a circuit breaker stops calling someone who keeps failing.
+
 ## Interview corner
 
 Circuit breakers come up in system design interviews whenever one service calls another, and in
@@ -995,21 +1308,23 @@ Typical questions:
 3. "How would you choose the thresholds?"
 4. "What is the difference between a circuit breaker, a retry and rate limiting?"
 
-A strong answer to the first walks through the arithmetic: with a timeout of *T*, every failing
-call holds a worker for *T*, so workers needed = calls per second × *T*, and that can exceed the
-pool even with a short timeout. Then the breaker: it stops making calls the caller already expects
-to fail, serves a fallback, and checks for recovery with trial calls.
+The page has the content for all four; here is what interviewers listen for beyond it.
 
-For the states, describe what each does with a call and what moves the breaker between them, and
-mention that calls in flight when it opens are ignored and extra calls in half-open are refused.
-For thresholds, say that the window and minimum come from your traffic, that `4xx` should not
-count and slow calls should, and that the open time trades recovery delay against trial load,
-with jitter across copies.
-
-What separates good answers: scope. Mention that one breaker in front of a sharded dependency
-turns a partial failure into a total one, and that per-host breakers or the load balancer's outlier
-detection fix it. Mention that the breaker's state is per process unless you pay for sharing it.
-And mention alerting on the open state, because a good fallback hides the outage.
+- **Start with the numbers, not the pattern.** For question 1, say "workers needed = calls per
+  second × timeout" out loud with the interviewer's own numbers before you name a circuit breaker.
+  It shows you know why the pattern exists, and it often reveals that the timeout alone is too long.
+- **Draw where the breaker sits.** On the whiteboard, put it inside the caller, one per dependency
+  (and per server or shard where those fail separately), not as a box in the middle of the network.
+  If the design has a service mesh, say which job the mesh's outlier detection does and which the
+  application breaker keeps.
+- **Ask what the fallback is.** Before tuning numbers, ask "what does the page show without this
+  dependency?" A breaker in front of something the request cannot do without, such as Payments,
+  changes only how fast it fails; say so, and offer a queue for work that must not be lost.
+- **Name what you would watch.** State changes per minute, time spent open, and the share of
+  requests served by the fallback. Few candidates mention this, and it shows you have thought
+  about running one.
+- **For question 4, give the one-line differences** from "Neighbours", then the order they wrap a
+  call in: retry outside, breaker, timeout inside.
 
 ## Check yourself
 
@@ -1072,8 +1387,8 @@ calls every 5.3 seconds while Reviews is trying to start. Jitter the open time (
   cap it, and use more than one trial.
 - Scope a breaker to what fails together: per server or shard, not per service, or a partial
   failure becomes a total one.
-- Wrap retries outside the breaker and the timeout inside it, test the fallback by forcing the
-  breaker open, and alert on its state changes.
+- Wrap retries outside the breaker and the timeout inside it, test the fallback, and alert on the
+  breaker's state changes.
 
 ## Where to go next
 
