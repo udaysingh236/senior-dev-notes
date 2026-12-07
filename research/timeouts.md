@@ -138,7 +138,7 @@ Added facts and measurements:
   operations; `proxy_read_timeout` 60 s, between two successive reads. https://nginx.org/en/docs/http/ngx_http_proxy_module.html
 - **requests** `timeout=(connect, read)` tuple; a single number sets both (requests docs, already
   cited). Measured with requests 2.34.2 (`examples/timeouts/python/requests_timeouts.py`):
-  `timeout=(1.05, 3)` raised `ReadTimeout` at 3.0 s against a server silent for 6 s, and returned
+  `timeout=(3.05, 3)` raised `ReadTimeout` at 3.0 s against a server silent for 6 s, and returned
   20 bytes after 20.0 s with no error against the one-byte-a-second server.
 - **Node** `http.get` with `{ timeout: 3000 }` and a handler that calls `req.destroy()`
   (`examples/timeouts/js/http-get-timeout.mjs`): failed at 3.0 s against the silent server, 20.0 s

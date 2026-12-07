@@ -43,7 +43,7 @@ def timed(label: str, url: str) -> None:
     start = time.monotonic()
     try:
         # timeout=(connect, read), in seconds
-        resp = requests.get(url, timeout=(1.05, 3))
+        resp = requests.get(url, timeout=(3.05, 3))
         outcome = f"got {len(resp.content)} bytes, no error"
     except requests.exceptions.Timeout as err:
         outcome = type(err).__name__
@@ -54,7 +54,7 @@ def main() -> None:
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
-    print("requests.get(url, timeout=(1.05, 3))")
+    print("requests.get(url, timeout=(3.05, 3))")
     timed("a server silent for 6 s", base + "/silent")
     timed("a server sending 20 bytes, one a second", base + "/drip")
     server.shutdown()

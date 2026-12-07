@@ -78,8 +78,8 @@ Fix the numbers once. Every scenario below uses them and changes one thing.
 
 - Orders has **20 workers**.
 - **200 orders** arrive every second, and every order makes one call to Payments.
-- On a normal day a call to Payments takes about 40 ms. A few take a few hundred milliseconds, and
-  the average over all calls is **48 ms**.
+- On a normal day a call to Payments takes about 40 ms. A few are slower: 1 call in 100 takes
+  160 ms or more, and 1 in 1,000 takes 255 ms or more. The average over all calls is **48 ms**.
 - A request keeps its worker from the moment it starts until it is finished, and the wait for
   Payments counts.
 
@@ -143,10 +143,10 @@ are the same as in scenario 2, because no hung call has reached its 2 seconds ye
 | 2 s | about 9 | the first stuck calls give up now, but new ones keep arriving | 0: still full |
 
 The pool is full at 1.1 seconds, and the first hung call gives its worker back only at 2 seconds.
-The limit comes too late. And even a much larger pool would not be saved by it: from 2 seconds on,
-about 10 hung calls give up every second while 10 new ones arrive, so the stuck count settles at
-10 a second × 2 s each = 20 workers. That is the whole pool of 20, before counting the 9.1 the
-healthy calls need. A limit that is too long is almost
+The limit comes too late. And a somewhat larger pool would not be saved by it either: from 2
+seconds on, about 10 hung calls give up every second while 10 new ones arrive, so the stuck count
+settles at 10 a second × 2 s each = 20 workers. Add the 9.1 the healthy calls need:
+20 + 9.1 = 29.1 workers wanted. A pool of 20, or anything under about 30, would not survive. A limit that is too long is almost
 as bad as none.
 
 ### Scenario 4: the same bad day, with a 300 ms limit
@@ -361,7 +361,7 @@ the dependency changes. A timeout a little above the dependency's p99.9 on a goo
 
 Part 1 used one service, one dependency and round numbers. Real calls raise sharper questions.
 Your code calls a service with a 3-second timeout, and the call returns after 20 seconds, with the
-full answer and no error. We measured exactly that with Python's `urlopen(url, timeout=3)`, with
+full answer and no error: the trickle from Part 1. We measured exactly that with Python's `urlopen(url, timeout=3)`, with
 `requests`, and with Node's `http.get(url, { timeout: 3000 })`, and none of them has a bug. What
 does a timeout setting actually promise? When your code does give up, what is the server, and the
 database behind it, still doing? And why do so many libraries ship with a default of minutes, or
@@ -378,34 +378,17 @@ and the limits a server needs against its own slow callers.
 First, in most clients that setting is not a limit on the call. Python's `requests` documentation
 says its read timeout is the time the client will wait *between* pieces of data from the server,
 and that neither of its timeouts is "wall clock" time, meaning the real time that passes from the
-start of the call to its end. A server that trickles data a little at a time can keep such a call
-alive for ever. That is the 20 seconds in the question above.
+start of the call to its end. "Where a call waits" below takes that apart.
 
 Second, the number 5 is arbitrary. For a dependency that answers in 40 ms, a 5 s timeout lets a
 hung call hold a worker 5,000 ÷ 40 = 125 times longer than a normal call, and scenario 3 showed
 what a handful of those do to a pool. For a report that always takes 8 s, a 5 s timeout fails
 every request.
 
-Third, a timeout stops the caller from waiting; it does not stop the work. The server goes on
-computing, the database goes on running the query, and nobody reads the answer.
+Third, when the caller gives up, the server goes on computing and the database goes on running the
+query, and nobody reads the answer. The cancellation section below measures it.
 
-Timeouts sit next to four ideas they are often confused with:
-
-- A **retry** sends a failed call again. It decides what to do *after* a failure, a timeout
-  included, and the two must be designed together, because every retry needs time from the same
-  budget. The [retries and backoff page](/resilience/retries-and-backoff/) covers it.
-- A **circuit breaker** stops calling a dependency that keeps failing, for a while, so you stop
-  paying even the timeout on every call. The [circuit breakers page](/resilience/circuit-breakers/)
-  covers it.
-- **Load shedding** refuses work at the door when your own server is full, before it takes a
-  worker.
-- How timeouts must shrink from the outermost service inward, and how retries at each hop
-  (each step from one service to the next) multiply, is on the
-  [reverse proxy, load balancer and gateway page](/traffic/proxy-lb-gateway/#what-every-extra-hop-costs).
-
-One line to tell them apart: a timeout limits one wait, a retry tries again after a failure, a
-circuit breaker stops trying for a while, and load shedding says no before starting. This page is
-about the single call: what to limit, by how much, and what happens after.
+This page is about the single call: what to limit, by how much, and what happens after.
 
 ## How it works, piece by piece
 
@@ -456,9 +439,10 @@ Three of these deserve a word more:
 - The **connect timeout** is what fails when a machine does not answer at all. `requests` applies
   it to each address of the server in turn, so a name with an IPv4 and an IPv6 address (the old and
   new forms of internet address) can take twice as long.
-- The **read timeout** covers every wait for the *next* bytes. In 99.9% of calls, the `requests`
-  documentation notes, that wait is the one before the first byte, which is why it is mistaken for
-  a limit on the whole response.
+- The **read timeout** covers every wait for the *next* bytes. In almost every call, nearly all
+  the waiting happens before the first byte arrives: the server works out the answer, then sends it
+  quickly. The `requests` documentation says this is so in 99.9% of cases. That is why the read
+  timeout is mistaken for a limit on the whole response.
 - The **total timeout** is the only one that limits the call as a whole. Go's `http.Client.Timeout`
   is one; most other clients do not have one built in.
 
@@ -496,7 +480,7 @@ the two clocks as the bytes arrive:
 | 20 s | Byte 20; the call ends with no error | reached 1 s, back to 0 | 20 s |
 
 What to notice: the read timeout clock never passes 1 second, so a 3-second read timeout never
-fires. Any server that sends at least one byte every 2.9 seconds keeps it quiet for ever. The total
+fires. Any server that sends a byte more often than every 3 seconds keeps it quiet for ever. The total
 clock only ever goes up.
 
 The figure draws the same call against both settings.
@@ -521,9 +505,9 @@ small test servers: one that stays silent for 6 seconds, and the one-byte-a-seco
 import requests  # the most used HTTP client in Python: pip install requests
 
 # timeout=(connect, read), in seconds
-resp = requests.get(url, timeout=(1.05, 3))
+resp = requests.get(url, timeout=(3.05, 3))
 
-# requests.get(url, timeout=(1.05, 3))
+# requests.get(url, timeout=(3.05, 3))
 #    [  3.0s] a server silent for 6 s: ReadTimeout
 #    [ 20.0s] a server sending 20 bytes, one a second: got 20 bytes, no error
 ```
@@ -548,14 +532,16 @@ Read the settings line by line:
 
 | Setting | What it limits | What it does not limit |
 |---|---|---|
-| `timeout=(1.05, 3)`, first number | The TCP handshake, per address: 1.05 s | anything after connecting |
-| `timeout=(1.05, 3)`, second number | Each silence while waiting for the answer: 3 s | the whole call: the trickle took 20 s |
+| `timeout=(3.05, 3)`, first number | The TCP handshake, per address: 3.05 s | anything after connecting |
+| `timeout=(3.05, 3)`, second number | Each silence while waiting for the answer: 3 s | the whole call |
 | `timeout=3` (one number) | Both of the above, 3 s each | the whole call |
 | Node `{ timeout: 3000 }` | Fires an event after 3 s of silence on the socket | anything at all, unless your handler destroys the request |
 
-Both clients stopped the silent server at 3.0 s and let the trickling one run to 20.0 s. Why
-1.05 rather than 1? The AWS section below explains why connect timeouts a little past a whole
-number of seconds are common.
+Both clients stopped the silent server at 3.0 s and let the trickling one run to the end. Why a
+connect timeout of 3.05 s rather than 3? When a handshake message gets no answer, Linux sends it
+again after 1 s, and again 2 s later, at 3 s from the start. A limit a little past 3 s gives that
+second resend a moment to be answered, so one or two lost messages do not fail the connect. The
+`requests` documentation gives this advice: a connect timeout a little over a multiple of 3 s.
 
 The Node row needs a warning. Node's documentation is explicit: the `'timeout'` event "only
 notifies that the socket has been idle. The request must be destroyed manually." In other words,
@@ -590,9 +576,8 @@ location /pay/ {
 | `proxy_send_timeout 5s;` | Each gap between two writes while sending the request to Payments | 60 s |
 | `proxy_read_timeout 3s;` | Each gap between two reads of Payments' answer, not the whole answer | 60 s |
 
-None of the three limits the whole response, so this nginx would also wait 20 seconds for the
-trickling server. Envoy's route timeout, by contrast, covers the whole response, but starts only
-once the full request has been received.
+None of the three limits the whole response, so this nginx would also let the trickle run to the
+end. Envoy works differently; "How real systems do it" shows its settings.
 
 Here are the defaults, as of November 2026, from each project's documentation. Read the right-hand
 column carefully: "timeout" alone never says which wait it covers.
@@ -634,13 +619,6 @@ healthy calls vary (most near 40 ms, the slowest 1 in 100 around 160 ms). Start 
 then move the timeout down and watch the amber cells.
 
 <BrownoutSim />
-
-The sim shows both edges. Too long, and hung calls take the pool: at the defaults, the sim's
-counters show about 70% of worker time going to calls that would never answer, and between a
-quarter and half of all requests rejected, depending on the moment. Too short, and the timeout cuts
-into healthy calls: at 100 ms, below the dependency's slow end, about 89 in 100 requests were
-answered instead of 95 in 100. With no hung calls at all, any timeout looks fine, as scenario 1
-said.
 
 So the number comes from two measurements, not from a habit:
 
@@ -769,10 +747,15 @@ Here is one budget travelling through two hops:
     { from: 'api', to: 'pay', label: 'timeout 1600', text: 'It calls Payments with what is left: 1,600 ms. Not its own fixed 5 s, and not the original 2,000 ms.' },
     { from: 'pay', to: 'pay', label: 'enough time?', text: 'Payments checks before starting: a charge takes about 400 ms at p99, and 1,600 ms is enough. It also limits its database query to the time left (SET LOCAL statement_timeout, explained below).', tone: 'ok' },
     { from: 'pay', to: 'api', label: '200 OK', text: 'The charge took 400 ms, so the answer comes back with 1,600 − 400 = 1,200 ms to spare.', tone: 'ok', dashed: true },
-    { from: 'api', to: 'app', label: '200 OK', text: 'Had the API spent 1,900 ms before calling Payments, only 2,000 − 1,900 = 100 ms would have been left, before even keeping its margin: far below the 400 ms a charge needs. It would have returned 504 at once instead of starting a charge it could not finish in time.', tone: 'ok', dashed: true },
+    { from: 'api', to: 'app', label: '200 OK', text: 'The API sends the answer home. The app gets it about 300 + 400 = 700 ms after it asked, well inside its 2 s.', tone: 'ok', dashed: true },
   ]}
   summary="One budget for the whole request, measured on each machine's own monotonic clock and passed as time remaining. Every hop spends from it, checks it before expensive work, and fails fast when it cannot finish in time."
 />
+
+The other way it can go: had the API spent 1,900 ms before calling Payments, only
+2,000 − 1,900 = 100 ms would have been left, before even keeping its margin: far below the 400 ms a
+charge needs. The API would return `504` at once instead of starting a charge it could not finish
+in time.
 
 Three details make it work. Subtract the time spent waiting in queues, not only the time spent
 working: a request that waited 400 ms for a worker has 400 ms less to spend. Measure on the
@@ -1075,8 +1058,7 @@ Both files start their own small servers and print the same results:
    [  0.4s] client: /report-deadline: the server stopped: it would not finish in time
 ```
 
-Case 1 is the trickle table from "Where a call waits": the plain timeout waited 20 s, the deadline
-3 s. Case 2 is the Cancel figure, measured: the handler that ignored its caller finished at 2.0 s
+Case 1 is the trickle table from "Where a call waits", measured. Case 2 is the Cancel figure, measured: the handler that ignored its caller finished at 2.0 s
 and had nobody to answer; the one that read the header stopped at 0.4 s.
 
 The JavaScript file also runs the Node-specific cases from earlier on this page: `http.get` with
@@ -1102,9 +1084,9 @@ The gRPC documentation's own warning is about the default: no deadline at all, s
 | `per_try_idle_timeout` | the gaps between bytes within one attempt | read |
 | `stream_idle_timeout` (5 minutes by default) | a stream with no activity at all | idle |
 
-Because the route timeout starts only when the full request has arrived, it does not apply to
-uploads that stream in slowly. Envoy also tells each service behind it how long it will wait, in
-`x-envoy-expected-rq-timeout-ms`.
+Because the route timeout starts only when the full request has arrived, it does not limit an
+upload that streams in slowly. Because it covers the whole response, it cuts off long streams going
+out, a common surprise for teams who add streaming behind Envoy.
 
 **AWS's SDKs** choose connect timeouts by where you call from. With "smart configuration defaults",
 the connect and TLS handshake timeouts are 3.1 s in `standard` mode, 1.1 s in `in-region` mode
@@ -1112,10 +1094,8 @@ the connect and TLS handshake timeouts are 3.1 s in `standard` mode, 1.1 s in `i
 data centres, a millisecond away), and 30 s in `mobile` mode
 ([AWS docs](https://docs.aws.amazon.com/sdkref/latest/guide/feature-smart-config-defaults.html),
 values marked subject to change). Why such odd numbers? When a handshake message gets no answer,
-Linux resends it after 1 s, and again 2 s later, at 3 s from the start. A timeout of 1.1 s or 3.1 s
-sits a little past one of those resends, so a single lost message does not fail the connect. The
-`requests` documentation gives the same advice: a connect timeout a little over a multiple of 3.
-That is also why our `requests` example used 1.05 s rather than 1.
+Linux resends it at 1 s and at 3 s from the start, as the `requests` example explained. 1.1 s sits
+a little past the first resend and 3.1 s a little past the second: the same idea as our 3.05 s.
 
 **Cloudflare** waits 125 s by default for your server to start answering before it returns error
 524 to the visitor, and 30 s for sending to your server, which cannot be changed. Enterprise
@@ -1159,8 +1139,8 @@ use what is left of it, as Envoy's `per_try_timeout` inside the route timeout do
 :::caution[Streaming needs a different shape]
 A total deadline kills a long download or a WebSocket (a connection that stays open for messages in
 both directions) that is working fine. For streams, limit the gaps (an idle timeout), limit the time
-to the first byte, and put a separate, generous limit on the whole stream. Envoy's 15 s route
-timeout is a common surprise for teams who add streaming behind it.
+to the first byte, put a separate, generous limit on the whole stream, and check the timeout of any
+proxy in front (Envoy's route timeout is 15 s by default).
 :::
 
 :::caution[Timeouts measured on the wall clock]
@@ -1186,6 +1166,25 @@ Finally, deadlines need everyone to take part. A passed-on deadline that one ser
 ignores stops at that service. Start with the services that do expensive work: the database, the
 payment provider, the search cluster.
 
+### Neighbours: what a timeout is not
+
+Timeouts sit next to three ideas they are often confused with:
+
+- A **retry** sends a failed call again. It decides what to do *after* a failure, a timeout
+  included, and the two must be designed together, because every retry needs time from the same
+  budget. The [retries and backoff page](/resilience/retries-and-backoff/) covers it.
+- A **circuit breaker** stops calling a dependency that keeps failing, for a while, so you stop
+  paying even the timeout on every call. The [circuit breakers page](/resilience/circuit-breakers/)
+  covers it.
+- **Load shedding** refuses work at the door when your own server is full, before it takes a
+  worker.
+
+One line to tell them apart: a timeout limits one wait, a retry tries again after a failure, a
+circuit breaker stops trying for a while, and load shedding says no before starting. How timeouts
+must shrink from the outermost service inward, and how retries at each hop (each step from one
+service to the next) multiply, is on the
+[reverse proxy, load balancer and gateway page](/traffic/proxy-lb-gateway/#what-every-extra-hop-costs).
+
 ## Interview corner
 
 Timeouts come up in every design with service-to-service calls, and in debugging questions about
@@ -1195,7 +1194,8 @@ outages that spread from one dependency.
   change?"** Hung or slow calls held workers for the full timeout, the pool ran out, and healthy
   requests were rejected. Do the arithmetic with Little's law. Lower the timeout to a little above
   the dependency's p99.9, add a circuit breaker, and give the dependency's calls their own small
-  pool so they cannot take every worker.
+  pool of workers (a **bulkhead**, named after the walls that split a ship into sealed sections),
+  so that hung calls fill only that pool and the rest of the service keeps working.
 - **"What is the difference between a timeout and a deadline?"** A timeout is a duration for one
   wait; a deadline is a moment in time for the whole operation. Deadlines hold across retries and
   hops; per-call timeouts do not add up.

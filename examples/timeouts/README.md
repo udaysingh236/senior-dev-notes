@@ -7,7 +7,7 @@ The code behind the snippets and numbers on the
 |---|---|
 | `python/timeouts.py` | A server that sends its answer one byte a second, read with `urlopen(timeout=3)` (20 s, no error) and with a total deadline (fails at 3 s). Then a handler that needs 2 s, called with a 0.5 s deadline: once ignoring the caller, once reading the caller's remaining time from a header and stopping early |
 | `js/timeouts.mjs` | The same with `fetch` and `AbortSignal.timeout` / `AbortSignal.any`, plus Node's `http.get` with the `timeout` option against a trickling server and a silent one |
-| `python/requests_timeouts.py` | `requests.get(url, timeout=(1.05, 3))` against a server silent for 6 s (`ReadTimeout` at 3.0 s) and the one-byte-a-second server (20 bytes after 20.0 s, no error). Needs `pip install requests` |
+| `python/requests_timeouts.py` | `requests.get(url, timeout=(3.05, 3))` against a server silent for 6 s (`ReadTimeout` at 3.0 s) and the one-byte-a-second server (20 bytes after 20.0 s, no error). Needs `pip install requests` |
 | `js/http-get-timeout.mjs` | Node's `http.get` with `{ timeout: 3000 }` and a `'timeout'` handler that destroys the request, against the same two servers: fails at 3.0 s, and 20.0 s with no error |
 | `postgres/run.sh` | Starts a throwaway PostgreSQL and shows what happens to an 8 s query when its client dies, with `client_connection_check_interval`, after a cancel request, and with `statement_timeout` and `lock_timeout` |
 | `postgres/expected-output.txt` | Our run of `run.sh` |
