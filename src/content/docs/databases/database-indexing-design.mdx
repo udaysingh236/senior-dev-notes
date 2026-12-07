@@ -53,7 +53,8 @@ Each part of the picture is a real design question:
 | Finding "Sharma, Priya" or all Sharmas | A query on the leading column, or on both: one short run |
 | Finding every Priya | A query on the second column alone: the rows are spread through every group |
 | The phone number printed next to each name | A **covering index**: it holds what the query returns, so nothing else needs to be read |
-| Looking up a name by its last three letters | A condition that changes the column (`lower(email)`): the directory is not sorted that way |
+| Looking up a name while ignoring capitals, when the directory sorts capitals first | A condition that changes the column (`lower(email)`): the directory is not sorted that way |
+| Looking up everyone whose name ends in "-kar" | A `LIKE '%kar'` pattern: there is no known start to jump to |
 | A separate directory of only doctors | A **partial index**: only the rows a frequent query wants |
 
 The picture stops working in one place. A phone directory never changes until next year's edition;
@@ -185,7 +186,8 @@ each `(country, created_at)` entry answers it in 3 index entries and 0 table pag
 
 **The precise version.** When the database answers from the index alone, PostgreSQL calls the plan an
 **Index Only Scan** and MySQL's `EXPLAIN` says `Using index`. PostgreSQL has a catch here, which Part
-2 explains: it must still check, for each entry, that the row is visible to your transaction.
+2 explains: for each entry, it must still check that the row is one your query is allowed to see,
+because another query may be changing that row at the same moment.
 
 ### A condition the index can use
 
@@ -238,29 +240,21 @@ parent page
 
 ## The obvious fix, and why it breaks
 
-The obvious fix for "India's orders in June is slow" is to index both columns, one index each. It
-breaks in a way the toy table already showed.
+The obvious fix for "India's orders in June is slow" is to index both columns, one index each. The
+parent page's [obvious fix section](/databases/database-indexing/#the-obvious-fix-and-why-it-breaks)
+explains why two single-column indexes are not one two-column index. In numbers: an index on
+`country` finds about 278,000 Indian orders and one on `created_at` finds 432,000 June orders, while
+the answer is the 24,023 rows in both. One index on `(country, created_at)` reads 96 pages.
 
-An index on `country` finds all of India's orders: about 1 order in 18 in our data, so about
-5,000,000 ÷ 18 ≈ 278,000 rows. An index on `created_at` finds all of June's: 432,000 rows. The answer is the 24,023 rows that appear in both.
-PostgreSQL can combine the two with a bitmap scan (the parent page explains bitmaps): build one
-bitmap of pages from each index, keep the pages marked in both, then read those pages and check each
-row. That works, but it reads two large stretches of index to find a small answer, and the combined
-pages still hold many rows from other countries or months to throw away. One index on
-`(country, created_at)` keeps exactly the wanted rows side by side and reads 96 pages.
+(Why 278,000? About 1 order in 18 is from India in our data, and 5,000,000 ÷ 18 ≈ 278,000. The shares
+of the 10 countries are uneven because of how the test data was generated: a random number from 0
+to 9 is rounded to the nearest whole number to pick the country, so the first and last country,
+India and Mexico, only get the numbers that round to 0 or to 9, half as many as the others. That
+gives them 1 in 18 each and the other eight 1 in 9 each: check, 2 × 1/18 + 8 × 1/9 = 1/9 + 8/9 = 1.
+June's real count agrees: 432,000 ÷ 18 = 24,000, and we measured 24,023.)
 
 The second obvious fix, "index every column a query touches, in any order", breaks on column order,
 which is the next section.
-
-Three neighbours get confused with the indexes on this page:
-
-- A **unique index** is about a rule, "no two rows share these values", not about speed. It is still
-  an index and is designed the same way.
-- A **materialized view** stores the result of a whole query, such as totals per day, and must be
-  refreshed. A covering index stores a sorted copy of a few columns and is updated on every write.
-- **Other index types** (GIN for arrays, JSON and full-text search; GiST for geometry; BRIN for very
-  large tables stored in a natural order) are different data structures for other kinds of question.
-  This page is about B-trees, the default.
 
 ## How it works, piece by piece
 
@@ -279,8 +273,17 @@ Part 1's toy showed the rule. Here it is on the real table, then stated precisel
 
 We measured `country = 'IN' AND created_at in June 2025`. June has 432,000 orders, because there is
 one every 6 seconds: 30 days × 86,400 seconds a day = 2,592,000 seconds, and 2,592,000 ÷ 6 = 432,000.
-Of those, 24,023 are from India. We counted only index pages (the query was answered from the index
-alone, as the next section explains), so the table does not blur the picture:
+Of those, 24,023 are from India. The query we timed counts them:
+
+```sql
+SELECT count(*) FROM orders
+WHERE country = 'IN' AND created_at >= '2025-06-01' AND created_at < '2025-07-01';
+```
+
+A count needs no column from the table, only the fact that a matching entry exists, so the database
+can answer it from the index alone (an index-only scan, which the next section explains) and never
+read a table page. That is why the page counts below are index pages only: they measure exactly how
+much of the index each column order makes the database read, with no table pages mixed in.
 
 <Figure caption="The same query, two column orders. Equality first puts the wanted rows in one short run of the index. Range first reads every June entry and filters out the other countries. A query on the second column alone finds its rows in every group.">
   <Composite />
@@ -374,7 +377,7 @@ create index orders_customer_cov_idx on orders (customer_id) include (amount_cen
 statements the database runs as one unit: either all of them take effect or none do. The database
 keeps old **row versions** for a while after an update or delete, so that a transaction that started
 earlier keeps seeing the data as it was when it started (the
-[ACID page](/databases/acid-and-isolation-levels/) explains why). Whether a given row version is
+ACID and isolation levels page, coming soon, explains why). Whether a given row version is
 visible to your transaction is recorded only in the table row, not in the index entry. So an index
 entry on its own cannot say "this row exists for you".
 
@@ -427,8 +430,24 @@ recently marked unchanged.
 The index has the right columns in the right order, and the planner still reads the whole table.
 Usually the cause is in the `WHERE` clause.
 
-Part 1's building block gave the rule: the bare column, compared with a value. Here are the common
-ways a real query breaks it, measured on a `customers` table of 500,000 rows and 4,166 pages, with an
+Part 1's building block gave the rule: the bare column, compared with a value. Take its tiny email
+index again, four entries sorted byte by byte, capitals first:
+
+`Asha@x.com, Chen@x.com, bob@x.com, dev@x.com`
+
+Four conditions, each harder for the index than the last:
+
+| Scenario | Condition | Where the search can start | Entries read | Result |
+|---|---|---|---|---|
+| 1 | `email = 'Chen@x.com'` | at `Chen@x.com`, found by a seek | 2 (`Chen`, then `bob` says stop) | seek |
+| 2 | `email LIKE 'Ch%'` | at the first entry starting `Ch`; stop at the first that does not | 2 | seek on a range |
+| 3 | `lower(email) = 'chen@x.com'` | nowhere: the index holds `Chen@x.com`, and nothing says where its lowercase form would sort | 4, computing `lower()` on each | read everything |
+| 4 | `email LIKE '%en@x.com'` | nowhere: the start of the text is "anything" | 4, testing each | read everything |
+
+What to notice: scenarios 1 and 2 give the index a known start, the beginning of the text. Scenario 3
+changes the column before comparing it, and scenario 4 hides the beginning, so both lose the start.
+
+Here are the same kinds of condition on a real table, plus a cast, measured on a `customers` table of 500,000 rows and 4,166 pages, with an
 ordinary index on `email` and another on `created_at`:
 
 | Condition | Plan | Pages | Fix | Pages after |
@@ -439,7 +458,7 @@ ordinary index on `email` and another on `created_at`:
 | `email like '%4242@Example.com'` | Seq Scan | 4,166 | none in a B-tree | — |
 
 What to notice: every row reads the whole table before the fix and a handful of pages after, except
-the last. Its pattern starts with `%`, "anything", so there is no known start to seek to in a sorted
+the last, which is scenario 4. Its pattern starts with `%`, "anything", so there is no known start to seek to in a sorted
 list, and no B-tree can fix it.
 
 **Decoding the second row.** `created_at::date` is a **cast**: a conversion of a value to another
@@ -467,19 +486,41 @@ calculation to the value side.
 ### Expression and partial indexes
 
 Sometimes the query cannot be rewritten: the email really must match whatever case the user typed.
-Two index shapes fix that.
+Two index shapes fix what rewriting cannot.
 
-**An expression index** stores the result of an expression instead of the bare column:
+**The picture: two extra directories.** Back to the phone directory. If people keep looking names up
+without caring about capitals, the publisher can print a second directory where every name is
+written in small letters and sorted that way. If one group of people is looked up far more than the
+rest, say doctors, the publisher can print a thin directory of doctors only.
+
+| In the picture | In the database |
+|---|---|
+| A directory with every name in small letters, sorted that way | An **expression index** on `lower(email)` |
+| Looking up a name in small letters in it | `WHERE lower(email) = …`, which can now seek |
+| A thin directory of doctors only | A **partial index** `… where status = 'pending'` |
+| It only helps if you are looking for a doctor | The query must include the same condition |
+
+**One small setup: the expression index.** It stores the result of an expression instead of the bare
+column:
 
 ```sql
 create index customers_email_lower_idx on customers (lower(email));
 ```
 
-The index is now sorted by the lowercased emails, so `WHERE lower(email) = 'user4242@example.com'`
-seeks: 4 pages instead of 4,166. The query must use exactly the same expression; `upper(email)` would
+On the four toy emails, its entries are the lowercased values, sorted:
+
+`asha@x.com, bob@x.com, chen@x.com, dev@x.com`
+
+Scenario 3 from the previous section, `lower(email) = 'chen@x.com'`, now seeks straight to
+`chen@x.com`: the third entry, found the way scenario 1 found `Chen@x.com`. On the real table it
+read 4 pages instead of 4,166. The query must use exactly the same expression; `upper(email)` would
 not match it.
 
-**A partial index** stores only the rows matching a condition:
+**One small setup: the partial index.** It stores only the rows matching a condition. In the 12-order
+toy from Part 1, say two orders are still pending, `IN 3` and `US 4`. A partial index on
+`(created_at) where status = 'pending'` holds two entries, `3 June → P3` and `4 June → P4`, against
+12 for a full index on `created_at`. The worker that asks "which pending orders are oldest?" reads
+those two entries and nothing else. On the real table:
 
 ```sql
 create index orders_pending_idx on orders (created_at) where status = 'pending';
@@ -671,6 +712,17 @@ are the leading columns of another, and check `pg_stat_user_indexes.idx_scan` be
 
 ## Trade-offs and when not to use it
 
+Three neighbours get confused with the indexes on this page, and each solves a different problem:
+
+- A **unique index** is about a rule, "no two rows share these values", not about speed. It is still
+  an index and is designed the same way.
+- A **materialized view** stores the result of a whole query, such as totals per day, and must be
+  refreshed. A covering index stores a sorted copy of a few columns and is updated on every write.
+- **Other index types** (GIN for arrays, JSON and full-text search; GiST for geometry; BRIN for very
+  large tables stored in a natural order) are different data structures for other kinds of question.
+  This page is about B-trees, the default.
+
+
 Every index on this page is designed for one query or a family of queries. That is its strength and
 its cost: an index that fits one query precisely may serve no other, and each one is paid for on
 every insert, in the WAL and on every replica (the parent page measures it). Covering indexes are
@@ -683,8 +735,8 @@ the table; there, a full scan is the right plan.
 Index design comes up in almost every system design interview that has a database, usually as
 "which indexes would you add?" A strong answer starts from the queries.
 
-- **"Design the indexes for 'a user's latest orders' and 'pending orders older than an hour'."**
-  `(user_id, created_at)`, so the query reads 20 entries already sorted; and a partial index on
+- **"Design the indexes for 'a customer's latest orders' and 'pending orders older than an hour'."**
+  `(customer_id, created_at)`, so the query reads 20 entries already sorted; and a partial index on
   `(created_at) where status = 'pending'`.
 - **"Does the order of columns in a composite index matter?"** Yes: equality columns first, then one
   range or sort column. Explain the leftmost prefix rule with a phone directory, and mention skip scan

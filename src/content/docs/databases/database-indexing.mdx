@@ -133,25 +133,26 @@ Now the real thing. Every number below comes from a table we built in PostgreSQL
 open-source database, and measured
 ([scripts and output](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/database-indexing)).
 
-1. **The table.** `orders` has 5,000,000 rows, 58 to a page. So the table is about
+1. **The table.** `orders` has 5,000,000 rows from 500,000 customers, 58 rows to a page. So the table is about
    5,000,000 ÷ 58 ≈ 86,200 pages; we measured exactly 86,168.
 2. **The question.** We want the orders of customer 31337. Customer ids were given out at random, so
    this customer's 5 orders sit on 5 different pages, somewhere among the 86,168.
 3. **Without an index** (scenario 1), the database reads all 86,168 pages and checks all 5,000,000
-   rows. That took about a third of a second (383 ms in our run) to return 5 rows.
+   rows. That took about a third of a second (383 ms in our main measurement run) to return 5 rows.
 4. **With an index on `customer_id`** (scenario 2), it reads 3 pages of the index to find 31337 and
    the 5 addresses next to it, then the 5 table pages those addresses name. That is 3 + 5 = 8 pages
    instead of 86,168, and the query took 0.01 ms.
 5. **Ask for 5% of the customers** (scenario 3, at full size): 5% of 5,000,000 is 250,000 rows.
    Spread at random, they land on about 95 pages in every 100 (Part 2 shows the arithmetic). Going
-   through the index still reads nearly all 86,168 pages, in a jumping order: 463 ms through the
-   index against 359 ms for reading the whole table, in our run.
+   through the index still reads nearly all 86,168 pages, in a jumping order. The planner picked a
+   **bitmap scan** for it, a way of going through the index that Part 2 explains: 82,015 pages in
+   463 ms, against 359 ms for reading the whole table, in our run.
 6. **Ask for a third of the customers** (scenario 4). Before each query the database estimates both
    costs, and somewhere above a quarter of the rows it decides the index cannot win and reads the
    table straight through.
 7. **The price.** Every insert must also add an entry to every index on the table, in the right
-   sorted position. Inserting 500,000 rows into a copy of our table took 1.5 s with only one index
-   and 7.5 s with six more.
+   sorted position. Inserting 500,000 rows into a 1,000,000-row copy of our table took 1.5 s with only
+   the primary key's index and 7.5 s with six more.
 
 Here is the same query with and without the index, and the 5% query, side by side:
 
@@ -159,7 +160,7 @@ Here is the same query with and without the index, and the 5% query, side by sid
 |---|---|---|---|
 | Customer 31337, no index | 86,168 | 5,000,000 | 383 ms |
 | Customer 31337, with the index | 8 | 5 | 0.01 ms |
-| 5% of customers, through the index | about 82,000 | 250,000 | 463 ms |
+| 5% of customers, through the index (bitmap scan) | 82,015 | 250,000 | 463 ms |
 | 5% of customers, whole table | 86,168 | 5,000,000 | 359 ms |
 
 What to notice: the time follows the pages read, not the rows returned. Eight pages is fast; 82,000
@@ -285,7 +286,8 @@ PostgreSQL's default settings charge a sequential page 1 unit of cost and a rand
 those 5 random reads cost 5 × 4 = 20 units, against 86,168 units for the full scan.
 
 **The precise version.** The two settings are `seq_page_cost` (default 1) and `random_page_cost`
-(default 4), as of PostgreSQL 18. The ratio of 4 dates from spinning hard disks, where a random read
+(default 4), as of PostgreSQL 18, and the same in PostgreSQL 16, which we measured on (the other
+cost settings and `work_mem` used on this page have the same defaults in both). The ratio of 4 dates from spinning hard disks, where a random read
 meant physically moving the disk's arm. On solid-state drives (SSDs) and with data in memory, the real
 gap is much smaller, which matters in Part 2.
 
@@ -301,7 +303,10 @@ data.
 **Example.** You see the planner's choice by putting `EXPLAIN` in front of a query.
 `EXPLAIN (ANALYZE, BUFFERS)` also runs the query and reports what really happened. Here is our query
 before the index existed, exactly as PostgreSQL printed it
-([output file](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/database-indexing/postgres)):
+([output file](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/database-indexing/postgres)).
+This is a separate, later run from the 383 ms measurement above, so the time differs (307 ms here);
+times change from run to run with whatever else the machine is doing, while the page counts are
+the same every time:
 
 ```text
 Seq Scan on orders  (cost=0.00..148668.66 rows=11 width=97) (actual time=52.165..306.656 rows=5 loops=1)
@@ -332,7 +337,7 @@ Line by line:
 | `rows=5 loops=1` | Rows really returned; the step ran once |
 | `Filter:` / `Rows Removed by Filter: 4999995` | The full scan checked every row and threw away all but 5 |
 | `Index Cond:` | The condition used to search the index, rather than to filter rows afterwards |
-| `Buffers: shared hit=9231 read=76937` | Pages touched. PostgreSQL calls a page held in its memory a **buffer**: `hit` were already in memory, `read` had to be fetched. 9,231 + 76,937 = 86,168, the whole table |
+| `Buffers: shared hit=9231 read=76937` | Pages touched. PostgreSQL calls a page held in its memory a **buffer**: `hit` were already in PostgreSQL's own memory; `read` had to be copied in from outside it, from the operating system's file cache or, failing that, from disk. 9,231 + 76,937 = 86,168, the whole table |
 | `Buffers: shared hit=8` | 8 pages, all already in memory: 3 index pages and 5 table pages |
 
 What to notice: the two `Buffers` lines are the whole story of this page, 86,168 pages against 8.
@@ -369,7 +374,10 @@ seven indexes take five times as long to insert into as a table with one?
 
 All three answers come from the same place: what an index lookup really costs in pages, and what
 changes that count. Every number here comes from the same PostgreSQL 16 table as Part 1, measured
-with everything in memory on a machine with 4 processor cores. PostgreSQL can split one query across
+on a machine with 4 processor cores and enough memory for the operating system to keep the whole
+673 MB table in its file cache. PostgreSQL's own cache was 128 MB, smaller than the table, so the
+`EXPLAIN` outputs show most pages as `read`: copied from the operating system's memory, not from
+disk. PostgreSQL can split one query across
 several cores ("parallel query"); we turned that off, so each query ran on one core and the numbers
 compare fairly. The test data comes from a random generator that starts from the same number every
 time, so the same data, and the same page counts, come out on every run; only the times vary.
@@ -398,23 +406,13 @@ exactly the wanted rows side by side and reads 96 pages.
 next to a perfectly good index on `email` (`$1` is a value the application passes in), because the
 index is sorted by `email`, not by what `lower()` returns.
 
-**Every index is paid for on every write.** Inserting 500,000 rows into our table took 1.5 s with only
-the primary key's index and 7.5 s with six more indexes: five times as long, because 7.5 ÷ 1.5 = 5.
+**Every index is paid for on every write.** Part 1's insert test already showed it: six extra
+indexes made inserts five times slower.
 
-The second and third failures are about designing an index for a query, and they have their own page,
+The second and third failures are about designing an index for a query: a short map is near the end
+of this page, and the detail is on its own page,
 [Designing Database Indexes](/databases/database-indexing-design/). This page covers the first and
 the last: what decides the page count, and what an index costs.
-
-Three neighbours get confused with indexes:
-
-- A **primary key** or **unique constraint** is a rule ("no two rows may share this value"). The
-  database enforces it with an index, which is why creating one creates an index, but the rule and
-  the index are different things.
-- A **cache** keeps copies of answers outside the database, in fast memory. An index makes the
-  database's own work smaller. The [caching page](/caching/caching-strategies/) warns against hiding
-  a missing index behind a cache: the cache misses still pay for the full scan.
-- **Partitioning** splits one large table into several smaller ones, for example one per month, so a
-  query can skip whole partitions. It has its own page (coming soon) and works alongside indexes.
 
 ## How it works, piece by piece
 
@@ -715,10 +713,10 @@ What to notice: it is the toy table's pattern at full size. The index scan's pag
 the rows matched (one visit per row: at 1%, 50,000 rows and 50,074 visits). The bitmap scan's grows
 with the pages touched, and reaches the whole table by 5%.
 
-On this machine, with everything in memory, the bitmap scan and the full scan swapped places at 5%
+On this machine, with the whole table in memory, the bitmap scan and the full scan swapped places at 5%
 from one run to the next, and at 25% the full scan was faster every time. The planner still chose the
 bitmap scan at 25% and switched to the full scan only a little above that. Its cost units assume a
-random read costs four times a sequential one; with everything in memory the real gap is much
+random read costs four times a sequential one; with the table in memory the real gap is much
 smaller, so its choice was slightly wrong here. On a disk where the 4 is closer to the truth, it
 would be closer to right.
 
@@ -1000,15 +998,13 @@ columns the index does not hold, and three design rules decide whether the index
 have their own page, [Designing Database Indexes](/databases/database-indexing-design/); here is the
 map:
 
-- **Column order.** An index on `(country, created_at)` is sorted by country first. It answers
-  "India in June" from one short run of entries (96 pages), but "June, any country" only by reading
-  every country's group (19,161 pages). Equality columns go first, then the one range or sort column.
+- **Column order.** Put the columns compared with `=` first, then the one range or sort column. The
+  wrong order read 17 times as many pages for the same query.
 - **Covering indexes.** An index that also stores the columns a query returns lets the database skip
   the table entirely, an **index-only scan**: 8.9 ms instead of 140 ms in our run. In PostgreSQL it
-  works only on pages that vacuum has recently marked as unchanged.
-- **Conditions the index can use.** A condition that changes the column before comparing it, such as
-  `lower(email)` or `created_at::date`, cannot seek; an expression index or a rewritten condition
-  fixes it, and a partial index stores only the rows a hot query wants.
+  works only on pages that VACUUM, its background clean-up job, has recently marked as unchanged.
+- **Conditions and special indexes.** Rewrite a condition so the column stays bare, or use an
+  expression index; a partial index stores only the rows a frequent query wants.
 
 ## Choosing between them
 
@@ -1114,7 +1110,7 @@ makes it the clearest plan output of the three for learning; the
 The planner chooses from statistics about each column, and those are refreshed by the `ANALYZE`
 command, which PostgreSQL's background maintenance job (autovacuum) also runs on its own. On 19
 February 2026, an automatic `ANALYZE` at Clerk changed the statistics enough for the planner to pick
-a worse plan for a busy query. Database load rose, more than 95% of requests were rejected with 429s,
+a worse plan for a busy query. Database load rose, more than 95% of requests were rejected with HTTP 429 ("Too Many Requests") responses,
 and the outage lasted about 90 minutes, until someone ran `ANALYZE` by hand and the old plan came back
 ([Clerk postmortem](https://clerk.com/blog/2026-02-19-system-outage-postmortem)). PlanetScale
 describes a customer whose CPU went to 100% with no deploy, traced to one query whose latency rose
@@ -1149,6 +1145,17 @@ page, it may be cheaper to scan.
 :::
 
 ## Trade-offs and when not to use it
+
+Three neighbours get confused with indexes, and each solves a different problem:
+
+- A **primary key** or **unique constraint** is a rule ("no two rows may share this value"). The
+  database enforces it with an index, which is why creating one creates an index, but the rule and
+  the index are different things.
+- A **cache** keeps copies of answers outside the database, in fast memory. An index makes the
+  database's own work smaller. The [caching page](/caching/caching-strategies/) warns against hiding
+  a missing index behind a cache: the cache misses still pay for the full scan.
+- **Partitioning** splits one large table into several smaller ones, for example one per month, so a
+  query can skip whole partitions. It has its own page (coming soon) and works alongside indexes.
 
 An index trades write cost, memory and disk space for read speed on specific queries. It does not help
 queries that return a large share of the table, and it does nothing for a table of a few pages, which

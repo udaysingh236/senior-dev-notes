@@ -247,3 +247,7 @@ used without a refresher; the planner's cost numbers in `EXPLAIN` were shown wit
 from; the toy cost counting did not say that index pages were left out.
 
 Open items: none.
+
+### Reviewer fixes (2026-12-07)
+
+Two runs labelled (383 ms measurement run vs 307 ms EXPLAIN run); 500,000 customers stated before use; Part 1 5% query named as the bitmap scan (82,015 pages); `read=` explained as copied from the OS file cache (PostgreSQL cache 128 MB < 673 MB table); PG 16 defaults confirmed equal to PG 18 (SHOW output in this file); insert copy described as 1,000,000 rows in both places; 429 and VACUUM glossed; neighbours moved to Trade-offs; repeated insert figures trimmed. Open items: none.

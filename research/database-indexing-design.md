@@ -48,3 +48,7 @@ plain sentence before use; SQLite's plan words got a decoding table; the `INCLUD
 partial-index statement are decoded part by part.
 
 Open items: none.
+
+### Reviewer fixes (2026-12-07)
+
+Dead ACID link replaced with "coming soon"; "visible to your transaction" glossed before transactions are defined; measured count(*) SQL shown and "index pages only" explained; uneven country shares explained from setup.sql (round(random()*9) gives the first and last of 10 countries half a share: 1 in 18; 432,000 / 18 = 24,000 vs 24,023 measured); picture table fixed (ignoring capitals for lower(), "-kar" for LIKE %); conditions section now four toy scenarios that get harder; expression and partial indexes got a picture and toy setups; obvious fix links to the parent; neighbours moved to Trade-offs; interview uses customer_id. Open items: none.
