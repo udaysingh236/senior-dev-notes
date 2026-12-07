@@ -1,0 +1,1113 @@
+---
+title: Cache Eviction Policies
+description: How a full cache decides which entry to throw out, explained from zero with a cache of three keys, then in depth. FIFO, LRU, LFU, Redis's fading counter, W-TinyLFU's admission filter, S3-FIFO and SIEVE, each run step by step on the same reads, and why the choice can change the database's load as much as doubling the memory.
+tagline: When a cache is full, something has to go. How each eviction policy picks it, and why a nightly report can empty a cache of everything popular.
+difficulty: intermediate
+track: caching
+prerequisites: [caching-strategies]
+next: [cache-invalidation, hot-keys, bloom-filters]
+lastReviewed: 2026-12-01
+sidebar:
+  order: 1.5
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Figure from '../../../components/Figure.astro';
+import NextTopics from '../../../components/NextTopics.astro';
+import LruScan from '../../../components/diagrams/caching-strategies-eviction/LruScan.astro';
+import Sketch from '../../../components/diagrams/caching-strategies-eviction/Sketch.astro';
+import S3Fifo from '../../../components/diagrams/caching-strategies-eviction/S3Fifo.astro';
+import EvictionSim from '../../../components/sims/caching-strategies-eviction/EvictionSim.astro';
+
+## The question
+
+Your cache has room for 1,000 of your 10,000 products. Every time someone reads a product that is
+not cached, one cached product has to be thrown out to make room. Which one? Choose badly and a
+nightly report that reads every product once can push out all the popular ones by morning. Choose
+well and the same memory sends about a fifth fewer reads to the database.
+
+The short answer: the cache follows a rule called an **eviction policy**, and every policy is a guess
+about which key will not be read again soon. The simplest guesses use one clue: how long ago a key
+was read, or how many times. Each of those is fooled by one kind of traffic. The best policies
+today combine both clues with a third observation: most keys are read once and never again, so the
+cleverest thing a cache can do is notice those quickly and throw them out first.
+
+This page assumes you know what a cache, a hit, a miss and the miss ratio are;
+[Caching Strategies](/caching/caching-strategies/) explains them from zero.
+
+## The idea in plain words
+
+Picture a desk with room for three books, and a library down the corridor. Whenever you need a book
+that is not on your desk, you walk to the library and bring it back. If the desk is already full,
+one book has to go back first. Which one would you return?
+
+You could return the book that has been on the desk the longest. Or the one you last opened the
+longest time ago. Or the one you have opened the fewest times. Each is a sensible rule, and each one
+is an eviction policy.
+
+| At the desk | In your cache |
+|---|---|
+| The library: every book, a walk away | The database |
+| The desk: three books, within reach | The cache, with room for three keys |
+| Opening a book that is on the desk | A hit |
+| Walking to the library for a book | A miss |
+| Returning a book to make room | Evicting a key |
+| Your rule for which book to return | The eviction policy |
+
+The picture stops working in one place. You know that you need the statistics book next week for an
+exam. A cache knows nothing about the future; it can only guess from what was read in the past.
+Every policy below is a different way of guessing from the past.
+
+### Every policy on one map
+
+Here are all the policies on this page, from the simplest to the cleverest. You do not need to
+understand them yet; the map is there so each one has a place to land.
+
+| Policy | Throws out | The clue it uses | What fools it |
+|---|---|---|---|
+| **FIFO** (first in, first out) | The key that arrived first | Arrival order only | Throws out popular keys as readily as unpopular ones |
+| **LRU** (least recently used) | The key read longest ago | Recency: when it was last read | A batch job reading many keys once |
+| **LFU** (least frequently used) | The key read the fewest times | Frequency: how many times it was read | Keys that were popular once and are no longer read |
+| **Redis LFU** | The fewest reads, counted so that old reads fade | Frequency that fades | Rarely fooled |
+| **W-TinyLFU** (Window TinyLFU) | Lets a new key in only if it is read more often than the key it would replace | Frequency, as an entry test | Rarely fooled |
+| **S3-FIFO** | Keys read only once, after a short trial in a small queue | Was it read again soon? | Rarely fooled |
+| **SIEVE** | The first key that has not been read since a "hand" last passed it | Was it read since last checked? | Rarely fooled |
+
+### One desk, three kinds of reading
+
+Fix the setup once: a cache with room for **three** keys, and keys named by letters. Every table on
+this page runs a short list of reads through one policy and shows the cache after each read. The
+lists are tiny on purpose, so you can follow each step; the averages over real traffic come later.
+
+**The first list: a key read again.** The reads are `A B C A D A`. Watch FIFO and LRU side by side.
+The cache contents are written oldest first: for FIFO the key that arrived first, for LRU the key
+read longest ago.
+
+| Read | FIFO: hit or miss | FIFO cache after | LRU: hit or miss | LRU cache after |
+|---|---|---|---|---|
+| A | miss | A | miss | A |
+| B | miss | A B | miss | A B |
+| C | miss | A B C | miss | A B C |
+| A | hit | A B C | hit | B C **A** |
+| D | miss: A goes | B C D | miss: B goes | C A D |
+| A | **miss** | C D A | **hit** | C D A |
+
+The difference is in the fourth row. The hit on A changes nothing in FIFO, so A is still "first in"
+and is thrown out when D arrives, then read straight away. LRU moves A to the newest end on its hit,
+so B goes instead. FIFO scores 1 hit out of 6, LRU 2.
+
+**The second list: a batch job.** A and B are popular; a batch job reads C, X, Y and Z once each,
+between the popular reads: `A B A B C X A Y B Z A B`. Of these 12 reads, the first A and the first B
+must miss (they were never cached), and C, X, Y and Z are read once, so they must miss too. That
+leaves 6 reads of A and B that a perfect policy would hit. LRU hits 3 of them; LFU hits all 6.
+Each one-time key pushed a popular key out of LRU, because to LRU "read a moment ago" is all that
+counts. Part 2 walks through it step by step.
+
+**The third list: popularity moves on.** A was read four times earlier; now D, E and F are the
+popular keys: `A A A A B C D E F D E F D E F`. LRU hits 9 of 15; LFU only 3, because A's count of 4
+keeps it in the cache long after anyone reads it, and D, E and F have to share the two places left.
+
+Each of the first three policies is fooled by one of these lists. The newer ones are built to
+survive all of them on real traffic; Part 2 shows where a list this short is too short to tell.
+
+One thing beginners often confuse: **eviction is not expiry.** A key's time to live (TTL) removes it
+when its time is up, even if the cache has plenty of room. Eviction removes a key only because the
+cache is full, even if its TTL has hours left. A cache can do both, and they answer different
+questions: the TTL limits how long a wrong value can live; eviction decides what fits.
+
+The sentence to remember: **an eviction policy guesses the future from the past, and each simple
+guess is fooled by one kind of traffic.**
+
+## The building blocks
+
+Four ideas carry the rest of the page.
+
+### Recency and frequency
+
+**What they are.** **Recency** is how long ago a key was last read. **Frequency** is how many times it
+has been read.
+
+**Why they exist.** They are the two clues a cache has. A key read a moment ago is likely to be read
+again soon; a key read many times is likely to be read again.
+
+**Example.** In `A A A A B C`, after the last read, C has the best recency (read last) and A has the
+best frequency (read four times).
+
+**The precise version.** LRU ranks keys by recency alone; LFU by frequency alone. Real traffic needs
+both: recency notices new popular keys quickly, and frequency remembers which keys have been popular
+over time.
+
+### One-hit wonders and scans
+
+**What they are.** A **one-hit wonder** is a key read once and never again. A **scan** is a long run
+of one-hit wonders, usually from a batch job, a report or a crawler reading many keys once each.
+
+**Why they matter.** A one-hit wonder takes a place in the cache and gives nothing back. A scan does
+that thousands of times in a row.
+
+**Example.** In the second list, C, X, Y and Z are one-hit wonders, and together they are a short
+scan. A real one might be a report reading all 10,000 products once.
+
+**The precise version.** Recordings of real production cache traffic contain many one-hit wonders,
+which is why the newest policies focus on dropping them fast (the S3-FIFO section in Part 2 comes
+back to this).
+
+### Admission and eviction
+
+**What they are.** **Eviction** decides which key leaves when the cache is full. **Admission**
+decides whether a new key gets in at all.
+
+**Why admission exists.** Every policy so far admits every key. If the new key is a one-hit wonder,
+admitting it costs the place of a key that would have been read again. A cache that can say "no,
+you are not popular enough" protects its good keys.
+
+**Example.** The cache holds A (read 3 times), B (read 2 times) and C (read 5 times). Y arrives, read
+once so far. An admission test compares Y with the key the cache would evict to make room, B, which
+has the fewest reads: 1 is less than 2, so Y is not cached at all, and B stays.
+
+**The precise version.** W-TinyLFU is built on an admission test. S3-FIFO and SIEVE get a similar
+effect differently: they let every key in, but put new keys first in line to leave.
+
+### A queue
+
+**What it is.** A **queue** is a line: items join at the back and leave from the front, in the order
+they arrived.
+
+**Why it matters here.** It is the cheapest structure a cache can keep its keys in. Adding to the back
+and removing from the front take the same tiny amount of work however many keys there are.
+
+**Example.** A queue holding `A B C` (A at the front) loses A first. Adding D gives `B C D`.
+
+**The precise version.** FIFO is a single queue. S3-FIFO and SIEVE are built from queues too, which is
+why they stay fast when many requests use the cache at once.
+
+:::tip[If you stop here]
+- When a cache is full, an **eviction policy** picks the key to throw out. Every policy guesses
+  which key will not be read again soon.
+- **LRU** throws out the key read longest ago. A batch job reading many keys once pushes out the
+  popular ones.
+- **LFU** throws out the key read the fewest times. Keys that were popular once keep their high
+  counts and block today's popular keys.
+- The newer policies (**W-TinyLFU**, **S3-FIFO**, **SIEVE**) combine both clues and drop keys read only
+  once, so they survive both kinds of traffic.
+:::
+
+## Going deeper
+
+How does a key read once push out a key read a million times, and what does it cost? Why do the
+newest policies, which beat LRU, do less work on each hit rather than more? And how much better can
+any policy get at all, before you need more memory?
+
+### How much a policy can win: skewed popularity
+
+Caches work at all because popularity is uneven. A common model for this is the **Zipf
+distribution**.
+
+**What it is.** Rank the keys from most to least popular. In a Zipf distribution, the key at rank k
+gets 1/k of the traffic of the top key: rank 2 gets half as many reads as rank 1, rank 10 gets a
+tenth.
+
+**Why it matters.** It tells you how much of the traffic a cache of a given size can catch, before
+you build it.
+
+**Example.** Over 10,000 keys, the top 100 keys get 53% of all reads. Here is where that comes from.
+Give the top key 1 share of traffic, the second 1/2, the third 1/3, and so on. Adding up the shares
+of the top 100 keys gives 1 + 1/2 + … + 1/100 = 5.19. Adding up all 10,000 keys gives 9.79. The top
+100 get 5.19 ÷ 9.79 = 0.53 of the reads, which is 53%. The same sum for the top 1,000 keys is 7.49,
+and 7.49 ÷ 9.79 = 76.5%.
+
+**The precise version.** The share of rank k is 1/k<sup>s</sup> times the top key's share. Here
+k<sup>s</sup> means k multiplied by itself s times, and s sets how lopsided the traffic is: with s = 2,
+rank 10 gets 1/(10 × 10) = 1/100 of the top key's traffic instead of 1/10, so more of the traffic
+lands on the top keys. The numbers above use s = 1, where k<sup>1</sup> is k itself.
+A cache that somehow knew the most popular keys in advance and held exactly those is called the
+**best static cache**: no real policy can beat it on this traffic, so it is the yardstick for every
+policy below. Twitter's study of 153 production cache clusters (a cluster is a group of cache servers
+serving one use) found skewed popularity of this kind in most of them
+([OSDI 2020](https://www.usenix.org/conference/osdi20/presentation/yang)).
+
+The same numbers show the catch. Holding 100 keys (1% of them) can catch at most 53% of reads. Ten
+times the memory, 1,000 keys, raises that only to 76.5%. Each extra slice of memory buys less than the
+one before. Memory usually runs out before the misses do, so the cache is smaller than the data, and
+the policy decides how close it gets to the best static cache.
+
+How close? We ran four policies on this traffic, with the cache holding 10% of the keys (the code is
+in "Build it yourself"). LRU hit 67.6% of reads and W-TinyLFU 74.2%. Turn those into miss ratios:
+100% − 67.6% = 32.4% for LRU, and 100% − 74.2% = 25.8% for W-TinyLFU. Then 32.4 ÷ 25.8 ≈ 1.26, so LRU
+sends about 26% more reads to the database with the same memory. Seen from the other side,
+25.8 ÷ 32.4 ≈ 0.80, so W-TinyLFU sends about 80% of LRU's reads, a fifth fewer. Both numbers describe
+the same pair of runs; the opening's "a fifth fewer" is this second one. W-TinyLFU with half the memory (5% of
+the keys) hits 67.1%, about what LRU does with all of it.
+
+## The obvious fix, and why it breaks
+
+Most caches start with LRU, because it is what most libraries offer and it takes one sentence to explain. It
+works until one of two things happens.
+
+**A batch job runs.** A report reads every product once. Each read makes that product the most
+recently read key, and the popular keys slide to the old end and are evicted. In our simulation, a
+batch job that reads one new key for every two normal reads drops LRU's hit ratio on the normal
+traffic from 67.6% to 58.8% (cache of 10% of the keys). As miss ratios, that is 32.4% before and
+41.2% after: 41.2 ÷ 32.4 = 1.27, so 27% more database reads, from a job that touches each key once.
+
+**So teams switch to counting: LFU.** A batch job's keys have a count of 1 and go first, so LFU
+ignores scans. Then popularity moves, and LFU's own failure appears: counts never fade. In our
+simulation, when popularity flips halfway through (the coldest keys become the hottest), plain LFU
+hits only 37.2% of reads in the second half, against 73.2% on steady traffic.
+
+Each fix trades one failure for the other. The policies in the next section are the way out: they
+keep frequency but let it fade, or they keep recency but stop trusting a single read.
+
+## How it works, piece by piece
+
+The policies in the order of the map: from FIFO, which you already know as a queue, to SIEVE. Each
+runs on the same three-key cache and the same short lists, so you can compare the tables.
+
+### FIFO: a queue and nothing else
+
+FIFO keeps keys in a queue in arrival order and evicts from the front. A hit changes nothing. The
+first list showed its weakness: A was read again, and FIFO threw it out anyway because it had
+arrived first.
+
+FIFO has one real strength: a hit does no work at all, so many requests can use the cache at once
+without waiting for each other (the LRU section explains why that matters). Twitter's study found
+plain FIFO close to LRU on many production workloads
+([OSDI 2020](https://www.usenix.org/conference/osdi20/presentation/yang)), which is why the newest
+policies start from FIFO and add a cheap second chance, rather than starting from LRU.
+
+The sentence to remember: **FIFO remembers when a key arrived and nothing else.**
+
+### LRU: trust the latest read
+
+**LRU** (least recently used) evicts the key whose last read is oldest. Here is the second list, the
+batch job, through LRU. The cache is written oldest read first:
+
+| Read | Hit or miss | Cache after (oldest read first) | What happened |
+|---|---|---|---|
+| A | miss | A | |
+| B | miss | A B | |
+| A | hit | B A | A moves to the newest end |
+| B | hit | A B | |
+| C | miss | A B C | a one-hit wonder joins |
+| X | miss | B C X | **A goes**: it was read longest ago |
+| A | miss | C X A | |
+| Y | miss | X A Y | **B goes** |
+| B | miss | A Y B | |
+| Z | miss | Y B Z | **A goes** again |
+| A | miss | B Z A | |
+| B | hit | Z A B | |
+
+LRU hits 3 of 12. Every one-time key enters as "most recently read", and with only three places, it
+pushes a popular key to the old end. The next figure shows the same thing in a cache of eight, before
+and after a batch job reads eight keys once each.
+
+<Figure caption="An LRU cache of eight before and after a batch job reads eight keys once each. Every one-time key enters as most recently used, so after eight reads the cache holds only keys nobody will read again.">
+  <LruScan />
+</Figure>
+
+To do this fast, LRU keeps two structures. A hash map (a `dict`) finds a key's entry. A **doubly linked
+list** keeps the entries in recency order: each entry points to the one before and the one after it,
+so an entry can be unlinked from the middle and moved to the newest end by changing a few of those
+links. A hit moves the key to the newest end, a new key goes in there too, and an eviction removes
+from the oldest end. Each of these takes the same time however big the cache is, which is called
+**constant time**.
+
+LRU has a second cost that shows only when many requests use the cache at once. A server handles
+requests on several **threads**, separate lines of work running at the same time. Two threads must not
+change the linked list at the same moment, or it breaks, so each takes a **lock** first: a flag that
+lets only one thread in at a time while the others wait. In LRU every hit changes the list, so every
+hit takes the lock, and under heavy load the threads queue for it.
+
+That is why Redis does not run a real LRU. It picks a few keys at random and evicts the one that has
+gone unread longest, keeping a small pool of good candidates between evictions. That comes close to
+true LRU without a list ([Redis docs](https://redis.io/docs/latest/develop/reference/eviction/)). These
+are the settings involved, as of October 2026:
+
+| Line in `redis.conf` | What it means |
+|---|---|
+| `maxmemory 2gb` | Start evicting once data takes 2 GB |
+| `maxmemory-policy allkeys-lru` | Choose among all keys, by approximate LRU |
+| `maxmemory-samples 5` | Look at 5 random keys per eviction (the default); more samples is closer to true LRU and slower |
+
+The sentence to remember: **LRU trusts the latest read, so one read is enough to push out a key read a
+thousand times.**
+
+### LFU: count every read
+
+**LFU** (least frequently used) keeps a count of reads per key and evicts the key with the smallest
+count; on a tie, the one that has waited longest. The second list, with each key's count after its
+name:
+
+| Read | Hit or miss | Cache after (key:count) | What happened |
+|---|---|---|---|
+| A | miss | A:1 | |
+| B | miss | A:1 B:1 | |
+| A | hit | A:2 B:1 | |
+| B | hit | A:2 B:2 | |
+| C | miss | A:2 B:2 C:1 | |
+| X | miss | A:2 B:2 X:1 | C goes: lowest count |
+| A | hit | A:3 B:2 X:1 | |
+| Y | miss | A:3 B:2 Y:1 | X goes |
+| B | hit | A:3 B:3 Y:1 | |
+| Z | miss | A:3 B:3 Z:1 | Y goes |
+| A | hit | A:4 B:3 Z:1 | |
+| B | hit | A:4 B:4 Z:1 | |
+
+LFU hits 6 of 12, every hit a perfect policy could get. The one-time keys fight each other for the one
+place left, and A and B are never touched.
+
+Now the third list, where popularity moves on, through LRU and LFU side by side:
+
+| Reads | LRU cache after | LFU cache after (key:count) |
+|---|---|---|
+| A A A A | A | A:4 |
+| B C | A B C | A:4 B:1 C:1 |
+| D E F | D E F: A, B and C pushed out | A:4 E:1 F:1: B, C and D pushed out |
+| D E F, twice more | D E F, all 6 reads hit | A:4 plus two of D, E, F; all 6 reads miss |
+| Total hits | 9 of 15 | 3 of 15 |
+
+What to notice: LFU never evicts A, because no new key can catch up with a count of 4 while it keeps
+being evicted at 1. Each new key arrives with a count of 1 and pushes out the other key with a count
+of 1. In a real cache the stuck count might be 50,000 from yesterday.
+
+The sentence to remember: **LFU remembers every read forever, so yesterday's favourites block today's.**
+
+### Redis LFU: a count that fades
+
+Redis's LFU mode keeps LFU's resistance to scans and fixes counts that never fade, with one byte per
+key. A
+**bit** is a single 0 or 1, and a **byte** is 8 bits. Eight bits can be set in 2 × 2 × … × 2 (eight
+times) = 256 ways, so a byte holds a whole number from 0 to 255, and the counter stops at 255.
+
+One byte is not much for a key read millions of times, so the counter grows more slowly the higher it
+gets. First the rule, with its working:
+
+- A new key starts at 5, not 0, to give it a chance to collect reads before it is compared with older keys.
+- Each read adds 1 to the counter only with a **probability**: a chance between 0 and 1, where 1 means
+  always and 0.1 means 1 time in 10. The chance is 1 ÷ ((counter − 5) × 10 + 1).
+- At 5, that is 1 ÷ (0 × 10 + 1) = 1 ÷ 1 = 1, so the first read always counts.
+- At 6, it is 1 ÷ (1 × 10 + 1) = 1 ÷ 11, so on average 11 reads move it to 7.
+- At 15, it is 1 ÷ (10 × 10 + 1) = 1 ÷ 101, so on average 101 reads move it to 16.
+
+Add those steps up and the counter tracks the number of reads very roughly. The Redis configuration
+file gives the totals with the default settings: about 100 reads bring a counter to 10, about 1,000
+to 18, about 100,000 to 142, and about a million reach the maximum, 255. A counter like this, where each
+step up stands for many more reads than the step before, is called **logarithmic**.
+
+The second rule is fading: for every minute a key goes unread, its counter drops by one. Run the third
+list's problem through two settings. Key A reached a counter of 30 during the morning and has not been
+read for 25 minutes; key D is new and has been read 12 times in the last minute.
+
+| | One step down per unread minute (`lfu-decay-time 1`) | One step down per unread hour (`lfu-decay-time 60`) |
+|---|---|---|
+| A's counter after 25 unread minutes | 25 minutes ÷ 1 = 25 steps: 30 − 25 = 5 | 25 minutes is less than one hour: 0 steps, still 30 |
+| D's counter after 12 reads | 5, then 6 after the first read, then about 7 after 11 more | about 7 |
+| Which one is evicted first | A: 5 is lower than 7 | D: 7 is lower than 30 |
+
+With fast fading, A loses its place within half an hour of falling out of use. With slow fading, it
+keeps blocking D for hours, which is the plain LFU problem from the last section again. Here are all
+the settings together, as of October 2026, with the limit and sample size from the LRU section
+([Redis docs](https://redis.io/docs/latest/develop/reference/eviction/); the rules above are in
+[`evict.c`](https://github.com/redis/redis/blob/7.0/src/evict.c) in the Redis source):
+
+```ini title="cache.conf"
+# runnable version: examples/caching-strategies-eviction/redis/cache.conf (demo.sh fills it)
+maxmemory 4mb
+maxmemory-policy allkeys-lfu
+maxmemory-samples 5
+lfu-log-factor 10
+lfu-decay-time 1
+```
+
+| Line | What it means |
+|---|---|
+| `maxmemory 4mb` | Start evicting once data takes 4 MB (tiny, for the demo; a real cache sets most of the server's memory) |
+| `maxmemory-policy allkeys-lfu` | Choose among all keys, by the fading counter |
+| `maxmemory-samples 5` | As for LRU: compare 5 random keys per eviction and evict the lowest counter |
+| `lfu-log-factor 10` | The 10 in the chance formula above (the default): a bigger number makes the counter climb more slowly |
+| `lfu-decay-time 1` | Minutes of no reads per step down (the default); a bigger number makes old popularity last longer |
+
+What does setting a policy at all change? `demo.sh` writes the same 20,000 keys of 1 KB each (about
+20 MB) into a Redis limited to 4 MB, once with the default policy and once with this file:
+
+```text
+noeviction: errors: 17039, replies: 20000
+  keys in the cache at the end: 2961
+allkeys-lfu: errors: 0, replies: 20000
+  keys in the cache at the end: 2916
+```
+
+Both end with about 2,900 keys, all that fits in 4 MB. The difference is what the application saw:
+with `noeviction`, 17,039 of its 20,000 writes failed with an out-of-memory error; with `allkeys-lfu`,
+none did, because Redis made room. (Eviction picks keys at random to compare, so the second count can
+differ by a few keys between runs.)
+
+The sentence to remember: **Redis LFU counts roughly and forgets slowly, which is exactly what LFU
+needed.**
+
+### W-TinyLFU: an entry test at the door
+
+**W-TinyLFU**, the policy in Caffeine (the standard in-process cache library for Java), takes a
+different route. The name is short for Window TinyLFU: a small LRU *window* for new keys, in front
+of *TinyLFU*, a least-frequently-used test that keeps its counts in tiny counters. It uses frequency
+for admission, not for eviction. A new key must prove it is read more often than the key it would replace. Counting reads for every key ever seen would take too much
+memory, so it needs one building block first, and that block needs another: a hash.
+
+A **hash function** turns a key into a number in a fixed range, always the same number for the same
+key. It exists so you can find a slot for a key without searching. For example, a hash into 8 slots
+might send `product:42` to slot 5 every time, and `product:7` to slot 1. Different keys can land in the
+same slot; that is called a **collision**.
+
+A **count-min sketch** estimates how often each key was seen, in a fixed amount of memory, without
+storing the keys:
+
+- It is a few rows of small counters.
+- To record a key, hash it once per row, with a different hash function in each row, and add 1 to the
+  counter it lands on in each row.
+- To estimate a key's count, read the same counters and take the smallest. A key whose counters read
+  3, 4, 3 and 4 is estimated at 3.
+- Other keys collide into the same counters and add to them, so each counter can only overcount. The
+  smallest is the least wrong.
+
+Caffeine's counters use 4 bits each. Four bits give 2 × 2 × 2 × 2 = 16 values, so each counter counts
+from 0 to 15. The counters are packed into 64-bit words: 64 bits ÷ 4 bits = 16 counters per word, and a
+64-bit word is 64 ÷ 8 = 8 bytes. The sketch keeps one word per cache entry, with the number of
+words rounded up to the next power of two, so it costs about 8 bytes per entry. A cache of 1,000
+entries gets 1,024 words: 1,024 × 8 bytes = 8,192 bytes, about 8 KB, holding 1,024 × 16 = 16,384
+counters ([Caffeine wiki](https://github.com/ben-manes/caffeine/wiki/Efficiency);
+[`FrequencySketch.java`](https://github.com/ben-manes/caffeine/blob/master/caffeine/src/main/java/com/github/benmanes/caffeine/cache/FrequencySketch.java)).
+
+With the sketch in place, the cache has three parts:
+
+1. **A small window** of about 1% of the capacity, run as plain LRU. Every new key lands here, so a key
+   that is about to become popular gets a few reads to prove it.
+2. **A main area** of the remaining 99%, split into a probation part (20% of it) and a protected part
+   (80%). A key that is read again while in probation moves to protected, so keys with a record of
+   repeat reads are the last to go.
+3. **The admission duel.** When the window evicts a key and the main area is full, the sketch compares
+   the window's evicted key (the candidate) with the key the main area would evict next (the victim).
+   The more frequent one stays; on a tie the victim stays.
+
+Read the figure top to bottom: the four rows of counters, the four the key lands on, then the duel the
+estimate decides.
+
+<Figure caption="A count-min sketch estimates a key's frequency as the smallest of its counters, here 3. W-TinyLFU uses that estimate to decide admission: a new key estimated at 1 does not replace a key estimated at 3.">
+  <Sketch />
+</Figure>
+
+Now the second list through a three-key W-TinyLFU: a window of 1, probation of 1, protected of 1. So
+that you can follow it by hand, exact read counts stand in for the sketch's estimates.
+
+| Read | Hit or miss | Window | Probation | Protected | What happened |
+|---|---|---|---|---|---|
+| A | miss | A | | | |
+| B | miss | B | A | | A leaves the window; main has room |
+| A | hit | B | | A | read again in probation: promoted |
+| B | hit | B | | A | |
+| C | miss | C | B | A | B leaves the window; main has room |
+| X | miss | X | B | A | duel: C (read 1) vs B (read 2): **C dropped** |
+| A | hit | X | B | A | |
+| Y | miss | Y | B | A | duel: X (1) vs B (2): X dropped |
+| B | hit | Y | A | B | B promoted; A moves down to probation |
+| Z | miss | Z | A | B | duel: Y (1) vs A (3): Y dropped |
+| A | hit | Z | B | A | |
+| B | hit | Z | A | B | |
+
+W-TinyLFU hits 6 of 12. Every one-time key reached the duel with a count of 1 and lost, so the popular
+keys were never touched.
+
+How does it avoid LFU's stuck counts? After a number of recorded reads equal to ten times the cache
+size (every 10,000 reads, for a cache of 1,000 keys), it halves every counter in the sketch. Follow a key A that was popular earlier and has stopped
+being read, and a key D that is read 10 times in every period between halvings. Counters stop at 15.
+The numbers are illustrative.
+
+| Period | A's estimate | D's estimate during the period | Duel D vs A |
+|---|---|---|---|
+| 1 | 15 (the maximum) | 0 rising to 10 | D loses: 10 is less than 15 |
+| Halving | 15 ÷ 2 = 7 (halving rounds down) | 10 ÷ 2 = 5 | |
+| 2 | 7 | 5 rising to 15 | D wins from its 3rd read: 5 + 3 = 8, more than 7 |
+
+Yesterday's hot key loses its advantage after a halving or two. Caffeine also adjusts the window's size
+while it runs: it tries a slightly bigger window, keeps the change if the hit ratio rose, and tries the
+other direction if it fell (a method called **hill climbing**).
+
+The sentence to remember: **W-TinyLFU lets every key in on trial, and makes it beat the key it would
+replace before it stays.**
+
+### S3-FIFO: a short trial in a small queue
+
+The newest policies start from an observation about real **traces** (recordings of every request a
+production cache received): many keys are read once, and the most useful thing a policy can do is drop
+those quickly. The S3-FIFO paper calls this **quick demotion**. They also avoid LRU's lock, because
+nothing moves on a hit.
+
+**S3-FIFO**, from a 2023 paper at SOSP (a major systems research conference), uses three FIFO queues
+([Yang et al., 2023](https://dl.acm.org/doi/10.1145/3600006.3613147)):
+
+- A **small** queue holds 10% of the cache. Every new key enters here.
+- A **main** queue holds the other 90%.
+- A **ghost** queue holds only the names of keys recently dropped from small, with no values.
+
+A hit only adds 1 to a counter on the key, capped at 3. When the cache is full, it evicts from small
+if small holds at least its 10% share, otherwise from main. When a key reaches the front of the small
+queue:
+
+- if it was read while in small, it moves to main;
+- otherwise it is dropped, and its name goes into the ghost queue.
+
+A miss on a key whose name is in the ghost queue sends it straight into main: it was dropped too
+early. At the front of the main queue, a key with a counter above zero goes to the back with its
+counter lowered by one; a key at zero is evicted.
+
+<Figure caption="S3-FIFO. A one-hit wonder lives only in the small queue and leaves after 10% of the cache has passed. Keys that are read again reach main, and main gives each key one more lap per recent hit before it is evicted.">
+  <S3Fifo />
+</Figure>
+
+The second list through a three-key S3-FIFO. Small's share is 10% of 3, which is 0.3; the code never
+uses less than 1 key, so small's share is 1. The number after each key is its counter. One detail
+shows in the first rows: the 10% share decides where to evict from, not where new keys go, so while
+main is empty, small holds everything.
+
+| Read | Hit or miss | Small | Main | Ghost (names only) | What happened |
+|---|---|---|---|---|---|
+| A | miss | A:0 | | | |
+| B | miss | A:0 B:0 | | | |
+| A | hit | A:1 B:0 | | | a hit only raises the counter |
+| B | hit | A:1 B:1 | | | |
+| C | miss | A:1 B:1 C:0 | | | still room |
+| X | miss | X:0 | A:0 B:0 | C | full: A and B were read in small, so they move to main; C was not, so it is dropped |
+| A | hit | X:0 | A:1 B:0 | C | |
+| Y | miss | Y:0 | A:1 B:0 | C X | X leaves small unread: dropped |
+| B | hit | Y:0 | A:1 B:1 | C X | |
+| Z | miss | Z:0 | A:1 B:1 | X Y | Y dropped; the ghost list holds at most two names here (the size of main), so C's name falls off |
+| A | hit | Z:0 | A:2 B:1 | X Y | |
+| B | hit | Z:0 | A:2 B:2 | X Y | |
+
+S3-FIFO hits 6 of 12. The one-time keys passed through the single small place one after another and
+never reached main, where A and B lived undisturbed.
+
+The paper tests it on 6,594 production traces from 14 datasets and reports lower miss ratios than
+state-of-the-art policies, the lowest average miss ratio on 10 of the 14 datasets. With 16 threads
+using the cache at once, it handles about six times as many requests per second as an optimised LRU,
+because hits take no lock.
+
+The sentence to remember: **S3-FIFO gives every new key one short lap, and only keys read during it
+get a real place.**
+
+### SIEVE: one queue and a moving hand
+
+**SIEVE**, from a 2024 paper at NSDI (another systems conference) by an overlapping group, goes further
+down the same road ([Zhang et al., 2024](https://www.usenix.org/conference/nsdi24/presentation/zhang-yazhuo)).
+It keeps one FIFO queue and one "visited" bit per key, which a hit sets to 1. A pointer called the
+**hand** walks through the queue from the oldest key towards the newest. To evict, it looks at the key
+under the hand: if its bit is 1, it clears it to 0 and moves on; if its bit is 0, it evicts that key.
+New keys always join at the newest end, wherever the hand is.
+
+The second list through a three-key SIEVE. The queue is written oldest first, `*` marks a visited bit
+of 1, and `^` marks the key the hand points at:
+
+| Read | Hit or miss | Queue after | What happened |
+|---|---|---|---|
+| A | miss | ^A | |
+| B | miss | ^A B | |
+| A | hit | ^A* B | a hit only sets the bit |
+| B | hit | ^A* B* | |
+| C | miss | ^A* B* C | still room |
+| X | miss | ^A B X | the hand clears A, clears B, evicts C; it wraps back to the oldest key |
+| A | hit | ^A* B X | |
+| Y | miss | A ^X Y | the hand clears A, then evicts B: its bit was cleared and it was not read since |
+| B | miss | A ^Y B | the hand evicts X |
+| Z | miss | A ^B Z | the hand evicts Y |
+| A | hit | A* ^B Z | |
+| B | hit | A* ^B* Z | |
+
+SIEVE hits 5 of 12. It lost B once: the hand had cleared B's bit while making room for X, and the hand
+came round to B again before B was read. That is the second chance at work. A key gets one free pass
+per lap of the hand, and must be read again before the hand returns. In a real cache, with thousands of
+keys per lap, a popular key is read many times before the hand comes back.
+
+The sentence to remember: **SIEVE asks each key one question as the hand passes: "were you read since I
+was last here?"**
+
+### All of them, the same reads
+
+The tiny lists, all policies side by side, counted as hits:
+
+| List | FIFO | LRU | LFU | W-TinyLFU | S3-FIFO | SIEVE |
+|---|---|---|---|---|---|---|
+| A key read again (`A B C A D A`), 6 reads | 1 | 2 | 2 | 2 | 2 | 2 |
+| The batch job (`A B A B C X A Y B Z A B`), 12 reads, at most 6 possible | 3 | 3 | 6 | 6 | 6 | 5 |
+| Popularity moves (`A A A A B C D E F …`), 15 reads | 9 | 9 | 3 | 3 | 6 | 3 |
+
+What to notice: on the first two lists the newer policies match or beat LRU. On the third, only FIFO
+and LRU do well, and that needs explaining, because the longer run below shows the opposite. Fifteen
+reads are too short for the slow parts. W-TinyLFU halves its counts only after ten times the cache
+size in reads, which would be 30 reads here, and the tiny version in `trace` leaves halving out, so A's
+count of 4 never fades. S3-FIFO needs a few misses to
+learn D, E and F through its ghost list, then hits every read. SIEVE's hand reaches the newly added
+keys before it wraps back to A, so A keeps its place a while longer. Tiny lists show how each policy
+decides; the averages come from a longer run. Run all four policies the
+simulator has on the same traffic. Each lane plots its hit ratio on the normal traffic; the dashed line
+is the best static cache of that size.
+
+<EvictionSim />
+
+The two scenarios to try are the two failure modes: the batch job slider breaks LRU, and the flip
+button breaks LFU without fading counts. W-TinyLFU and S3-FIFO survive both, by different means.
+
+## Choosing between them
+
+Here is how each policy behaves on the traffic that breaks policies. Notice that only the last three
+rows handle both scans and shifts well.
+
+| Policy | Work on a hit | One-time keys (scans) | Popularity shifts | Where you meet it |
+|---|---|---|---|---|
+| FIFO | none | evict popular keys too | adapts | the base of the newer policies |
+| LRU | list move, under a lock | flush the cache | adapts fast | most libraries; Redis `allkeys-lru` (sampled) |
+| LFU, counts never fade | count update | ignored | stuck on old keys | textbooks; rarely used plainly |
+| Redis LFU | counter in one byte | ignored | fades one step a minute | Redis `allkeys-lfu` |
+| W-TinyLFU | sketch update, window LRU | rejected at admission | sketch halves | Caffeine and its ports |
+| S3-FIFO, SIEVE | a bit or a counter | dropped from small queue, or by the hand | adapts | newer libraries and research caches |
+
+And the numbers from our longer run, cache of 10% of the keys, hit ratio on the normal traffic:
+
+| Traffic | LRU | LFU | W-TinyLFU | S3-FIFO | Best static |
+|---|---|---|---|---|---|
+| Steady | 67.6% | 73.2% | 74.2% | 73.7% | 76.5% |
+| With a batch job | 58.8% | 72.7% | 73.5% | 74.2% | 76.5% |
+| Popularity flips halfway | 67.5% | 37.2% | 71.5% | 72.5% | 76.5% |
+
+What to notice: LRU is lowest in the first two rows and LFU collapses in the third, while W-TinyLFU and
+S3-FIFO stay within about five points of the best static cache in every row.
+
+One line to remember each:
+
+- **FIFO**: first in, first out, whatever happened since.
+- **LRU**: trusts the latest read.
+- **LFU**: trusts every read, forever.
+- **Redis LFU**: counts roughly, forgets slowly.
+- **W-TinyLFU**: new keys must beat the key they replace.
+- **S3-FIFO**: one short lap to prove yourself.
+- **SIEVE**: were you read since the hand last passed?
+
+How to choose: if you are picking a library, prefer one with a frequency-aware or quick-demotion
+policy over plain LRU; on skewed traffic it is worth about as much as doubling the memory. In Redis,
+`allkeys-lfu` is usually the better fit for a pure cache; `allkeys-lru` when reads mostly follow
+recency, such as a cache of the latest posts.
+
+## Build it yourself
+
+Three policies in a few lines each: LRU, SIEVE and S3-FIFO. They track keys only, since values do not
+affect what gets evicted. `access` returns `True` for a hit and `False` for a miss, so a simulation can
+count hits. The full programs, including the traffic generator behind this page's numbers and the
+tiny-list tables, are in
+[`examples/caching-strategies-eviction`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/caching-strategies-eviction).
+
+An LRU. Python's `OrderedDict` and JavaScript's `Map` both remember the order in which keys were added,
+which is all an LRU needs:
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="policies.py (excerpt)"
+# runnable version: examples/caching-strategies-eviction/python/policies.py
+class Lru:
+    def __init__(self, capacity: int) -> None:
+        self.capacity, self.items = capacity, OrderedDict()
+
+    def access(self, key: int) -> bool:
+        if key in self.items:
+            self.items.move_to_end(key)  # most recently used goes to the back
+            return True
+        self.items[key] = True
+        if len(self.items) > self.capacity:
+            self.items.popitem(last=False)  # least recently used is at the front
+        return False
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="policies.mjs (excerpt)"
+// runnable version: examples/caching-strategies-eviction/js/policies.mjs
+const first = (map) => map.keys().next().value;
+
+class Lru {
+  constructor(capacity) {
+    this.capacity = capacity;
+    this.items = new Map(); // a Map remembers insertion order
+  }
+  access(key) {
+    if (this.items.has(key)) {
+      this.items.delete(key); // re-insert: most recently used goes to the back
+      this.items.set(key, true);
+      return true;
+    }
+    this.items.set(key, true);
+    if (this.items.size > this.capacity) this.items.delete(first(this.items)); // LRU is at the front
+    return false;
+  }
+}
+```
+  </TabItem>
+</Tabs>
+
+SIEVE. Notice that a hit sets one flag and nothing else, and that the hand keeps its place between
+evictions:
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="trace.py (excerpt)"
+# runnable version: examples/caching-strategies-eviction/python/trace.py
+class Sieve:
+    """One FIFO queue, a visited bit per key and a hand that walks from the oldest key."""
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity, self.queue, self.visited, self.hand = capacity, [], {}, 0
+
+    def access(self, key: str) -> bool:
+        if key in self.visited:
+            self.visited[key] = True  # a hit only sets a bit
+            return True
+        if len(self.queue) == self.capacity:
+            while self.visited[self.queue[self.hand]]:  # clear bits until an unvisited key
+                self.visited[self.queue[self.hand]] = False
+                self.hand = (self.hand + 1) % len(self.queue)
+            victim = self.queue.pop(self.hand)  # the hand now points at the next newer key
+            del self.visited[victim]
+            if self.hand == len(self.queue):
+                self.hand = 0  # walked past the newest key: wrap to the oldest
+        self.queue.append(key)  # new keys always join at the newest end, not at the hand
+        self.visited[key] = False
+        return False
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="trace.mjs (excerpt)"
+// runnable version: examples/caching-strategies-eviction/js/trace.mjs
+/** One FIFO queue, a visited bit per key and a hand that walks from the oldest key. */
+class Sieve {
+  constructor(capacity) { this.capacity = capacity; this.queue = []; this.visited = new Map(); this.hand = 0; }
+  access(key) {
+    if (this.visited.has(key)) { this.visited.set(key, true); return true; } // a hit only sets a bit
+    if (this.queue.length === this.capacity) {
+      while (this.visited.get(this.queue[this.hand])) { // clear bits until an unvisited key
+        this.visited.set(this.queue[this.hand], false);
+        this.hand = (this.hand + 1) % this.queue.length;
+      }
+      const [victim] = this.queue.splice(this.hand, 1); // the hand now points at the next newer key
+      this.visited.delete(victim);
+      if (this.hand === this.queue.length) this.hand = 0; // walked past the newest key: wrap
+    }
+    this.queue.push(key); // new keys always join at the newest end, not at the hand
+    this.visited.set(key, false);
+    return false;
+  }
+}
+```
+  </TabItem>
+</Tabs>
+
+This short version removes the victim from the middle of a list, which takes longer the bigger the
+list is; a production SIEVE uses a linked list so that step is constant time too.
+
+S3-FIFO. Again a hit touches one counter and nothing else:
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="policies.py (excerpt)"
+class S3Fifo:
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self.small_cap = max(1, capacity // 10)
+        self.small, self.main, self.freq = deque(), deque(), {}
+        self.ghost, self.ghost_cap = OrderedDict(), capacity - self.small_cap
+
+    def access(self, key: int) -> bool:
+        if key in self.freq:
+            self.freq[key] = min(self.freq[key] + 1, 3)
+            return True
+        while len(self.small) + len(self.main) >= self.capacity:
+            if len(self.small) >= self.small_cap or not self.main:
+                self.evict_small()
+            else:
+                self.evict_main()
+        self.freq[key] = 0
+        if key in self.ghost:  # seen recently and evicted too early: straight to main
+            del self.ghost[key]
+            self.main.append(key)
+        else:
+            self.small.append(key)
+        return False
+
+    def evict_small(self) -> None:
+        key = self.small.popleft()
+        if self.freq[key] > 0:  # used again while in small: keep it
+            self.freq[key] = 0
+            self.main.append(key)
+        else:  # a one-hit wonder: drop it, remember only the key
+            del self.freq[key]
+            self.ghost[key] = True
+            if len(self.ghost) > self.ghost_cap:
+                self.ghost.popitem(last=False)
+
+    def evict_main(self) -> None:
+        while True:
+            key = self.main.popleft()
+            if self.freq[key] > 0:  # second chance: reinsert with one less
+                self.freq[key] -= 1
+                self.main.append(key)
+            else:
+                del self.freq[key]
+                return
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="policies.mjs (excerpt)"
+class S3Fifo {
+  constructor(capacity) {
+    this.capacity = capacity;
+    this.smallCap = Math.max(1, Math.floor(capacity / 10));
+    this.small = [];
+    this.main = [];
+    this.freq = new Map();
+    this.ghost = new Map();
+    this.ghostCap = capacity - this.smallCap;
+  }
+  access(key) {
+    if (this.freq.has(key)) {
+      this.freq.set(key, Math.min(this.freq.get(key) + 1, 3));
+      return true;
+    }
+    while (this.small.length + this.main.length >= this.capacity) {
+      if (this.small.length >= this.smallCap || !this.main.length) this.evictSmall();
+      else this.evictMain();
+    }
+    this.freq.set(key, 0);
+    if (this.ghost.has(key)) { // seen recently and evicted too early: straight to main
+      this.ghost.delete(key);
+      this.main.push(key);
+    } else {
+      this.small.push(key);
+    }
+    return false;
+  }
+  evictSmall() {
+    const key = this.small.shift();
+    if (this.freq.get(key) > 0) { // used again while in small: keep it
+      this.freq.set(key, 0);
+      this.main.push(key);
+    } else { // a one-hit wonder: drop it, remember only the key
+      this.freq.delete(key);
+      this.ghost.set(key, true);
+      if (this.ghost.size > this.ghostCap) this.ghost.delete(first(this.ghost));
+    }
+  }
+  evictMain() {
+    for (;;) {
+      const key = this.main.shift();
+      if (this.freq.get(key) > 0) { // second chance: reinsert with one less
+        this.freq.set(key, this.freq.get(key) - 1);
+        this.main.push(key);
+      } else {
+        this.freq.delete(key);
+        return;
+      }
+    }
+  }
+}
+```
+  </TabItem>
+</Tabs>
+
+Read it like this. `freq` holds a counter for every key in the cache, so "is it cached?" is one
+lookup. A hit raises the counter (up to 3) and returns. A miss first makes room: it evicts from small
+while small holds its 10% share or more, otherwise from main. Then it adds the new key to small, or to
+main if its name is still in the ghost queue. `evict_small` promotes a key that was read while in small
+and drops the rest, keeping their names in the ghost queue. `evict_main` gives keys with a positive
+counter another lap, one less each time, until it finds one at zero.
+
+`policies` runs LRU, LFU, a simplified W-TinyLFU and S3-FIFO on the same Zipf traffic over 10,000 keys
+and prints the hit ratios quoted on this page, for caches of 1%, 5% and 10% of the keys. `scans` is the
+batch job and `shift` is popularity flipping halfway:
+
+```text
+steady: hit ratio of the normal traffic
+  cache size          LRU        LFU  W-TinyLFU    S3-FIFO  best static
+  1% of keys        39.0%      49.8%      50.5%      50.5%        53.0%
+  5% of keys        58.7%      66.3%      67.1%      66.9%        69.4%
+  10% of keys       67.6%      73.2%      74.2%      73.7%        76.5%
+
+scans: hit ratio of the normal traffic
+  cache size          LRU        LFU  W-TinyLFU    S3-FIFO  best static
+  1% of keys        33.1%      49.3%      50.2%      50.9%        53.0%
+  5% of keys        51.1%      66.2%      66.7%      67.3%        69.4%
+  10% of keys       58.8%      72.7%      73.5%      74.2%        76.5%
+
+shift: hit ratio of the normal traffic
+  cache size          LRU        LFU  W-TinyLFU    S3-FIFO  best static
+  1% of keys        39.0%       1.8%      50.4%      50.4%        53.0%
+  5% of keys        58.7%      26.1%      65.8%      66.1%        69.4%
+  10% of keys       67.5%      37.2%      71.5%      72.5%        76.5%
+```
+
+What to notice: the gap between LRU and the others grows as the cache shrinks. At 1% of the keys with
+a batch job, LRU hits 33.1% against S3-FIFO's 50.9%.
+
+`trace` prints every tiny-list table on this page, step by step. Python and JavaScript print identical
+output for both programs.
+
+## How real systems do it
+
+**Redis** (as of October 2026) offers eight eviction policies. `noeviction` (the default) evicts
+nothing. `allkeys-lru`, `allkeys-lfu` and `allkeys-random` choose among all keys. `volatile-lru`,
+`volatile-lfu` and `volatile-random` choose only among keys that have a TTL, and `volatile-ttl` evicts
+the key closest to expiring. LRU is approximated by sampling and LFU uses the fading logarithmic counter
+described above ([Redis docs](https://redis.io/docs/latest/develop/reference/eviction/)). Valkey, a
+separate project started from a copy of Redis's code, keeps the same policies.
+
+**Caffeine** runs W-TinyLFU with a window that resizes itself by hill climbing, a 4-bit count-min
+sketch that halves itself to age old popularity
+([Caffeine wiki](https://github.com/ben-manes/caffeine/wiki/Efficiency)).
+
+**Meta's CacheLib**, a general caching engine used by over 70 services and able to keep a cache in
+memory and on flash storage (SSD) together, is described in its own paper
+([OSDI 2020](https://www.usenix.org/conference/osdi20/presentation/berg)). It is a reminder that at
+scale the eviction policy is one component of a cache engine, next to memory allocation and the move
+of entries between memory and flash.
+
+**Twitter's** study of its production clusters is the reason FIFO came back into fashion: on many
+workloads plain FIFO did about as well as LRU, and TTLs often decided what a cache held more than
+eviction did ([OSDI 2020](https://www.usenix.org/conference/osdi20/presentation/yang)). S3-FIFO and
+SIEVE came from an overlapping group of authors.
+
+## Gotchas and war stories
+
+:::caution[A volatile- policy with no TTLs is noeviction]
+`volatile-lru` and its siblings evict only keys that have a TTL. If your code writes keys without one,
+Redis has nothing it may evict, and once full it refuses writes exactly like `noeviction`. Use an
+`allkeys-` policy for a pure cache, or make sure every key gets a TTL.
+:::
+
+:::caution[Give the batch job its own path]
+A report or a crawler that reads through the shared cache does two kinds of harm: it pushes out popular
+keys under LRU, and it fills the cache with keys nobody will read again under any policy. Let batch
+jobs read the database or a replica directly, or switch to a frequency-aware policy so their keys lose
+at the door.
+:::
+
+:::caution[Test a policy on your own traffic, not on random keys]
+If every key is equally likely to be read, every policy scores about the same, because there is no
+popularity to learn. Comparisons only mean something on skewed traffic like real traffic. Record a
+trace of real keys (names can be hashed) and replay it through the candidates before switching.
+:::
+
+:::caution[More memory is the expensive fix]
+Under skewed popularity, each extra slice of memory catches fewer reads than the last: in the Zipf
+example, ten times the keys raised the best possible hit ratio from 53% to 76.5%. Before buying
+memory, check whether a better policy gets the same hit ratio with what you have.
+:::
+
+## Trade-offs and when not to use it
+
+A smarter policy costs a little memory per key (a byte for Redis LFU, about 8 bytes for Caffeine's
+sketch, a bit or two for SIEVE and S3-FIFO) and code that is harder to reason about. When nearly every
+key fits in the cache, or traffic is close to uniform, the choice barely matters; spend the effort
+elsewhere. When the cache is small compared with the data and popularity is skewed, the choice is
+worth as much as a large amount of memory.
+
+No policy fixes a cache that is the wrong size, a TTL that is too short, or a stampede after a cold
+start. Eviction only decides who stays among keys that are already competing for room.
+
+Last, two neighbours that often get mixed up with eviction policies. Each has a one-line way to
+tell it apart:
+
+- **TTL expiry** removes keys by age, whether the cache is full or not. Remember it as: *expiry is
+  about being wrong; eviction is about being full.*
+- **Redis's `volatile-` policies** evict only among keys that have a TTL. Remember it as: *no TTL,
+  never evicted, even when full.* (The first gotcha above shows what that does.)
+
+## Interview corner
+
+Interviewers often ask candidates to "design an LRU cache", and the strong answer goes one step beyond.
+
+- **"Implement an LRU cache."** A hash map for lookup plus a doubly linked list for order, every
+  operation in constant time. Then say what LRU gets wrong: scans, and the lock on every hit.
+- **"Your cache's hit ratio drops every night."** A batch job scanning keys through an LRU cache. Fixes:
+  route it around the cache, or use a frequency-aware or quick-demotion policy.
+- **"Which Redis policy would you use?"** `allkeys-lfu` for a pure cache, `allkeys-lru` when recency
+  matters most; never the default `noeviction` for a cache, and `volatile-` only if every key has a TTL.
+- **"How would you count reads per key without storing every key?"** A count-min sketch: a few rows of
+  small counters, one hashed counter per row, take the smallest, halve periodically.
+
+## Check yourself
+
+<details>
+<summary>1. A cache of three holds A, B and C (A arrived first). A is read, then D arrives. Which key goes under FIFO, and which under LRU?</summary>
+
+FIFO evicts A, because it arrived first; the read did not change its place. LRU evicts B: after A's
+read, B is the key read longest ago. This is the first list on the page.
+
+</details>
+
+<details>
+<summary>2. Why does plain LFU do badly after popularity shifts, and how do Redis LFU and W-TinyLFU avoid it?</summary>
+
+Old keys keep the high counts they earned, so new hot keys with low counts are evicted first and never
+build up enough reads. Redis lowers a counter by one for every minute the key goes unread (by default);
+W-TinyLFU's count-min sketch halves all counters after a fixed number of reads. Either way old
+popularity fades.
+
+</details>
+
+<details>
+<summary>3. Under Redis LFU with default settings, a key's counter is at 25. Roughly how many reads does it take to move it to 26?</summary>
+
+The chance of a step is 1 ÷ ((25 − 5) × 10 + 1) = 1 ÷ (20 × 10 + 1) = 1 ÷ 201, so about 201 reads on
+average.
+
+</details>
+
+<details>
+<summary>4. A batch job reads key X once. How does each of W-TinyLFU, S3-FIFO and SIEVE keep X from pushing out a popular key?</summary>
+
+W-TinyLFU: X leaves the window and duels the main area's victim; with an estimate of 1 it loses and is
+dropped. S3-FIFO: X enters the small queue, is not read again, and is dropped from small into the ghost
+list without reaching main. SIEVE: X's visited bit stays 0, so the hand evicts it the first time it
+reaches it, while popular keys have their bits set again before the hand returns.
+
+</details>
+
+## Recap
+
+- An eviction policy guesses which key will not be read again soon. When a few keys get most of the
+  reads, the choice is worth as much as a large amount of memory.
+- FIFO ignores hits. LRU trusts the latest read, so scans flush it. LFU trusts every read forever, so
+  old favourites block new ones.
+- Redis LFU fixes LFU with a one-byte logarithmic counter that fades one step per unread minute.
+- W-TinyLFU admits a new key only if a count-min sketch says it is read more often than the key it
+  would replace, and halves the sketch so old popularity fades.
+- S3-FIFO and SIEVE drop one-hit wonders quickly and do almost nothing on a hit, so they scale across
+  threads.
+- In Redis, set `maxmemory` and an `allkeys-` policy on purpose; the default refuses writes.
+
+## Where to go next
+
+<NextTopics items={[
+  { slug: 'cache-invalidation', why: 'The other half of keeping a cache useful: making sure what stays is not wrong.' },
+  { slug: 'hot-keys', why: 'When one key is so popular that no policy helps, because one cache node cannot serve it.' },
+  { slug: 'bloom-filters', why: 'Another small, approximate data structure built from hashes, like the count-min sketch, for "have I seen this key?".' },
+]} />
+
+## Further reading
+
+**Papers**
+
+- [Yang, Zhang, Qiu, Yue, Rashmi: FIFO queues are all you need for cache eviction](https://dl.acm.org/doi/10.1145/3600006.3613147) (SOSP 2023) — S3-FIFO, quick demotion and the scalability argument.
+- [Zhang et al.: SIEVE is simpler than LRU](https://www.usenix.org/conference/nsdi24/presentation/zhang-yazhuo) (NSDI 2024) — one queue, a visited bit and a hand.
+- [Yang, Yue, Rashmi: A large scale analysis of hundreds of in-memory cache clusters at Twitter](https://www.usenix.org/conference/osdi20/presentation/yang) (OSDI 2020) — popularity, TTLs and how FIFO compares on real traces.
+- [Berg et al.: The CacheLib caching engine](https://www.usenix.org/conference/osdi20/presentation/berg) (OSDI 2020) — Meta's general caching engine across memory and flash.
+
+**Docs**
+
+- [Redis: key eviction](https://redis.io/docs/latest/develop/reference/eviction/) (living docs, checked October 2026) — the eight policies, sampling, and the LFU counter and its settings.
+- [Redis source: `evict.c` and `redis.conf`, 7.0 branch](https://github.com/redis/redis/blob/7.0/src/evict.c) (2022, checked December 2026) — the exact LFU increment and decay rules, and the table of counter values.
+- [Caffeine wiki: efficiency](https://github.com/ben-manes/caffeine/wiki/Efficiency) (living docs, checked October 2026) — W-TinyLFU, the count-min sketch and hill climbing.
+- [Caffeine source: `FrequencySketch.java`](https://github.com/ben-manes/caffeine/blob/master/caffeine/src/main/java/com/github/benmanes/caffeine/cache/FrequencySketch.java) (living source, checked December 2026) — the sketch's layout: 16 four-bit counters per 64-bit word, one word per cache entry rounded up to a power of two, halving after 10 × the maximum size.
