@@ -340,8 +340,11 @@ before we start. Each design adds one thing to the one before it:
 | 5 | Lease + recovery points + a key for the bank | steps recorded on the row, and a key on every outside call | nothing on this list |
 
 Every design below uses one setup, so you can compare them. Meera's ₹500 payment, key `7f3a`. The
-bank call takes 300 ms unless a scenario says otherwise. The client retries after a dropped
-connection or a `409`, waiting 0.5, 1, 2 and then 4 seconds between tries, and then gives up.
+bank call takes 300 ms unless a scenario says otherwise. All times are counted from 0 s, the moment
+try 1 arrives. The client gives up on a try after 1 s without an answer (its timeout), or at once if
+the connection drops or it gets a `409`. Then it waits 0.5, 1, 2 and then 4 seconds before each next
+try, and after the fourth retry it gives up for good. A second copy can also arrive with no timeout
+at all, from a double tap or a proxy retrying.
 
 The figure shows the row that design 5 ends with: the states a key passes through, and what a
 request with the same key gets in each. Do not try to learn it now; come back to it after each
@@ -405,8 +408,8 @@ Read it like this: look the key up; if a row exists, send back what it stored. O
 the bank, and only then insert the key with the answer. The insert has a `try` around it because
 the table's primary key rejects a second row for the same key.
 
-It passes every test that sends one request at a time. Now run the first scenario: try 2 arrives
-100 ms after try 1, while try 1 is still waiting 300 ms for the bank. Here is the state after every
+It passes every test that sends one request at a time. Now run the first scenario: a double tap
+sends try 2 100 ms after try 1, while try 1 is still waiting 300 ms for the bank. Here is the state after every
 step:
 
 | Time | Try 1 | Try 2 | Key row for `7f3a` | Charges |
@@ -462,28 +465,20 @@ Read it like this: try to insert the key row, marked with this attempt as `owner
 ends 30 seconds from now (both are explained in design 4; ignore them for now). Then read the row
 back, whoever wrote it, to see its state.
 
-Now run the same scenario as before, try 2 at 100 ms and a 300 ms bank call, with insert-first.
-Try 1 commits its claim at once, before calling the bank (why it must commit first, rather than keep
-its transaction open during the call, is the question design 3 answers):
+Now run the same double tap through design 2. For a moment, make the payment local: Meera pays
+from a wallet balance kept in your own database, so "charging" her is an `UPDATE` in the same
+transaction as the claim. The work takes 300 ms, like the bank call:
 
 | Time | Try 1 | Try 2 | Key row for `7f3a` | Charges |
 |---|---|---|---|---|
-| 0 ms | inserts the row: 1 row, commits; calls the bank | | in progress, owner try 1 | 0 |
-| 100 ms | (waiting for the bank) | inserts: 0 rows; reads the row: in progress, so `409` | in progress | 0 |
-| 300 ms | bank answers `ch_1` | | in progress | 1 |
-| 310 ms | updates the row: finished, `201` stored | | finished | 1 |
-| later | | the client's next try gets the stored `201` | finished | 1 |
+| 0 ms | `BEGIN`; inserts the key row: 1 row | | written, not yet committed | 0 |
+| 0–300 ms | debits the wallet ₹500 and inserts payment `pay_7`, same transaction | | not yet committed | 0 |
+| 100 ms | (working) | `BEGIN`; inserts `7f3a`: **waits**, because try 1's row is not committed | not yet committed | 0 |
+| 300 ms | stores the `201` answer on the key row; `COMMIT` | | finished, `201` | 1 |
+| 300 ms | | its insert wakes: 0 rows; reads the row: finished, so sends the stored `201` | finished | 1 |
 
-What to notice: try 2 lost at 100 ms, before any money moved. The figure puts the two tables on one
-timeline from 0 to 500 ms.
-
-<Figure caption="Check-then-act lets both attempts read 'absent' before either writes, so both charge. Insert-first moves the decision into the unique index before any money moves: the second insert conflicts and gets a 409.">
-  <Race />
-</Figure>
-
-In the top timeline, try 1 writes its key only at 310 ms, after the bank answered, so try 2's
-lookup at 100 ms found nothing. In the bottom one, try 1's row exists from 0 ms, so try 2 loses at
-100 ms.
+What to notice: try 2 never decided anything in your code. Its insert waited inside the database
+until try 1 committed, and then it lost. There was no moment in which both saw "no row".
 
 **If every side effect is local, design 2 is the whole answer.** Insert the key row and every write
 it protects in **one transaction**. AWS (Amazon Web Services) states this as a requirement: recording
@@ -497,7 +492,8 @@ bookings table.
 **The fingerprint.** Design 1's third fault is fixed in the same transaction. A **hash** is a short,
 fixed-size value computed from any input, such that different inputs almost always give different
 values; it lets you compare two large things by comparing two small ones. The hash called SHA-256
-turns the body `{"amount": 1199}` into 64 letters and digits, and `{"amount": 2500}` into 64
+turns the body `{"amount": 1199}` (amounts are in paise, hundredths of a rupee, so this is ₹11.99)
+into 64 letters and digits, and `{"amount": 2500}` into 64
 completely different ones. The **fingerprint** is the hash of the request body, stored on the key
 row. A repeat with a different fingerprint is a client bug, not a retry: answer `422` and change
 nothing.
@@ -506,13 +502,9 @@ Three more details make the claim correct rather than nearly correct:
 
 - **Scope the key.** The primary key is `(account_id, key)`, not `key`. Keys are chosen by clients;
   two customers can pick the same one, and the second must not receive the first one's response.
-- **Watch the isolation level.** A transaction's reads come from a **snapshot**, a frozen picture of
-  the committed data at one moment, so that a query sees consistent data while others write. The
-  **isolation level** decides when that picture is taken (the ACID and isolation levels page, coming
-  soon, covers them). In PostgreSQL's default level, Read Committed, every statement takes a new
-  snapshot, so the `SELECT` after a conflict sees the winner's committed row. Under the stricter
-  Repeatable Read, the whole transaction reads the snapshot from its first statement and may not
-  see the winner's row. There, treat "0 rows inserted and no row visible" as a conflict and retry.
+- **Watch the isolation level.** Under some database settings a transaction cannot see the row the
+  winner has just committed; there, treat "0 rows inserted and no row visible" as a conflict and
+  retry (the ACID and isolation levels page, coming soon, explains why).
 - **Keep the claim transaction short**, which is the next question.
 
 :::note[One sentence to remember]
@@ -536,7 +528,26 @@ for one payment.
 
 So design 3 commits the claim first, as its own short transaction, and calls the bank after. The
 committed "in progress" row is now a **lock**: every other attempt sees it at once and gets `409`.
-This is exactly Part 1's "slow bank" story.
+This is exactly Part 1's "slow bank" story. Run the double tap again, now with the real bank call:
+
+| Time | Try 1 | Try 2 | Key row for `7f3a` | Charges |
+|---|---|---|---|---|
+| 0 ms | inserts the row: 1 row, commits; calls the bank | | in progress, owner try 1 | 0 |
+| 100 ms | (waiting for the bank) | inserts: 0 rows; reads the row: in progress, so `409` | in progress | 0 |
+| 300 ms | bank answers `ch_1` | | in progress | 1 |
+| 310 ms | updates the row: finished, `201` stored | | finished | 1 |
+| later | | the client's next try gets the stored `201` | finished | 1 |
+
+What to notice: try 2 lost at 100 ms, before any money moved, and it did not wait: it got `409` at
+once. The figure puts this table and design 1's table on one timeline from 0 to 500 ms.
+
+<Figure caption="Check-then-act lets both attempts read 'absent' before either writes, so both charge. Insert-first moves the decision into the unique index before any money moves: the second insert conflicts and gets a 409.">
+  <Race />
+</Figure>
+
+In the top timeline, try 1 writes its key only at 310 ms, after the bank answered, so try 2's
+lookup at 100 ms found nothing. In the bottom one, try 1's row exists from 0 ms, so try 2 loses at
+100 ms.
 
 **Answer at once, or wait?** A duplicate that finds the row in progress has two choices: wait for
 the first attempt to finish, or answer at once. The draft standard for this header says answer at
@@ -554,10 +565,12 @@ bursts exactly when the server is slow, because slowness is what makes clients t
 time 99 of every 100 requests beat; the slowest 1 in 100 take longer (the
 [percentiles page](/foundations/percentiles-and-tail-latency/) explains them).
 
-Take an illustrative payment service. Half its payments finish within 0.8 s (the median), and slow
+This question is about many payments, not Meera's one, so the single 300 ms bank call of our setup
+is not enough: real server times spread out. And the client's timeout is the setting we vary here,
+instead of the setup's 1 s. Take an illustrative payment service. Half its payments finish within 0.8 s (the median), and slow
 ones stretch out: about 3 in every 100 take longer than 2.5 s, and about 23 in every 100 take
-longer than 1.25 s. (These come from a standard model of server times with a long slow tail, a
-lognormal distribution; the simulation further down uses the same one.) Run the same service
+longer than 1.25 s. (These come from a standard model of server times with a long slow tail; the
+simulation further down uses the same one.) Run the same service
 against two client settings, each waiting 0.5 s after a timeout before it retries:
 
 | | Client timeout 2 s | Client timeout 0.75 s |
@@ -596,21 +609,24 @@ its record exactly when it can no longer be running.
 **Choosing the length: same input, three leases.** The lease has to be long enough not to take over
 a live attempt, and short enough to free a dead one while the client is still retrying. Run two
 inputs through three lease lengths. Input A is design 3's crash: try 1 crashes at 1.2 s, and retries
-arrive at 1.7, 2.7, 4.7 and 8.7 s. Input B is a live but slow try 1: it takes 2.4 s, and the
-client's first retry arrives at 1.5 s.
+arrive at 1.7, 2.7, 4.7 and 8.7 s. Input B is a live but slow try 1: it takes 2.4 s. The client
+hears nothing for its 1 s timeout, waits 0.5 s, and sends its first retry at 1 + 0.5 = 1.5 s; its
+next one comes 1 s later, at 2.5 s.
 
 | | Lease 1 s | Lease 5 s | Lease 10 s |
 |---|---|---|---|
 | A: try 1 crashed at 1.2 s | the retry at 1.7 s takes over and finishes | retries at 1.7, 2.7, 4.7 s get `409`; the one at 8.7 s takes over | all four retries get `409`; the client gives up at 8.7 s; stuck |
-| B: try 1 alive, done at 2.4 s | the retry at 1.5 s takes over **a live attempt**: both run | the retry gets `409`; try 1 finishes; the next retry gets the stored answer | the same as 5 s |
+| B: try 1 alive, done at 2.4 s | the retry at 1.5 s takes over **a live attempt**: both run | the retry at 1.5 s gets `409`; try 1 finishes at 2.4 s; the retry at 2.5 s gets the stored answer | the same as 5 s |
 
 What to notice: 1 s is too short (row B), 10 s is too long for this client (row A), and 5 s gets
 both right. So the lease must sit between two numbers:
 
-- **Longer than the slowest live attempt**, or a retry takes over from an owner that is still
-  working (row B, 1 s).
-- **Shorter than the client's retry window.** This client keeps trying for
-  0.5 + 1 + 2 + 4 = 7.5 s after the crash; a 10 s lease outlasts every retry (row A, 10 s).
+- **Longer than the slowest live attempt.** Try 1 in row B runs until 2.4 s; a 1 s lease ends at
+  1 s, while it is still working, so the retry at 1.5 s takes over a live owner (row B, 1 s).
+- **Ending before the client's last try.** On one clock from 0 s: the lease starts at the claim, at
+  0 s, and this client's last try arrives at 8.7 s. A 5 s lease ends at 5 s, before 8.7 s, so the
+  last try can take over. A 10 s lease ends at 10 s, after 8.7 s, so every try finds it still
+  running (row A, 10 s).
 
 The figure draws the 5 s column of row A and the 1 s column of row B as timelines.
 
@@ -695,7 +711,7 @@ Step through the same crash, message by message:
 
 <StepThrough
   title="A crash after the bank call, and the retry that finishes it"
-  description="The client sends a payment with key K. The API claims K and creates a pending payment in one transaction, calls the bank with the payment id as the bank's key, and dies before recording the answer. The retry takes over the expired lease, calls the bank again with the same reference, gets the first charge back, and finishes in a fenced transaction."
+  description="The client sends a payment with key 7f3a. The API claims 7f3a and creates a pending payment in one transaction, calls the bank with the payment id as the bank's key, and dies before recording the answer. The retry takes over the expired lease, calls the bank again with the same reference, gets the first charge back, and finishes in a fenced transaction."
   actors={[
     { id: 'client', label: 'Client', kind: 'client' },
     { id: 'api', label: 'API', kind: 'server' },
@@ -703,16 +719,16 @@ Step through the same crash, message by message:
     { id: 'bank', label: 'Bank', kind: 'server' },
   ]}
   steps={[
-    { from: 'client', to: 'api', label: 'POST, key K', text: 'The client generated K when the user confirmed, and stored it before sending. Every attempt of this payment carries it.' },
-    { from: 'api', to: 'db', label: 'claim + pay_7', text: 'One transaction inserts the key row (in progress, owner A, lease, recovery point created) and the pending payment pay_7, then commits. A racing duplicate would lose here.' },
+    { from: 'client', to: 'api', label: 'POST, key 7f3a', text: 'The client generated 7f3a when the user confirmed, and stored it before sending. Every attempt of this payment carries it.' },
+    { from: 'api', to: 'db', label: 'claim + pay_7', text: 'One transaction inserts the key row (in progress, owner try 1, lease, recovery point created) and the pending payment pay_7, then commits. A racing duplicate would lose here.' },
     { from: 'api', to: 'bank', label: 'charge pay_7', text: 'The bank call happens outside any transaction. pay_7 travels as the bank’s idempotency key.' },
     { from: 'bank', to: 'api', label: 'ch_1', text: 'The bank charges the card and answers with charge ch_1.', tone: 'ok', dashed: true },
     { from: 'api', to: 'api', label: 'process dies', text: 'The process is killed before the last transaction. The money moved; the key row still says in progress; the payment still says pending.', tone: 'bad' },
-    { from: 'client', to: 'api', label: 'retry, key K', text: 'The connection dropped, so the client retries with the same key. Inside the lease it gets 409; this attempt arrives after the lease.', tone: 'warn' },
-    { from: 'api', to: 'db', label: 'take over K', text: 'The row is past its lease, so this attempt writes itself as owner with a new lease. The recovery point says pay_7 exists: phase 1 is skipped.' },
+    { from: 'client', to: 'api', label: 'retry, 7f3a', text: 'The connection dropped, so the client retries with the same key. Inside the lease it gets 409; this attempt arrives after the lease.', tone: 'warn' },
+    { from: 'api', to: 'db', label: 'take over 7f3a', text: 'The row is past its lease, so this attempt writes itself as owner with a new lease. The recovery point says pay_7 exists: phase 1 is skipped.' },
     { from: 'api', to: 'bank', label: 'charge pay_7', text: 'Same reference, so the bank returns ch_1 instead of charging again. This repeat is why phase 2 needs a key of its own.' },
     { from: 'api', to: 'db', label: 'finish, fenced', text: 'One transaction marks pay_7 paid, stores the 201 response and releases the lease, WHERE owner is this attempt.', tone: 'ok' },
-    { from: 'api', to: 'client', label: '201', text: 'The client gets the result. Every later repeat of K gets the same response from the key row.', tone: 'ok', dashed: true },
+    { from: 'api', to: 'client', label: '201', text: 'The client gets the result. Every later repeat of 7f3a gets the same response from the key row.', tone: 'ok', dashed: true },
   ]}
   summary="Three phases, two local transactions and one remote call that is idempotent on the bank's side. A crash at any point leaves a row that says how far the work got, and whoever holds the lease next can finish it without a second charge."
 />
@@ -745,11 +761,6 @@ Change the client timeout and the lease, and watch which designs charge twice an
 payments stuck.
 
 <KeyRaceSim />
-
-The sim repeats the earlier tables at scale. A client timeout of 0.75 s turns the first lane red
-(the timeout table). A 1 s lease makes the third lane take over live attempts and charge twice (row
-B of the lease table). A 10 s lease outlasts the client's retries, so lanes two to four leave
-payments stuck alike (row A).
 
 ### What a repeat gets back
 
@@ -786,7 +797,7 @@ Whichever you pick, store an outcome only when it is **final**:
   is idempotent: release the lease (set `locked_until` to now) instead of storing the error, so the
   next attempt resumes from the recovery point. Powertools deletes the record when the function
   raises an error.
-- **A business outcome that will not change on retry**, such as a declined card (`402`), is final:
+- **A business outcome that will not change on retry**, such as a declined card (`402 Payment Required`), is final:
   store it and replay it, or the client will retry a decline into an approval it did not intend.
 
 :::caution[Replaying a 500 for ever]
@@ -810,7 +821,7 @@ earlier. That matters for the index. Most database indexes are **B-trees**, sort
 on disk in fixed-size blocks called pages. Random UUIDs land on pages all over the index, so each
 insert may have to load a different page; time-ordered IDs all land near the end, on a page that is
 already in memory. One of Shopify's high-throughput systems saw its `INSERT` time fall by half after
-switching from UUIDv4 (2022). The
+switching from random UUIDs (version 4, the random kind) (2022). The
 [database indexing page](/databases/database-indexing/#heap-tables-and-clustered-indexes) explains
 why random keys scatter inserts.
 
@@ -1106,10 +1117,18 @@ async function payKeyed(db, bank, account, key, amount, { crashAfterCharge = fal
   </TabItem>
 </Tabs>
 
-Both languages print the same table. The three scenarios are: a duplicate that arrives while the
-first attempt is still charging, a process that dies after the bank said yes, and a key reused for
-a different amount. Each cell is how many times money moved, then `attempt:status` in the order
-the attempts finished (`1:201` means attempt 1 got a `201`):
+Both languages print the same table. Each scenario sends the same key several times:
+
+- **Duplicate while the first runs**: attempt 2 starts 0.1 s into attempt 1's 0.3 s bank call.
+  Attempt 3 is a later retry, sent after both have finished, to show what a repeat gets in the end.
+- **Crash after the bank said yes**: attempt 1 dies after the bank charged. Attempt 2 is sent at
+  once, while the dead attempt's 1 s lease is still running, so the keyed handler answers `409`.
+  Attempt 3 is sent 1 s later, after the lease ran out: it takes over, calls the bank with the same
+  payment ID, gets the first charge back and answers `201`.
+- **Same key, different amount**: attempt 2 reuses attempt 1's key for ₹25 instead of ₹11.99.
+
+Each cell is how many times money moved, then `attempt:status` in the order the attempts finished
+(`1:201` means attempt 1 got a `201`):
 
 ```text
 scenario                        naive                           keyed
@@ -1119,8 +1138,7 @@ same key, different amount      1 charge   1:201 2:201          1 charge   1:201
 ```
 
 The naive row for the reused key is the quiet one: one charge, two `201`s, and the client believes
-it paid ₹25 when it paid ₹11.99 (the code keeps amounts in paise, a hundredth of a rupee, so 1199 is
-₹11.99 and 2500 is ₹25). SQLite lets only one transaction write at a time, and the example's
+it paid ₹25 when it paid ₹11.99 (1199 and 2500 paise). SQLite lets only one transaction write at a time, and the example's
 `BEGIN IMMEDIATE` takes that right at the start, so the claims run one after another even more
 strictly than PostgreSQL would; the logic is the same on both. The example has no sweeper; a
 production version adds one. Full code and run instructions:
@@ -1244,12 +1262,8 @@ Skip it when:
 ## Interview corner
 
 Idempotency keys come up in every payment, booking and wallet design, usually as "what happens if
-the client retries?". A strong answer names the store and its states, not only the header: the
-client's key per intent, scoped per account; a claim with a unique insert; `409` while in progress;
-a lease and a fenced finish for crashes; phases with a key for every remote call; replay of final
-outcomes only; retention sized to the longest retry path; and the same table on the consumer side.
-Walking the five designs in order, and naming the case that breaks each, is a good way to show you
-know why each piece is there.
+the client retries?". A strong answer goes past the header to the key table and its states,
+and walks the five designs in order, naming the case that breaks each.
 
 Typical questions:
 
@@ -1278,10 +1292,10 @@ two charges. With insert-first, the retry's insert conflicts with the in-progres
 </details>
 
 <details>
-<summary>2. An attempt dies holding the key. The lease is 30 s; the client retries after waits of 0.5, 1, 2 and 4 s. What does the user see, and what fixes it?</summary>
+<summary>2. An attempt claims the key at 0 s and dies at 1.2 s. The lease is 30 s; the client retries after waits of 0.5, 1, 2 and 4 s. What does the user see, and what fixes it?</summary>
 
-Four `409`s over 0.5 + 1 + 2 + 4 = 7.5 s, then an error, while the payment may or may not have
-been charged. The lease ends at 30 s, long after the client gave up. Either make the lease shorter
+The tries arrive at 1.7, 2.7, 4.7 and 8.7 s, and all four get `409`, because the lease runs until
+30 s. Then the user sees an error, while the payment may or may not have been charged. Either make the lease shorter
 than the retry window (but longer than the slowest live attempt), retry for longer, or add a
 sweeper that finishes rows past their lease without waiting for a client.
 

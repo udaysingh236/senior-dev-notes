@@ -279,3 +279,13 @@ ambiguous (now stated for design 3 and design 4); "downstream key" in the sim's 
 explained; the client's reason to retry after a crash (dropped connection) is stated.
 
 Open items: none.
+
+## Reviewer fixes (2026-12-01)
+
+Design 2's table now shows local work (a wallet debit) in the claim's transaction, with try 2's
+insert waiting for the commit; the committed-lock table and the Race figure moved to design 3. The
+shared setup now states one clock (from 0 s), a 1 s client timeout and the retry waits, so Input B's
+1.5 s retry is derived. Lease bounds compared on that one clock. Example attempts explained.
+Paise stated at first use; isolation bullet shortened; UUID v4, 402 and the tail model glossed
+(lognormal dropped); step-through uses 7f3a and try 1; the "how often" spread is explained;
+post-sim paragraph and interview repetition cut. Fresher-read list: empty.
