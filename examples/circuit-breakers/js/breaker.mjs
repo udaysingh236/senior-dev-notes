@@ -128,10 +128,25 @@ function run(breaker, label, { outage = true, endMs = 40_000 } = {}) {
       refused += 1; // fallback: page without reviews, at once
     }
   }
+  if (label === null) return; // quiet run: the caller reads the breaker's log
   const n = (x, w) => x.toLocaleString('en-US').padStart(w);
   const outageS = (UP_AT - DOWN_FROM) / 1000;
   const waiting = `   workers waiting on Reviews in the outage: ${(waitMsInOutage / 1000 / outageS).toFixed(1).padStart(5)}`;
   console.log(`${label.padEnd(10)} calls made ${n(calls, 7)}   refused ${n(refused, 7)}` + (outage ? waiting : ''));
+}
+
+/** The same outage, three open times: trials sent while Reviews is down, and recovery delay. */
+function compareOpenTimes() {
+  console.log('\nThe same 20 s outage, three open times');
+  for (const openS of [1, 5, 30]) {
+    const events = [];
+    const breaker = new CircuitBreaker({ openMs: openS * 1000, onChange: (st, now) => events.push([st, now]) });
+    run(breaker, null, { endMs: 60_000 });
+    const trialsWhileDown = events.filter(([st, now]) => st === 'half_open' && now < UP_AT).length;
+    const closedAt = events.find(([st]) => st === 'closed')[1];
+    console.log(`  open ${String(openS).padStart(2)} s   trials while down ${String(trialsWhileDown).padStart(2)}` +
+      `   closed at t=${(closedAt / 1000).toFixed(3)}s, ${((closedAt - UP_AT) / 1000).toFixed(2)} s after Reviews recovered`);
+  }
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -144,4 +159,5 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   console.log('\n10 healthy minutes, 1 call in 1,000 fails, no outage at all');
   run(new NaiveBreaker(), 'naive', { outage: false, endMs: 600_000 });
   run(new CircuitBreaker({ onChange: log }), 'breaker', { outage: false, endMs: 600_000 });
+  compareOpenTimes();
 }

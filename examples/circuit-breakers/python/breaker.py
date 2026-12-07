@@ -122,7 +122,7 @@ def reviews(start_ms: float, rand: Callable[[], float], outage: bool) -> tuple[b
     return True, 20 + 40 * rand()                  # 20-60 ms, 40 ms on average
 
 
-def run(breaker, label: str, outage: bool = True, end_ms: float = 40_000) -> None:
+def run(breaker, label: str | None, outage: bool = True, end_ms: float = 40_000) -> None:
     rand = mulberry32(7)
     pending: list[tuple[float, bool, bool]] = []   # (ends at, ok, was the trial)
     calls = refused = 0
@@ -145,9 +145,24 @@ def run(breaker, label: str, outage: bool = True, end_ms: float = 40_000) -> Non
         else:
             refused += 1                           # fallback: page without reviews, at once
         t += GAP_MS
+    if label is None:
+        return                                     # quiet run: the caller reads the breaker's log
     outage_s = (UP_AT - DOWN_FROM) / 1000
     waiting = f"   workers waiting on Reviews in the outage: {wait_ms_in_outage / 1000 / outage_s:5.1f}"
     print(f"{label:<10} calls made {calls:>7,}   refused {refused:>7,}" + (waiting if outage else ""))
+
+
+def compare_open_times() -> None:
+    """The same outage, three open times: trials sent while Reviews is down, and recovery delay."""
+    print("\nThe same 20 s outage, three open times")
+    for open_s in (1, 5, 30):
+        events: list[tuple[str, float]] = []
+        breaker = CircuitBreaker(open_ms=open_s * 1000, on_change=lambda st, now: events.append((st, now)))
+        run(breaker, None, end_ms=60_000)
+        trials_while_down = sum(1 for st, now in events if st == "half_open" and now < UP_AT)
+        closed_at = next(now for st, now in events if st == "closed")
+        print(f"  open {open_s:>2} s   trials while down {trials_while_down:>2}"
+              f"   closed at t={closed_at / 1000:.3f}s, {(closed_at - UP_AT) / 1000:.2f} s after Reviews recovered")
 
 
 if __name__ == "__main__":
@@ -160,3 +175,4 @@ if __name__ == "__main__":
     print("\n10 healthy minutes, 1 call in 1,000 fails, no outage at all")
     run(NaiveBreaker(), "naive", outage=False, end_ms=600_000)
     run(CircuitBreaker(on_change=log), "breaker", outage=False, end_ms=600_000)
+    compare_open_times()

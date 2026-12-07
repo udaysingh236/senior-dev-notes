@@ -127,6 +127,24 @@ from their sources on GitHub (main branches, November 2026) and blog posts throu
 - Shopify Engineering: Your Circuit Breaker is Misconfigured (2020)
 - Michael Nygard: Release It! (2007, 2nd ed. 2018) — origin of the name, kept as history
 
+## Reframe, December 2026 (standing feedback 17-19)
+
+- Part 1 now opens with one picture (bank clerks phoning a rewards desk, continuing the timeouts
+  page's branch) and a mapping table; "open means stopped" is named as a confusion out loud.
+- One fixed setup and five scenarios that change one thing each, with state tables: normal day,
+  a 9-failure blip at the edge of the 50% threshold, outage without a breaker, outage with one,
+  recovery and trial calls. Worker and timeout basics now link to the timeouts page.
+- Part 2 opens with a map of the five ways to decide "stop calling" (failure total, failures in
+  a row, count window, time window, adaptive throttling), taught in that order; adaptive throttling
+  got its own section with a three-row worked table; neighbours moved to the end, with a one-line
+  way to tell them apart.
+- Same-input-two-settings tables: streak vs rate breaker; count vs time window at 200 and 2
+  calls/s; window of 20 vs 100 at 25% failures (binomial tail: P(X ≥ 10 | 20, 0.25) ≈ 0.0139,
+  about 1 in 72; P(X ≥ 50 | 100, 0.25) ≈ 6.6e-8, about 1 in 15 million, computed with Python);
+  open time 1 s vs 5 s vs 30 s, now printed by `examples/circuit-breakers/*/breaker.*`.
+- Resilience4j's YAML decoded line by line. No new external facts; no sources added. Not split:
+  about 64 min read, under the 75-minute maximum, and no part stands alone.
+
 ## Fresher read
 
 Done 2026-11-18 by a fresh agent with no research context, plus the author's own publishing read.
@@ -138,5 +156,14 @@ the "+ 1" in the throttling formula, why the slow-call breaker opens at 16 s, 2^
 factor, 0.057 → 6%); contradictions (50 copies × 64 vs 50 copies sharing 200; 429 vs "never 4xx";
 gobreaker 5 vs 6; 4 vs 3 trial calls in the outage; the example clock vs 10:00:00).
 Part 1 test passed: the reader explained the idea in three sentences after Part 1 alone.
+
+Open list: empty.
+
+Second fresher read, 2026-12-07, after the reframe, by the author reading top to bottom as a
+student. Found and fixed: "queue" used in scenario 3 before it was defined (added to the mapping
+table); MCB not expanded; "until 20 s" in the no-breaker table read as if Reviews were still down
+after recovery; "Small" after 3,200 calls a second pointed at the wrong number; retry budget used
+after the neighbours list moved to the end (defined where it is used); 1.2 s vs the example's
+1.277 s (now "about 1.3 s").
 
 Open list: empty.
