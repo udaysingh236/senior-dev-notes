@@ -1,17 +1,18 @@
 # Rate limiting: runnable examples
 
 The code behind every snippet on the [Rate Limiting](https://seniordevnotes.in/resilience/rate-limiting/)
-page. Python 3.11+ and Node 20+. Every file prints its results, so you can check them against
+and [Rate Limiting Algorithms](https://seniordevnotes.in/resilience/rate-limiting-algorithms/)
+pages. Python 3.11+ and Node 20+. Every file prints its results, so you can check them against
 the page.
 
 | File (Python / JavaScript) | What it shows | Needs |
 |---|---|---|
 | `limiters.py` / `limiters.mjs` | Token bucket, leaky bucket (queue), GCRA, fixed window, sliding log and sliding window counter, with a fake clock. Running it prints small self-checks. | nothing |
-| `compare.py` / `compare.mjs` | All six on the same traffic: how many got through, and the most in any 10 s and any 1 s | nothing |
+| `compare.py` / `compare.mjs` | All six, set to 5 per 5 seconds (or a bucket of 5 at 1 a second), on the algorithms page's six scenarios: what each accepted and when it reached the server | nothing |
 | `naive_limiter.py` / `naive-limiter.mjs` | The in-memory limiter most people write first, and four ways it fails | nothing |
 | `redis_limiter.py` / `redis-limiter.mjs` | Token bucket in a Redis Lua script: the GET-then-SET race it prevents, the client key from `X-Forwarded-For`, HTTP headers, reserve-and-refund by cost, and failing open, closed or to a local share when Redis is down (including how long the client library's default retries take) | Redis + client library |
 | `client.py` / `client.mjs` | Retrying at once vs honouring Retry-After vs pacing with a client-side bucket | nothing |
-| `nginx/nginx.conf` + `nginx/test-nginx.sh` | nginx `limit_req` at the edge: a burst of 20 gets 11 through and 9 × 429 | nginx, curl, bash |
+| `nginx/nginx.conf` + `nginx/test-nginx.sh` | nginx `limit_req` with `burst=4` and with `burst=4 nodelay` on the same burst of 8: the same 5 accepted, sent one a second or at once | nginx, curl, bash |
 
 ## Run
 
@@ -67,8 +68,9 @@ bash nginx/test-nginx.sh                          # uses `nginx` from your PATH
 NGINX_BIN=/path/to/nginx bash nginx/test-nginx.sh # or point it at a binary
 ```
 
-It starts nginx on `127.0.0.1:8088` with the config in this folder, fires 20 requests in
-parallel, waits a second, sends 5 more, and stops nginx again.
+It starts nginx on `127.0.0.1:8088` with the config in this folder, sends 8 requests in
+parallel to each of the two locations, prints each status and when it came back, sends two
+single requests to show the `nodelay` bucket draining, and stops nginx again.
 
-Tested on 2026-10-22 with nginx 1.24.0, Python 3.13.16, Node 22.22.0, Redis 7.0.15, redis-py 8.1.0 and
+Tested on 2026-10-22 (nginx and `compare` again on 2026-12-07) with nginx 1.24.0, Python 3.13.16, Node 22.22.0, Redis 7.0.15, redis-py 8.1.0 and
 node-redis 6.3.0.
