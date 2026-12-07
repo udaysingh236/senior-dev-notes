@@ -129,3 +129,44 @@ how long healthy calls take at the slow end (their p99.9), because too long lets
 take every worker and too short fails calls that would have worked. Most "timeout" settings only
 limit one silence, so use a deadline for the whole call and pass the time left to the next service,
 because giving up does not stop the work on the other side.
+
+## Reframe (2026-12-07, standing feedback 17)
+
+Added facts and measurements:
+- **nginx** (docs checked December 2026): `proxy_connect_timeout` 60 s, "a timeout for establishing
+  a connection with a proxied server"; `proxy_send_timeout` 60 s, set between two successive write
+  operations; `proxy_read_timeout` 60 s, between two successive reads. https://nginx.org/en/docs/http/ngx_http_proxy_module.html
+- **requests** `timeout=(connect, read)` tuple; a single number sets both (requests docs, already
+  cited). Measured with requests 2.34.2 (`examples/timeouts/python/requests_timeouts.py`):
+  `timeout=(1.05, 3)` raised `ReadTimeout` at 3.0 s against a server silent for 6 s, and returned
+  20 bytes after 20.0 s with no error against the one-byte-a-second server.
+- **Node** `http.get` with `{ timeout: 3000 }` and a handler that calls `req.destroy()`
+  (`examples/timeouts/js/http-get-timeout.mjs`): failed at 3.0 s against the silent server, 20.0 s
+  with no error against the trickling one.
+- Sim model of healthy call times (log-normal, median 40 ms, sigma 0.6): share above 100 ms is
+  about 6.3% (ln 2.5 ÷ 0.6 ≈ 1.53 standard deviations); share above 300 ms about 0.04%
+  (ln 7.5 ÷ 0.6 ≈ 3.36). Used in Part 1 scenario 5, labelled as the page's model.
+
+What changed: Part 1 now opens with a picture (bank clerks phoning head office) and a mapping
+table; one small setup (20 workers, 200 orders/s, 48 ms) with five scenarios that change one thing
+each, each with a state table; "workers busy" worked from a tiny example before it is used; a
+"beginners often confuse" aside; the WorkerTime bar chart moved into Part 1 as the side-by-side.
+Part 2: each mechanism opens with a picture and mapping table (phone call waits, relay race for
+deadlines, restaurant kitchen for cancellation, slow talker at the counter for Slowloris); a map
+of every kind of timeout before teaching them; one call step by step; three failures, one at a
+time; a trickle state table of the read clock against the total clock; `requests` and Node
+`http.get` settings decoded line by line with runnable twins; an nginx block decoded; a weighted
+average refresher before the pool check; absolute vs relative deadline run side by side; one
+sentence to remember per mechanism and for the page.
+
+## Fresher read (2026-12-07)
+
+Read top to bottom as a final-year student. Found and fixed: "workers busy" used before any small
+example (now a 1-order and 4-order warm-up); "steady state" jargon in scenario 3 (rephrased);
+11 stuck workers at 1.1 s without working (now 10 × 1.1); "one every 12 seconds" without working
+(now 1 ÷ 0.08 = 12.5); "worker-seconds" in a Part 1 caption before it was defined (defined in the
+sentence before the figure); "cancel request" bold in a table before its meaning (meaning added in
+the cell); weighted average used without a refresher (refresher added); Envoy defaults shown as
+"—" without a source (column removed, sourced defaults kept in the cells).
+
+Open items: none.

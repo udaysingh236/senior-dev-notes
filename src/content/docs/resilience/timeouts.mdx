@@ -1,12 +1,12 @@
 ---
 title: Timeouts
-description: How long your code should wait for another service before giving up, explained from zero with one service and one slow dependency, then in depth. How waiting calls use up a pool of workers, what connect, read and total timeouts each limit (measured in Python, Node.js and PostgreSQL), why a 3-second timeout can wait 20 seconds, choosing the number from percentiles, passing a deadline between services, and why the server keeps working after the caller gives up.
+description: How long your code should wait for another service before giving up, explained from zero with one service and one slow dependency, then in depth. Why waiting calls can use up every worker a server has, which wait each timeout setting really limits, how to choose the number, how to pass a deadline to the next service, and why the other side keeps working after you give up.
 tagline: How long your code should wait for another service before giving up, and why waiting too long can take your whole service down.
 difficulty: intermediate
 track: resilience
 prerequisites: [latency-vs-throughput, connection-pooling, proxy-lb-gateway]
 next: [retries-and-backoff, circuit-breakers, load-shedding, percentiles-and-tail-latency, logging]
-lastReviewed: 2026-11-09
+lastReviewed: 2026-12-07
 sidebar:
   order: 1
 ---
@@ -38,116 +38,254 @@ all, and it costs you every payment.
 
 ## The idea in plain words
 
-Follow one service through a bad day. The **Orders** service handles checkout. For every order it
-calls the **Payments** service and waits for the answer. Payments is a **dependency** of Orders: a
-service Orders needs before it can answer.
+### The picture: clerks who phone head office
 
-1. **The setup.** Orders can work on 20 requests at the same time and no more. Each of those 20
-   places is called a **worker** (the building blocks below explain what a worker is inside a
-   server). A request keeps its worker from the moment it starts until it is finished, including
-   the time it spends waiting for Payments.
-2. **A normal day.** 200 orders arrive every second. Most calls to Payments answer in about 40 ms,
-   a few take a few hundred milliseconds, and on average a call takes 48 ms. So each second,
-   Orders needs 200 × 48 ms = 9,600 ms of worker time. That is 9.6 seconds of waiting packed into
-   every second, and since each worker can give one second of its time per second, about 9.6
-   workers are busy at any moment. Call it 10 of the 20. Plenty of room.
-3. **A bad day.** Payments gets into trouble, and 5 of every 100 calls never get an answer. At 200
-   calls a second, that is 200 × 5 ÷ 100 = 10 calls every second that hang. The other
-   200 − 10 = 190 calls answer as usual, and they keep 190 × 48 ms = 9,120 ms, about 9.1 workers,
-   busy.
-4. **With no limit on waiting.** A call that never answers holds its worker for ever. Every second,
-   10 more workers get stuck. After one second 10 are stuck, and the healthy calls need about 9
-   more: 10 + 9 = 19 of the 20. A fraction of a second later all 20 are taken. From then on every
-   new order waits for a worker that never comes free, and Orders has to reject it, even though
-   95 of every 100 of those orders would have gone through.
-5. **With a 2-second limit.** Now each hanging call holds its worker for 2 seconds and then gives
-   up. 10 new hanging calls arrive every second and each stays 2 seconds, so at any moment
-   10 × 2 = 20 workers are stuck on them. Add the 9.1 workers the healthy calls need:
-   20 + 9.1 = 29.1 workers wanted, and Orders has 20. Still down. A limit that is too long is
-   almost as bad as none.
-6. **With a 300 ms limit.** Each hanging call now holds a worker for 0.3 seconds. At any moment
-   10 × 0.3 = 3 workers are stuck. Add the 9.1 for the healthy calls: 3 + 9.1 = 12.1 workers
-   wanted, out of 20. Orders stays up. The 10 hanging payments a second fail after 300 ms with a
-   clear error, and the other 190 a second succeed.
-7. **Too short is wrong too.** Set the limit to 100 ms and Orders gives up on healthy calls that
-   happen to be slow: about 1 normal call in 100 takes 160 ms or more, and every one of those now
-   fails although Payments would have answered. So the limit has to sit a little above how long
-   healthy calls take, and the next section's building blocks show how to measure that.
+Picture a bank branch with 20 counter clerks. For every customer, the clerk phones head office to
+approve the payment and waits on the line, phone to ear, until head office answers. While the clerk
+waits, they cannot serve anyone else. Customers who arrive while all 20 clerks are busy wait in a
+line at the door, and when that line is full, the guard turns new customers away.
+
+Most days head office answers within a few seconds and the line moves. Now suppose head office
+starts leaving some calls ringing for ever. A clerk on one of those calls stands there, phone to
+ear, doing nothing. Each such call takes one clerk out of service, and the line at the door grows.
+The rule that saves the branch is a sentence on the wall: "if head office has not answered in 30
+seconds, hang up and tell the customer to try later". That sentence is a timeout.
+
+Every part of the picture has a twin in software:
+
+| At the bank | In software |
+|---|---|
+| The branch | Your service, here called **Orders** |
+| One customer at the counter | One request, here one order |
+| A clerk | A **worker**: the part of a server that handles one request at a time |
+| The 20 clerks | The **worker pool**: the fixed number of workers the server has |
+| Head office | The **Payments** service that Orders calls for every order |
+| The clerk waiting on the phone | A worker waiting for Payments to answer |
+| The line at the door | The **queue**: requests waiting for a free worker |
+| The guard turning people away | Orders rejecting a request, usually with `503 Service Unavailable` |
+| A call left ringing for ever | A call that never answers, often called a **hung** call |
+| "Hang up after 30 seconds" | A timeout |
+
+Payments is a **dependency** of Orders: a service Orders needs before it can answer.
+
+The picture stops working in one place. When a clerk hangs up, head office hears the line go dead
+and stops looking for the file. A server usually is not told when its caller gives up, and keeps
+working. We come back to that at the end of Part 1.
+
+### One small setup
+
+Fix the numbers once. Every scenario below uses them and changes one thing.
+
+- Orders has **20 workers**.
+- **200 orders** arrive every second, and every order makes one call to Payments.
+- On a normal day a call to Payments takes about 40 ms. A few take a few hundred milliseconds, and
+  the average over all calls is **48 ms**.
+- A request keeps its worker from the moment it starts until it is finished, and the wait for
+  Payments counts.
+
+How many of the 20 workers does a normal second keep busy? Start smaller than our setup. If one
+order arrives each second and its call takes half a second, a worker is busy for half of every
+second: on average, half a worker. If 4 such orders arrive each second, they keep
+4 × 0.5 = 2 workers busy. The rule is: **workers busy = orders per second × seconds each order holds
+a worker**.
+
+Now our setup. 48 ms is 48 thousandths of a second, which is 0.048 s. So 200 orders a second, each
+holding a worker for 0.048 s, keep 200 × 0.048 = 9.6 workers busy on average. That is under half of
+the 20.
+
+### Scenario 1: a normal day
+
+Nothing hangs. The table shows the pool at a few moments.
+
+| Time | Workers waiting on calls that will answer | Workers stuck on calls that never answer | Free workers |
+|---|---|---|---|
+| 0.5 s | 9.6 | 0 | 20 − 9.6 = 10.4 |
+| 1 s | 9.6 | 0 | 10.4 |
+| 10 s | 9.6 | 0 | 10.4 |
+
+What to notice: nothing changes, and a timeout makes no difference. With a 300 ms limit or with no
+limit at all, no call waits long enough to reach it. That is why a missing timeout can go unnoticed
+for months: it only matters on the bad day.
+
+### Scenario 2: 5 calls in 100 never answer, and there is no limit
+
+Payments gets into trouble. 5 of every 100 calls never get an answer. At 200 calls a second, that
+is 200 × 5 ÷ 100 = 10 calls every second that hang. The other 200 − 10 = 190 calls answer as
+usual, and they keep 190 × 0.048 = 9.12, about 9.1, workers busy.
+
+A hung call with no limit holds its worker for ever. So every second, 10 more workers get stuck,
+and none come back.
+
+| Time since the trouble began | Workers on calls that will answer | Workers stuck | Free workers |
+|---|---|---|---|
+| 0 s | 9.1 | 0 | 20 − 9.1 = 10.9 |
+| 0.5 s | 9.1 | 10 × 0.5 = 5 | 20 − 9.1 − 5 = 5.9 |
+| 1 s | 9.1 | 10 × 1 = 10 | 20 − 9.1 − 10 = 0.9 |
+| about 1.1 s | about 9 | 10 × 1.1 = 11 | 0: the pool is full |
+| a few seconds later | 0 | 20 | 0 |
+
+At about 1.1 seconds, 11 stuck workers plus the 9.1 the healthy calls need make 20.1, more than
+the 20 there are. From then on, new orders wait in the queue. Each worker that frees up is handed
+to the next order in the queue, and 5 in 100 of those hang too, so the stuck count only climbs,
+until all 20 are stuck. The queue fills, and Orders rejects every new order, although 95 of every
+100 of them would have gone through.
+
+### Scenario 3: the same bad day, with a 2-second limit
+
+Now each hung call holds its worker for 2 seconds and then gives up. The first rows of the table
+are the same as in scenario 2, because no hung call has reached its 2 seconds yet:
+
+| Time | Workers on calls that will answer | Workers stuck | Free workers |
+|---|---|---|---|
+| 0.5 s | 9.1 | 5 | 5.9 |
+| 1 s | 9.1 | 10 | 0.9 |
+| about 1.1 s | about 9 | 11 | 0: the pool is full |
+| 2 s | about 9 | the first stuck calls give up now, but new ones keep arriving | 0: still full |
+
+The pool is full at 1.1 seconds, and the first hung call gives its worker back only at 2 seconds.
+The limit comes too late. And even a much larger pool would not be saved by it: from 2 seconds on,
+about 10 hung calls give up every second while 10 new ones arrive, so the stuck count settles at
+10 a second × 2 s each = 20 workers. That is the whole pool of 20, before counting the 9.1 the
+healthy calls need. A limit that is too long is almost
+as bad as none.
+
+### Scenario 4: the same bad day, with a 300 ms limit
+
+Each hung call now holds a worker for 300 ms, which is 0.3 s. 10 hung calls a second is one every
+tenth of a second, so watch the pool every tenth of a second:
+
+| Time | Workers on calls that will answer | Workers stuck | Free workers |
+|---|---|---|---|
+| 0.1 s | 9.1 | 1 | 9.9 |
+| 0.2 s | 9.1 | 2 | 8.9 |
+| 0.3 s | 9.1 | 3: the first hung call gives up now | 7.9 |
+| 0.4 s | 9.1 | 3: one new, one gives up | 7.9 |
+| 1 s | 9.1 | 3 | 7.9 |
+| 10 s | 9.1 | 3 | 7.9 |
+
+What to notice: the stuck count stops growing at 3. From 0.3 s on, every tenth of a second one new
+call hangs and one old one reaches its 300 ms and gives up, so the count stays put. In numbers:
+10 a second × 0.3 s each = 3 workers. With 9.1 on healthy calls, Orders uses 3 + 9.1 = 12.1 of its
+20 workers and stays up. The 10 hung payments a second fail after 300 ms with a clear error, and
+the other 190 a second succeed.
+
+The picture puts scenario 2 and scenario 4 side by side.
 
 <Figure caption="Orders has 20 workers, and 5 of every 100 calls to Payments never answer. With no limit on waiting, every worker ends up stuck and new orders are rejected. With a 300 ms limit, the stuck calls give their workers back, and 8 of the 20 stay free.">
   <MentalModel />
 </Figure>
 
-The picture shows the whole point: a waiting call costs a worker for as long as it waits. A limit
-on waiting turns "this call might never finish" into "this call fails after 300 ms", and a failure
-you can see and count is far cheaper than a worker you lose without noticing.
+Same traffic, same sick Payments; only the limit changed, and it decided whether Orders survived.
 
-Two more facts complete the idea, and Part 2 opens each of them up.
+### Scenario 5: a 100 ms limit on a normal day
 
-8. **"Timeout" often does not mean what you think.** In most libraries, the timeout setting limits
-   one silence, not the whole call: the clock starts again every time a piece of the answer
-   arrives. A Payments service that sends its answer one character a second never trips a
-   3-second timeout, and the call can last 20 seconds. To limit the whole call you need a
-   **deadline**: one fixed moment after which nobody wants the answer, whatever is happening.
-9. **Giving up does not stop the other side.** When Orders stops waiting, Payments is not told. It
-   goes on working on an answer nobody will read, using up its own workers. So Orders sends along
-   how much time it has left, and Payments checks that before each slow step and stops when the
-   time is gone.
+If 300 ms is good, is 100 ms better? Go back to the normal day of scenario 1, with nothing hanging.
+Most calls take about 40 ms, but a few are slower. In the model of call times this page uses
+(the simulation in Part 2 runs it), about 6 healthy calls in 100 take longer than 100 ms. With a
+100 ms limit, every one of those is cut off, although Payments would have answered a moment later:
+200 × 6 ÷ 100 = 12 orders a second fail on a day when nothing is wrong.
 
-An everyday picture: you phone a shop, and they put you on hold. A timeout is "I hang up after 3
-minutes of silence". If the hold music says "your call is important to us" every 2 minutes, the
-silence never reaches 3 minutes and you wait for ever. A deadline is "I hang up at 10:15, whatever
-I hear". The picture stops working in one place: when you hang up, the shop assistant hears the
-line go dead and stops looking for your order. A server usually does not notice, and keeps looking.
+With a 300 ms limit, only about 4 healthy calls in 10,000 are that slow. At 200 calls a second,
+that is 200 × 4 ÷ 10,000 = 0.08 failures a second, which means one failure every
+1 ÷ 0.08 = 12.5 seconds.
+
+So the limit has a floor as well as a ceiling. Too long, and a few hung calls take the whole pool.
+Too short, and the limit fails healthy calls that are only a little slow. It has to sit a little
+above how long healthy calls take at their slow end; the building blocks below show how to measure
+that.
+
+### The same bad day, three settings
+
+Here is the whole story as one budget. Call one worker kept busy for one second a
+**worker-second**. Each second, each worker can give one worker-second, so the pool of 20 workers
+can give 20 worker-seconds in total. Each bar is how many the traffic asks for: 9.6 on a normal
+day, from the setup, and the stuck plus healthy totals of scenarios 3 and 4 on the bad day.
+
+<Figure caption="Worker time needed every second at 200 requests a second, against the 20 worker-seconds a pool of 20 workers has. On a normal day the calls need 9.6. When 5 in 100 calls hang and the limit is 2 seconds, the hung calls alone need 20, and the total of 29.1 is past what the pool has. With a 300 ms limit they need 3, and the total of 12.1 fits.">
+  <WorkerTime />
+</Figure>
+
+The bottom two bars hold the same healthy traffic; only the timeout differs. That is how a partial
+failure of one dependency becomes a full outage of the service calling it: not through the calls
+that fail, but through the time they hold workers while failing.
+
+:::caution[One thing beginners often confuse]
+A timeout does not make Payments faster, and it does not save the payments that hang: with a
+300 ms limit, those 10 a second still fail. What it changes is the price. Without it, each hung
+call costs a worker for ever; with it, it costs a worker for 300 ms. "Longer is safer" sounds
+careful, and scenario 3 shows it is not: a long limit is safe for the dependency and dangerous for
+you.
+:::
+
+### Two more surprises
+
+Two more facts complete the idea. Part 2 opens each of them up.
+
+**A "timeout" setting often limits one silence, not the whole call.** Back at the bank, suppose the
+rule is "hang up after 30 seconds of silence". Head office puts the clerk on hold, and the hold
+music says "your call is important to us" every 20 seconds. The silence never reaches 30 seconds,
+so the clerk never hangs up. Most libraries' timeout settings work like that rule: the clock starts
+again every time a piece of the answer arrives. A Payments service that sends its answer one
+character a second never trips a 3-second timeout, and the call can last 20 seconds. So a setting
+of 3 seconds does not mean "the call takes at most 3 seconds"; it means "no single silence lasts
+more than 3 seconds". To limit the whole call you need a **deadline**: one fixed moment after which
+nobody wants the answer, such as "hang up at 10:15, whatever I hear".
+
+**Giving up does not stop the other side.** Here the bank picture breaks, as promised. When Orders
+stops waiting, Payments is not told. It goes on working on an answer nobody will read, using up its
+own workers. So Orders sends along how much time it has left, and Payments checks that before each
+slow step and stops when the time is gone.
 
 ## The building blocks
 
-Five ideas carry the rest of the page. Each gets a plain sentence, the reason it exists, a small
-example, and then its precise version.
+The story used five ideas in plain words. Here each one gets its name, the reason it exists, a
+small example, and then its precise version. The rest of the page uses the names.
 
 ### A worker and a worker pool
 
-**What it is.** A **worker** is the part of a server that handles one request at a time. A
-**worker pool** is the fixed set of workers the server has.
+**What it is.** A **worker** is the part of a server that handles one request at a time: a clerk.
+A **worker pool** is the fixed set of workers the server has.
 
 **Why it exists.** Every request in progress uses memory and other resources, so a server cannot
 take on unlimited requests at once. It sets a fixed number and makes the rest wait or turns them
 away.
 
 **Example.** Orders has a pool of 20 workers. Request number 21 arrives while all 20 are busy. It
-waits in a line, called a **queue**, until one of the 20 finishes. If the queue is full too, Orders
-rejects it at once, usually with `503 Service Unavailable`.
+waits in the queue until one of the 20 finishes. If the queue is full too, Orders rejects it at
+once with `503`.
 
-**The precise version.** What counts as a worker depends on how the server is built: a **thread** (one line
-of work inside a program; a program can run many threads side by side), a **process** (one running
-copy of the program, as in a Python server that starts 20 of them), a connection taken from a pool of database
-connections, or a slot under a limit on how many requests an **async** server handles at once (an async
-server handles many requests on one thread, switching between them while they wait). In an async
-server a waiting request costs less memory than a thread, but if the server limits how many
-requests it handles at once, a waiting request still holds one of those slots. Either way the rule
-is the same: a request holds its worker until it finishes, and waiting counts. The
+**The precise version.** What counts as a worker depends on how the server is built:
+
+- a **thread**: one line of work inside a program; a program can run many threads side by side;
+- a **process**: one running copy of the program, as in a Python server that starts 20 of them;
+- a connection taken from a pool of database connections;
+- a slot under a limit on how many requests an **async** server handles at once. An async server
+  handles many requests on one thread, switching between them while they wait.
+
+In an async server a waiting request costs less memory than a thread, but if the server limits how
+many requests it handles at once, a waiting request still holds one of those slots. Either way the
+rule is the same: a request holds its worker until it finishes, and waiting counts. The
 [latency and throughput page](/foundations/latency-vs-throughput/) explains why the queue in front
 of a busy pool grows so fast.
 
 ### How many workers a load keeps busy
 
-**What it is.** The number of workers busy at any moment, on average, is the number of requests
-per second times how many seconds each one holds its worker.
+**What it is.** The rule from the setup: workers busy on average = requests per second × seconds
+each request holds its worker.
 
-**Why it exists.** It tells you whether a pool is big enough, and it shows why one slow
-dependency is so expensive: doubling how long each call holds a worker doubles the workers you
-need, at the same traffic.
+**Why it exists.** It tells you whether a pool is big enough, and it shows why one slow dependency
+is so expensive: doubling how long each call holds a worker doubles the workers you need, at the
+same traffic.
 
-**Example.** 200 requests a second, each holding a worker for 48 ms. First turn the milliseconds
-into seconds: 48 ms is 0.048 s. Then multiply: 200 × 0.048 = 9.6. On average 9.6 workers are busy.
-If instead 10 requests a second each hold a worker for 2 s, that is 10 × 2 = 20 workers busy, a
-whole pool of 20, from only 10 requests a second.
+**Example.** The 10 hung calls a second of scenario 3, each held 2 s: 10 × 2 = 20 workers busy, a
+whole pool of 20, from only 10 requests a second. The 190 healthy calls a second, each held
+0.048 s: 190 × 0.048 = 9.1 workers. Nineteen times the traffic, under half the workers.
 
-**The precise version.** This is **Little's law**: workers in use = arrival rate × time each is
-held, true on average whenever requests leave as fast as they arrive. Read the other way round, it
-gives the most a pool can serve: workers ÷ time held. For 20 workers and 48 ms per request, that is
-20 ÷ 0.048 s = 416.7, about 417 requests a second. Engineers often write the product as **worker-seconds per
-second**: 9.6 worker-seconds of work arriving every second needs 9.6 workers.
+**The precise version.** This is **Little's law**: the average number in use = arrival rate × time
+each is held. It holds on average whenever requests leave as fast as they arrive. Read the other
+way round, it gives the most a pool can serve: workers ÷ time held. For 20 workers and 0.048 s per
+request, that is 20 ÷ 0.048 = 416.7, about 417 requests a second. In the bar chart's words: 9.6
+worker-seconds of waiting arriving every second needs 9.6 workers.
 
 ### A timeout
 
@@ -160,8 +298,8 @@ request on a dashboard, only a worker that quietly stops being available. A time
 into an error that the code can handle and the dashboards can count.
 
 **Example.** In Python, `requests.get(url, timeout=0.3)` raises an exception if Payments stays
-silent for 0.3 seconds. Orders catches it and tells the customer
-"payment is slow, please try again", and the worker is free for the next order.
+silent for 0.3 seconds. Orders catches it and tells the customer "payment is slow, please try
+again", and the worker is free for the next order.
 
 **The precise version.** Libraries put timeouts on individual waits inside a call: waiting to
 connect, waiting for the next piece of the answer, and so on. Most of them, as Part 2 shows, start
@@ -193,9 +331,8 @@ from service to service.
 **What it is.** The **99th percentile**, written **p99**, is the time within which 99 of every 100
 calls finish. The **p99.9** is the time within which 999 of every 1,000 finish.
 
-**Why it exists.** An average hides the slow few. The timeout must sit above nearly all healthy
-calls, slow ones included, or it will cut them off, so we need a number that describes the slow
-end.
+**Why it exists.** An average hides the slow few. Scenario 5 showed that the timeout must sit above
+nearly all healthy calls, slow ones included, so we need a number that describes the slow end.
 
 **Example.** Take 1,000 calls to Payments on a normal day and sort them from fastest to slowest.
 The average is 48 ms. The 990th call in the list took 160 ms, so 990 of the 1,000 took 160 ms or
@@ -224,10 +361,11 @@ the dependency changes. A timeout a little above the dependency's p99.9 on a goo
 
 Part 1 used one service, one dependency and round numbers. Real calls raise sharper questions.
 Your code calls a service with a 3-second timeout, and the call returns after 20 seconds, with the
-full answer and no error. We measured exactly that with Python's `urlopen(url, timeout=3)` and with
-Node's `http.get(url, { timeout: 3000 })`, and neither library has a bug. What does a timeout
-setting actually promise? When your code does give up, what is the server, and the database
-behind it, still doing? And why do so many libraries ship with a default of minutes, or none?
+full answer and no error. We measured exactly that with Python's `urlopen(url, timeout=3)`, with
+`requests`, and with Node's `http.get(url, { timeout: 3000 })`, and none of them has a bug. What
+does a timeout setting actually promise? When your code does give up, what is the server, and the
+database behind it, still doing? And why do so many libraries ship with a default of minutes, or
+none?
 
 The rest of the page answers those: which wait each kind of timeout covers, how to pick the number
 and check it against a pool, how a deadline travels between services, how far giving up reaches,
@@ -244,15 +382,12 @@ start of the call to its end. A server that trickles data a little at a time can
 alive for ever. That is the 20 seconds in the question above.
 
 Second, the number 5 is arbitrary. For a dependency that answers in 40 ms, a 5 s timeout lets a
-hung call hold a worker 5,000 ÷ 40 = 125 times longer than a normal call, and Part 1 showed what a
-handful of those do to a pool. For a report that always takes 8 s, a 5 s timeout fails every
-request.
+hung call hold a worker 5,000 ÷ 40 = 125 times longer than a normal call, and scenario 3 showed
+what a handful of those do to a pool. For a report that always takes 8 s, a 5 s timeout fails
+every request.
 
 Third, a timeout stops the caller from waiting; it does not stop the work. The server goes on
 computing, the database goes on running the query, and nobody reads the answer.
-
-**"Then set them long, to be safe."** A long timeout is safe for the dependency and dangerous for
-you: Part 1's 2-second limit still took the whole pool.
 
 Timeouts sit next to four ideas they are often confused with:
 
@@ -265,16 +400,25 @@ Timeouts sit next to four ideas they are often confused with:
 - **Load shedding** refuses work at the door when your own server is full, before it takes a
   worker.
 - How timeouts must shrink from the outermost service inward, and how retries at each hop
-  (each step from one service to the next) multiply, is on the [reverse proxy, load balancer and gateway page](/traffic/proxy-lb-gateway/#what-every-extra-hop-costs).
+  (each step from one service to the next) multiply, is on the
+  [reverse proxy, load balancer and gateway page](/traffic/proxy-lb-gateway/#what-every-extra-hop-costs).
 
-This page is about the single call: what to limit, by how much, and what happens after.
+One line to tell them apart: a timeout limits one wait, a retry tries again after a failure, a
+circuit breaker stops trying for a while, and load shedding says no before starting. This page is
+about the single call: what to limit, by how much, and what happens after.
 
 ## How it works, piece by piece
 
 ### Where a call waits
 
-Before we can say which timeout limits what, we need to see where an HTTP call actually waits. Four
-terms first, each in a sentence or two.
+**The picture.** Go back to the clerk's phone call to head office, and look at where the clerk
+waits during one call. First they dial and wait for someone to pick up. Then head office checks who
+is calling. Then the clerk explains the request, and head office has to listen to all of it. Then
+the clerk waits for head office to start answering. Then head office answers in sentences, with
+pauses between them. A different rule could cover each of those waits: "hang up if nobody picks up
+in 10 seconds", "hang up after 30 seconds of silence", "hang up at 10:15 whatever happens".
+
+An HTTP call has the same waits. Four terms first, so we can name them.
 
 A **TCP connection** is the two-way channel two programs open before any HTTP data moves; TCP is
 the protocol that makes sure the data arrives complete and in order. It sends data in small pieces
@@ -286,81 +430,169 @@ quickly: the operating system resends the first message, waiting longer each tim
 before it gave up. The [TCP vs UDP page](/networking/tcp-vs-udp/) has the details.
 
 A **TLS handshake** comes next for `https://` addresses: a few more messages in which the two sides
-agree on encryption keys, the secret numbers used to scramble and unscramble the data. It is a second wait before any HTTP data moves
-([TLS page](/networking/tls/)).
+agree on encryption keys, the secret numbers used to scramble and unscramble the data. It is a
+second wait before any HTTP data moves ([TLS page](/networking/tls/)).
 
 A **socket** is the program's handle on one connection: the object it reads from and writes to.
 Timeouts at the lowest level are set on a socket.
 
 A **byte** is the smallest piece of data a program sends or receives: 8 bits, enough to hold one
 character of plain English text, such as `a`. A 20-byte answer is an answer 20 characters long.
-Answers arrive as a stream of bytes, often in several pieces called **chunks**, and the wait for the
-next chunk is one of the waits below.
+Answers arrive as a stream of bytes, often in several pieces called **chunks**.
 
-With those, here are the waits inside one call, and the timeout that covers each. Libraries name
-them differently, but these exist almost everywhere:
+With those, here is the phone call mapped onto an HTTP call, with the timeout that covers each
+wait. Libraries name them differently, but these exist almost everywhere:
 
-- **Connect timeout**: how long to wait for the TCP handshake to finish. A machine that does not
-  answer at all fails here. `requests` applies it to each address of the server in turn, so a name
-  with an IPv4 and an IPv6 address (the old and new forms of internet address) can take twice as
-  long.
-- **TLS handshake timeout**: the same, for the encryption handshake. AWS's SDKs, the client
-  libraries Amazon publishes for calling its cloud services, set it separately, to the same value as
-  connect.
-- **Read timeout**, also called socket timeout or idle timeout: how long to wait for the *next*
-  bytes. It starts again every time data arrives. In 99.9% of calls, the `requests` documentation
-  notes, that wait is the one before the first byte, which is why it is mistaken for a limit on the
-  whole response.
-- **Write timeout**: how long sending may block, which matters when uploading to a server that
-  reads slowly.
-- **Total timeout**, or **deadline**: a limit on the whole call, from the start to the last byte of
-  the answer. Go's `http.Client.Timeout` is one; most other clients do not have one built in.
+| On the phone | In an HTTP call | The timeout that covers it | Starts again when data arrives? |
+|---|---|---|---|
+| Dialling, waiting for someone to pick up | The TCP handshake | **Connect timeout** | no |
+| Head office checking who is calling | The TLS handshake | **TLS handshake timeout** (often part of connect) | no |
+| Explaining the request while they listen | Sending the request | **Write timeout** | yes, each time sending moves on |
+| Waiting for them to start answering, then the pauses between sentences | Waiting for the next bytes of the answer | **Read timeout**, also called socket or idle timeout | yes |
+| "Hang up at 10:15, whatever happens" | The whole call, start to last byte | **Total timeout**, or **deadline** | no |
 
-Why are read timeouts built this way? Because it is what the operating system offers. Python's
-`socket.settimeout()` puts a limit on each socket operation that waits (a **blocking** operation),
-one read at a time. A library
-that wants a limit on the whole call has to subtract the time already spent before every read. Most
-do not.
+Three of these deserve a word more:
 
-The figure shows what that means for the server in the question above, which answers at once and
-then sends its 20-byte answer one byte a second.
+- The **connect timeout** is what fails when a machine does not answer at all. `requests` applies
+  it to each address of the server in turn, so a name with an IPv4 and an IPv6 address (the old and
+  new forms of internet address) can take twice as long.
+- The **read timeout** covers every wait for the *next* bytes. In 99.9% of calls, the `requests`
+  documentation notes, that wait is the one before the first byte, which is why it is mistaken for
+  a limit on the whole response.
+- The **total timeout** is the only one that limits the call as a whole. Go's `http.Client.Timeout`
+  is one; most other clients do not have one built in.
+
+**One small call, step by step.** Here is a healthy call from Orders to Payments inside one data
+centre, with illustrative times:
+
+| Time | What happens | Wait that ends |
+|---|---|---|
+| 0 ms | Orders asks to open a connection to Payments | — |
+| 1 ms | The TCP handshake is done | connect |
+| 3 ms | The TLS handshake is done | TLS handshake |
+| 4 ms | The whole request has been sent | write |
+| 44 ms | The first bytes of the answer arrive | the first read |
+| 48 ms | The last bytes arrive; the call is over | the last read |
+
+Now give the call three limits: connect 1 s, read 3 s, and a total of 3 s. Then break Payments in
+three different ways, one at a time:
+
+| What goes wrong | Which limit fires | When |
+|---|---|---|
+| The Payments machine is switched off and never answers the handshake | connect | at 1 s |
+| Payments accepts the connection, then never sends a byte | read (and total) | at 3 s |
+| Payments answers at once, then sends a 20-byte answer one byte a second | total only | at 3 s; with no total, the call ends at 20 s |
+
+The third row is the surprise from Part 1, and it is worth slowing down for. Here is the state of
+the two clocks as the bytes arrive:
+
+| Time | What arrives | Read timeout clock: silence so far | Total clock: time since the start |
+|---|---|---|---|
+| 0 s | The start of the answer | 0 s | 0 s |
+| 1 s | Byte 1 | reached 1 s, back to 0 | 1 s |
+| 2 s | Byte 2 | reached 1 s, back to 0 | 2 s |
+| 3 s | Byte 3 | reached 1 s, back to 0 | 3 s: a 3-second total fires here |
+| … | one byte every second | the same every second | still counting |
+| 20 s | Byte 20; the call ends with no error | reached 1 s, back to 0 | 20 s |
+
+What to notice: the read timeout clock never passes 1 second, so a 3-second read timeout never
+fires. Any server that sends at least one byte every 2.9 seconds keeps it quiet for ever. The total
+clock only ever goes up.
+
+The figure draws the same call against both settings.
 
 <Figure caption="A read timeout starts again every time a byte arrives. When the server sends one byte a second, every silence is 1 second long, so a 3-second read timeout never fires and the call ends at 20 seconds. A 3-second deadline counts from the start of the call and stops it at 3 seconds.">
   <Overview />
 </Figure>
 
-Twenty bytes at one a second take 20 × 1 = 20 seconds. The read timeout only ever sees a 1-second
-silence, which is under its 3 seconds, so it never fires. Any server that sends at least one byte
-every 2.9 seconds keeps it quiet for ever. The examples on this page run that server and print:
+Why are read timeouts built this way? Because it is what the operating system offers. Python's
+`socket.settimeout()` puts a limit on each socket operation that waits (a **blocking** operation),
+one read at a time. A library that wants a limit on the whole call has to subtract the time already
+spent before every read. Most do not.
 
-```text
-1. A server that sends 20 bytes, one every 1 s. Client timeout: 3 s
-   [ 20.0s] urlopen(timeout=3): got 20 bytes, no error
-   [  3.0s] fetch_with_deadline(3 s): gave up at the deadline (timed out)
+**The settings you already use.** Most Python code calls services with `requests`, and much Node
+code with the built-in `http` module. Here is what their timeout settings mean, run against two
+small test servers: one that stays silent for 6 seconds, and the one-byte-a-second server above.
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="requests_timeouts.py (excerpt)"
+# runnable version: examples/timeouts/python/requests_timeouts.py
+import requests  # the most used HTTP client in Python: pip install requests
+
+# timeout=(connect, read), in seconds
+resp = requests.get(url, timeout=(1.05, 3))
+
+# requests.get(url, timeout=(1.05, 3))
+#    [  3.0s] a server silent for 6 s: ReadTimeout
+#    [ 20.0s] a server sending 20 bytes, one a second: got 20 bytes, no error
 ```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="http-get-timeout.mjs (excerpt)"
+// runnable version: examples/timeouts/js/http-get-timeout.mjs
+import http from 'node:http';
 
-The first line is Python's standard `urlopen` with `timeout=3`: 20 seconds, no error. The second is
-our own function, shown in "Build it yourself", that keeps a deadline: it gave up at 3 seconds.
+// timeout: ms of silence on the socket before the 'timeout' event fires
+const req = http.get(url, { timeout: 3000 }, onResponse);
+req.on('timeout', () => req.destroy(new Error('read timeout'))); // without this line, nothing stops
 
-Node.js is the same. Its `http.get` with `{ timeout: 3000 }` also returned after 20.0 s. Node's
-documentation is explicit about why: the `'timeout'` event "only notifies that the socket has been
-idle. The request must be destroyed manually." In other words, the option tells your code that 3
-seconds of silence passed, and leaves stopping the call to you. We made a server stay silent for
-6 s, and a request whose `'timeout'` handler only logged a message, as many do, got the event at
-3.0 s and its answer at 6.0 s.
+// http.get(url, { timeout: 3000 }) with a handler that destroys the request
+//    [  3.0s] a server silent for 6 s: read timeout
+//    [ 20.0s] a server sending 20 bytes, one a second: got 20 bytes, no error
+```
+  </TabItem>
+</Tabs>
 
-`fetch()` in Node has no overall timeout either: its defaults wait up to 300 s for the headers and
+Read the settings line by line:
+
+| Setting | What it limits | What it does not limit |
+|---|---|---|
+| `timeout=(1.05, 3)`, first number | The TCP handshake, per address: 1.05 s | anything after connecting |
+| `timeout=(1.05, 3)`, second number | Each silence while waiting for the answer: 3 s | the whole call: the trickle took 20 s |
+| `timeout=3` (one number) | Both of the above, 3 s each | the whole call |
+| Node `{ timeout: 3000 }` | Fires an event after 3 s of silence on the socket | anything at all, unless your handler destroys the request |
+
+Both clients stopped the silent server at 3.0 s and let the trickling one run to 20.0 s. Why
+1.05 rather than 1? The AWS section below explains why connect timeouts a little past a whole
+number of seconds are common.
+
+The Node row needs a warning. Node's documentation is explicit: the `'timeout'` event "only
+notifies that the socket has been idle. The request must be destroyed manually." In other words,
+the option tells your code that 3 seconds of silence passed, and leaves stopping the call to you.
+We made a server stay silent for 6 s, and a request whose `'timeout'` handler only logged a
+message, as many do, got the event at 3.0 s and its answer at 6.0 s.
+
+`fetch()` in Node has no overall limit either: its defaults wait up to 300 s for the headers and
 then up to 300 s between chunks of the body. What does limit the whole call is an **abort signal**,
 an object you pass to `fetch` that can tell it to stop. `fetch(url, { signal:
-AbortSignal.timeout(3000) })` creates a signal that fires after 3,000 ms, and it stopped the call
-at 3.0 s, in the middle of reading the body.
+AbortSignal.timeout(3000) })` creates a signal that fires after 3,000 ms, and it stopped the
+trickling call at 3.0 s, in the middle of reading the body.
 
 **Proxies behave like clients.** A **proxy** is a server that sits between a client and a service
 and passes requests through; nginx and Envoy are two widely used ones, and Cloudflare runs a large
 network of them in front of other companies' websites. Each proxy waits on the service behind it,
-so each has its own timeouts. nginx's `proxy_read_timeout` applies between two reads, like a
-client's read timeout. Envoy's route timeout covers the whole response, but starts only once the
-full request has been received.
+so each has its own timeouts. A typical nginx block in front of Payments looks like this:
+
+```nginx title="nginx.conf (excerpt)"
+location /pay/ {
+    proxy_pass            http://payments;
+    proxy_connect_timeout 1s;
+    proxy_send_timeout    5s;
+    proxy_read_timeout    3s;
+}
+```
+
+| Line | What it limits | Default |
+|---|---|---|
+| `proxy_pass http://payments;` | Not a limit: where nginx sends the request | — |
+| `proxy_connect_timeout 1s;` | Opening the connection to Payments | 60 s |
+| `proxy_send_timeout 5s;` | Each gap between two writes while sending the request to Payments | 60 s |
+| `proxy_read_timeout 3s;` | Each gap between two reads of Payments' answer, not the whole answer | 60 s |
+
+None of the three limits the whole response, so this nginx would also wait 20 seconds for the
+trickling server. Envoy's route timeout, by contrast, covers the whole response, but starts only
+once the full request has been received.
 
 Here are the defaults, as of November 2026, from each project's documentation. Read the right-hand
 column carefully: "timeout" alone never says which wait it covers.
@@ -379,9 +611,9 @@ column carefully: "timeout" alone never says which wait it covers.
 | AWS SDKs (Amazon's client libraries), connect | 3.1 s (1.1 s in-region) | the TCP and TLS handshakes |
 | PostgreSQL `statement_timeout` | none | each SQL statement, on the database server |
 
-Two things stand out. The defaults that exist are minutes, not milliseconds: 300 s is 5 minutes,
-125 s is a little over 2. And the right-hand column is not one thing: some limit a whole call, some
-limit one wait inside it.
+What to notice: the defaults that exist are minutes, not milliseconds (300 s is 5 minutes, 125 s is
+a little over 2), and the right-hand column is not one thing: some limit a whole call, some limit
+one wait inside it.
 
 :::caution[A slow trickle is not exotic]
 A response trickles when the server sends its answer bit by bit as it computes it, when a proxy
@@ -390,25 +622,16 @@ TCP resends them one by one. In each case the read timeout keeps starting again,
 deadline puts a limit on the total.
 :::
 
+One line to remember each: the connect timeout asks "is anyone there?", the read timeout asks "how
+long may one silence last?", and the total timeout asks "how long may the whole call take?". Only
+the last one answers the question most people think they set.
+
 ### Choosing the number
 
-Part 1 worked out, for Orders, how many workers hanging calls take for each timeout. The figure
-puts the three cases side by side as a budget of worker time: the pool of 20 workers supplies 20
-worker-seconds every second, and each bar is what the traffic asks for.
-
-<Figure caption="Worker-seconds needed every second at 200 requests a second, against the 20 that a pool of 20 workers has. With 5% of calls hanging and a 2-second timeout, the hung calls alone need 20, so the total of 29.1 is past what the pool has. With a 300 ms timeout they need 3, and the total of 12.1 fits.">
-  <WorkerTime />
-</Figure>
-
-The bottom two bars hold the same healthy traffic. Only the timeout changed, and it decided
-whether the service survived. When the pool is over budget, the queue in front of it fills and
-the service starts rejecting requests; most of those rejected requests were ones whose payment
-would have worked. That is how a partial failure of one dependency becomes a full outage of the
-service calling it.
-
-The arithmetic gives averages. The simulation runs the real thing with randomness: requests arrive
-at random moments, and healthy calls vary (most near 40 ms, the slowest 1 in 100 around 160 ms).
-Start with the defaults, then move the timeout down and watch the amber cells.
+Part 1 showed both edges with averages: 2 s was too long, 100 ms too short, 300 ms right. The
+simulation runs the same Orders service with randomness: requests arrive at random moments, and
+healthy calls vary (most near 40 ms, the slowest 1 in 100 around 160 ms). Start with the defaults,
+then move the timeout down and watch the amber cells.
 
 <BrownoutSim />
 
@@ -416,8 +639,8 @@ The sim shows both edges. Too long, and hung calls take the pool: at the default
 counters show about 70% of worker time going to calls that would never answer, and between a
 quarter and half of all requests rejected, depending on the moment. Too short, and the timeout cuts
 into healthy calls: at 100 ms, below the dependency's slow end, about 89 in 100 requests were
-answered instead of 95 in 100. With no hung calls at all, any timeout looks fine, which is why the
-number is so often wrong: it only matters on the bad day.
+answered instead of 95 in 100. With no hung calls at all, any timeout looks fine, as scenario 1
+said.
 
 So the number comes from two measurements, not from a habit:
 
@@ -429,13 +652,26 @@ So the number comes from two measurements, not from a habit:
    design needs a cache (a saved copy of a recent answer), a fallback answer, or a background job
    (work done later, outside the request, while the caller gets a quick reply) instead.
 
-Then check the result against the pool with Little's law from Part 1. Work out the average time a
-request holds a worker, counting the hanging share at the full timeout, and confirm that workers ÷
-that time stays above your peak traffic. For Orders on the bad day: 95 in 100 calls (a share of 0.95)
-hold a worker for 0.048 s, and 5 in 100 (a share of 0.05) hold it for 0.3 s. The average hold is 0.95 × 0.048 + 0.05 × 0.3 =
-0.0456 + 0.015 = 0.0606 s. The pool can then serve 20 ÷ 0.0606 ≈ 330 requests a second, above the
-200 that arrive. With the 2-second timeout the average hold would be 0.0456 + 0.05 × 2 = 0.1456 s,
-and the pool could serve only 20 ÷ 0.1456 ≈ 137 a second, below the 200 that arrive.
+Then check the result against the pool with Little's law. That needs the average time a request
+holds a worker on the bad day, and that needs one piece of school maths.
+
+**A refresher: the weighted average.** When the things you average come in different amounts, each
+value counts as much as its share. Example: 3 calls take 10 ms and 1 call takes 50 ms. The plain
+average of all four is (10 + 10 + 10 + 50) ÷ 4 = 80 ÷ 4 = 20 ms. The same in shares: 10 ms counts
+for 3 of 4 calls, a share of 0.75, and 50 ms for 1 of 4, a share of 0.25, so
+0.75 × 10 + 0.25 × 50 = 7.5 + 12.5 = 20 ms. Same answer; the shares version works with any traffic.
+
+Now Orders on the bad day, with a 300 ms timeout:
+
+1. 95 in 100 calls, a share of 0.95, hold a worker for 0.048 s: 0.95 × 0.048 = 0.0456 s.
+2. 5 in 100 calls, a share of 0.05, hang and hold a worker for the full 0.3 s: 0.05 × 0.3 = 0.015 s.
+3. Average hold: 0.0456 + 0.015 = 0.0606 s.
+4. The most the pool can serve: 20 workers ÷ 0.0606 s ≈ 330 requests a second, above the 200 that
+   arrive. It survives.
+
+The same steps with the 2-second timeout: the hung share holds 0.05 × 2 = 0.1 s, the average hold
+is 0.0456 + 0.1 = 0.1456 s, and the pool can serve only 20 ÷ 0.1456 ≈ 137 requests a second, below
+the 200 that arrive. It falls over, as scenario 3 found.
 
 Measure again after the dependency changes, because a timeout set from last year's latency is a
 guess.
@@ -446,26 +682,52 @@ A pool full of requests stuck on one slow dependency usually traces back to a ca
 or with the library's default of minutes, that nobody noticed while everything was fast.
 :::
 
+The sentence to remember: a little above the dependency's p99.9, within what the caller can
+afford, and checked against the pool.
+
 ### Deadlines: passing the budget along
 
-A request that enters your system with a 2-second budget may call three services,
-each of which calls a database. If each hop sets its own fixed
-timeout, they do not add up to anything: the innermost service may spend 1.5 s on work for a caller that gave up a second ago. The
-fix is to pass the budget itself, as Part 1's step 9 described. Doing that well needs two more
-ideas.
+**The picture.** A relay race against a stopwatch. The team has 2 minutes in total. When a runner
+takes the baton, the coach shouts how much of the 2 minutes is left: "1 minute 10 left!". The runner
+does not need to know the time of day, only what is left. A runner who hears "5 seconds left" with
+a 30-second leg ahead does not bother starting.
+
+| In the relay | Between services |
+|---|---|
+| The team's 2 minutes | The **budget** of the whole request: the time the first caller will wait |
+| A runner | A service |
+| Handing over the baton | One service calling the next |
+| "1 minute 10 left!" shouted at the handover | The time left, sent with the call in a header |
+| A runner who does not start with too little left | A service that fails fast with `504` instead of starting work it cannot finish |
+
+The picture breaks in one place: in a relay, a runner who has handed on the baton stops running. A
+service that calls the next one is still waiting for the answer, and its own clock is still
+running.
+
+**Why it matters.** A request that enters your system with a 2-second budget may call three
+services, each of which calls a database. If each hop sets its own fixed timeout, they do not add
+up to anything: the innermost service may spend 1.5 s on work for a caller that gave up a second
+ago. Passing the budget itself fixes that. Doing it well needs two more ideas, both about clocks.
 
 **Clocks disagree.** Every machine keeps its own clock, and a time-sync service (usually NTP, the
 Network Time Protocol) nudges it towards the true time every so often. Two machines' clocks are
 close, but never exactly equal, and the gap is sometimes far larger than anyone expected.
 
 So a deadline can travel in two forms. An **absolute deadline** is a clock time: "finish by
-13:00:02.000". It breaks when the two clocks disagree. Example: the caller's clock runs 500 ms
-ahead of the receiver's. A 2-second deadline set by the caller at what its clock calls 13:00:00.000
-reads "13:00:02.000". The receiver gets it at that same instant, when its own clock says
-12:59:59.500, and works out 13:00:02.000 − 12:59:59.500 = 2.5 s left: half a second more than the
-caller will actually wait. A **relative timeout** is the time
-left: "1,450 ms from now". The receiver turns it into a deadline on its own clock the moment the
-request arrives, and the two clocks never need to agree.
+13:00:02.000". A **relative timeout** is the time left: "1,450 ms from now". Run the same request
+through both, with the caller's clock 500 ms ahead of the receiver's:
+
+| | Absolute deadline | Relative timeout |
+|---|---|---|
+| The caller sends, at what its clock calls 13:00:00.000 | "finish by 13:00:02.000" | "2,000 ms from now" |
+| The receiver's clock at that instant | 12:59:59.500 | 12:59:59.500 |
+| Time left, as the receiver works it out | 13:00:02.000 − 12:59:59.500 = 2.5 s | 2,000 ms, counted on its own clock from now |
+| Time the caller will really wait | 2 s | 2 s |
+| Right? | no: half a second too generous | yes |
+
+What to notice: the relative form never compares two machines' clocks, so it cannot be wrong by
+their difference. The receiver turns it into a deadline on its own clock the moment the request
+arrives.
 
 **gRPC** works exactly this way. gRPC is a framework, first built at Google, for one service to call
 a function on another over the network. It converts a deadline into the time remaining before
@@ -517,21 +779,38 @@ working: a request that waited 400 ms for a worker has 400 ms less to spend. Mea
 monotonic clock. And keep a margin for the trip back, so the answer arrives before the caller's
 deadline rather than at it.
 
+A common confusion: passing a deadline does not mean every hop gets the full 2 seconds. It means
+every hop gets *what is left* of the same 2 seconds, which is less at each hop.
+
 gRPC passes the deadline of an incoming call on to the calls it makes automatically in Java and Go,
 and needs it switched on in C++. Everywhere else, the deadline is a value your code carries from
-function to function: a `context.Context` in Go (its standard object for carrying a deadline and a "stop"
-signal), an `AbortSignal` in JavaScript, an object like our
-`Deadline` in Python.
+function to function: a `context.Context` in Go (its standard object for carrying a deadline and a
+"stop" signal), an `AbortSignal` in JavaScript, an object like our `Deadline` in Python.
+
+The sentence to remember: send the time left, not the time of day, and measure it on a stopwatch.
 
 ### A timeout stops the waiting, not the work
 
-When a client gives up, it closes its connection or stops reading. The server is not told
-anything. It finds out, at best, when it tries to send the answer and there is nobody left to
-receive it.
+**The picture.** You order a dish at a restaurant, wait ten minutes, and leave without telling
+anyone. The kitchen does not know. A chef goes on cooking your dish on a stove that other orders
+need, and it ends up in the bin.
 
-We measured it with a handler (the server function that answers one kind of request) that needs
-2 s of work, done in ten steps of 200 ms each, called by a client with a 0.5-second deadline. The
-figure compares two versions of the handler.
+| At the restaurant | On a server |
+|---|---|
+| You leave without telling anyone | The client's timeout fires and it closes the connection |
+| The kitchen | The server |
+| The chef cooking your dish | A worker running the handler (the server function that answers one kind of request) |
+| The stove other orders need | The database: its locks and its CPU |
+| A waiter who checks your table is still taken before each course | A handler that checks the caller's deadline before each step |
+| Telling the kitchen "cancel my order" | A **cancel request**: a message asking the database to stop one query |
+
+**Why it matters.** When a client gives up, it closes its connection or stops reading. The server
+is not told anything. It finds out, at best, when it tries to send the answer and there is nobody
+left to receive it.
+
+Same input, two settings. We measured it with a handler that needs 2 s of work, done in ten steps
+of 200 ms each, called by a client with a 0.5-second deadline. The figure compares two versions of
+the handler.
 
 <Figure caption="Top: the handler ignores its caller and finishes its 2 s of work 1.5 s after the client left. Bottom: the client sends its remaining time in a header, and the handler checks it before each 200 ms step; at 0.4 s only about 0.1 s is left, less than a step, so it returns 504 and stops.">
   <Cancel />
@@ -560,13 +839,14 @@ on the layer:
 **Databases are where this hurts most.** Two terms first. A **transaction** is a group of SQL
 statements that succeed or fail together. A **lock** is a database's mark on a row that says "a
 transaction is changing this; others must wait". Locks exist so two transactions cannot change the
-same row at once and lose one change. For example, while transaction A updates order 42, transaction
-B's `UPDATE` of order 42 waits until A finishes. So a query that keeps running holds its locks and
-its CPU, and every transaction that needs those rows waits behind it.
+same row at once and lose one change. For example, while transaction A updates order 42,
+transaction B's `UPDATE` of order 42 waits until A finishes. So a query that keeps running holds
+its locks and its CPU, and every transaction that needs those rows waits behind it.
 
-We started an 8-second query on PostgreSQL 16, using `pg_sleep(8)`, a function that does nothing for
-8 seconds and stands in for a slow query. Then we stopped the client in three different ways, and
-checked whether the query was still running. `psql` is PostgreSQL's command-line client.
+We started an 8-second query on PostgreSQL 16, using `pg_sleep(8)`, a function that does nothing
+for 8 seconds and stands in for a slow query. Then we stopped the client in three different ways,
+each changing one thing, and checked whether the query was still running. `psql` is PostgreSQL's
+command-line client.
 
 ```text
 == 1. The client process dies 1 s into an 8 s query
@@ -582,8 +862,8 @@ checked whether the query was still running. `psql` is PostgreSQL's command-line
 Read it like this. In case 1, with default settings, the query ran to its end, 8 seconds, for a
 client that no longer existed. In case 2, the setting `client_connection_check_interval`, off by
 default, made the server check every 500 ms during the query whether the client was still there, so
-the query was gone within a second. In case 3, the client sent a **cancel request**, a separate
-message on a new connection that asks the server to stop one query, and the query stopped at once.
+the query was gone within a second. In case 3, the client sent a cancel request, a separate message
+on a new connection that asks the server to stop one query, and the query stopped at once.
 
 Whether your database driver sends a cancel request when its own timeout fires is worth checking in
 its documentation, because many only close the connection, which is case 1. The surest limit is the
@@ -591,13 +871,22 @@ server's own: at the start of the transaction, `SET LOCAL statement_timeout` to 
 the budget. `SET LOCAL` changes a setting only until the current transaction ends, so the next
 request on the same connection starts clean.
 
+The confusion to drop: "the client timed out" does not mean "the server stopped". It means only
+that the client stopped listening. The sentence to remember: a timeout ends the waiting; only a
+deadline the server checks, or a cancel it receives, ends the work.
+
 ### Server-side timeouts: protecting the server from its callers
+
+**The picture.** A customer at the bank counter who says one word a minute. They are not doing
+anything wrong that the clerk can point to, but the clerk cannot serve anyone else until they
+finish. Twenty such customers and the branch is closed.
 
 Everything so far protects a caller. A server needs limits of its own, because some callers are slow
 on purpose or by accident. A client that sends its request headers one byte every few seconds holds
-a connection, and the server's memory for reading it, for as long as the server lets it. Thousands of
-such clients, an attack known as **Slowloris**, can exhaust a server with very little traffic. The
-defence is a limit on how long receiving a request may take:
+a connection, and the server's memory for reading it, for as long as the server lets it. Thousands
+of such clients, an attack known as **Slowloris**, can exhaust a server with very little traffic.
+The defence is a limit on how long receiving a request may take: the same kinds of limit as on the
+client side, now pointed at the caller.
 
 | Layer | Setting | Default (as of November 2026) |
 |---|---|---|
@@ -623,8 +912,9 @@ server, since a schema migration (a script that changes the structure of the tab
 request need very different limits.
 
 One more server-side limit is the **keep-alive timeout**: how long an open connection may sit idle,
-waiting for the next request, before the server closes it. Why the load balancer in front (the proxy that
-spreads requests over several servers) must close first is covered on the [proxy page](/traffic/proxy-lb-gateway/#what-every-extra-hop-costs).
+waiting for the next request, before the server closes it. Why the load balancer in front (the
+proxy that spreads requests over several servers) must close first is covered on the
+[proxy page](/traffic/proxy-lb-gateway/#what-every-extra-hop-costs).
 
 ## Choosing between them
 
@@ -645,11 +935,11 @@ limits, and every database role used by request handlers gets `statement_timeout
 
 ## Build it yourself
 
-The naive version is the question from "Going deeper": `urllib.request.urlopen(url, timeout=3)` or
-`http.get(url, { timeout: 3000 })`, both of which limit silence, not the call. The correct version
-limits the whole call with a deadline. In Python that means shrinking the socket's timeout to the
-time remaining before every read. In JavaScript it means an `AbortSignal`, combined with the
-caller's own signal so that either one can end the call.
+The naive version is the settings from "Where a call waits": `requests.get(url, timeout=3)`,
+`urlopen(url, timeout=3)` or `http.get(url, { timeout: 3000 })`, all of which limit silence, not
+the call. The correct version limits the whole call with a deadline. In Python that means shrinking
+the socket's timeout to the time remaining before every read. In JavaScript it means an
+`AbortSignal`, combined with the caller's own signal so that either one can end the call.
 
 <Tabs syncKey="lang">
   <TabItem label="Python">
@@ -785,12 +1075,13 @@ Both files start their own small servers and print the same results:
    [  0.4s] client: /report-deadline: the server stopped: it would not finish in time
 ```
 
-Case 2 of the output is the Cancel figure above, measured: the handler that ignored its caller
-finished at 2.0 s and had nobody to answer; the one that read the header stopped at 0.4 s.
+Case 1 is the trickle table from "Where a call waits": the plain timeout waited 20 s, the deadline
+3 s. Case 2 is the Cancel figure, measured: the handler that ignored its caller finished at 2.0 s
+and had nobody to answer; the one that read the header stopped at 0.4 s.
 
-The JavaScript version also runs the Node-specific cases from earlier on this page: `http.get` with
-the `timeout` option against the trickling and the silent server, and `fetch()` with no options. The
-PostgreSQL measurements come from
+The JavaScript file also runs the Node-specific cases from earlier on this page: `http.get` with
+the `timeout` option and a handler that only logs, against the trickling and the silent server, and
+`fetch()` with no options. The PostgreSQL measurements come from
 [`examples/timeouts/postgres/run.sh`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/timeouts/postgres),
 which starts a throwaway database and takes about 40 seconds.
 
@@ -804,13 +1095,16 @@ The gRPC documentation's own warning is about the default: no deadline at all, s
 **Envoy** separates the same limits this page separates
 ([Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/faq/configuration/timeouts)):
 
-- the route `timeout` (15 s by default) covers the whole response, but starts only when the full
-  request has arrived, so it does not apply to uploads that stream in slowly;
-- `per_try_timeout` limits each retry within that route timeout;
-- `per_try_idle_timeout` limits the gaps between bytes within one try;
-- `stream_idle_timeout` (5 minutes by default) closes streams with no activity at all.
+| Envoy setting | What it limits | This page's name for it |
+|---|---|---|
+| route `timeout` (15 s by default) | the whole response, starting once the full request has arrived | total |
+| `per_try_timeout` | each attempt, when Envoy retries, within the route timeout | a limit per attempt inside one deadline |
+| `per_try_idle_timeout` | the gaps between bytes within one attempt | read |
+| `stream_idle_timeout` (5 minutes by default) | a stream with no activity at all | idle |
 
-It also tells each service behind it how long it will wait, in `x-envoy-expected-rq-timeout-ms`.
+Because the route timeout starts only when the full request has arrived, it does not apply to
+uploads that stream in slowly. Envoy also tells each service behind it how long it will wait, in
+`x-envoy-expected-rq-timeout-ms`.
 
 **AWS's SDKs** choose connect timeouts by where you call from. With "smart configuration defaults",
 the connect and TLS handshake timeouts are 3.1 s in `standard` mode, 1.1 s in `in-region` mode
@@ -821,6 +1115,7 @@ values marked subject to change). Why such odd numbers? When a handshake message
 Linux resends it after 1 s, and again 2 s later, at 3 s from the start. A timeout of 1.1 s or 3.1 s
 sits a little past one of those resends, so a single lost message does not fail the connect. The
 `requests` documentation gives the same advice: a connect timeout a little over a multiple of 3.
+That is also why our `requests` example used 1.05 s rather than 1.
 
 **Cloudflare** waits 125 s by default for your server to start answering before it returns error
 524 to the visitor, and 30 s for sending to your server, which cannot be changed. Enterprise
@@ -842,9 +1137,9 @@ the requests did not fail; they did not finish. When the download completed, all
 at once and sent 1.5 million requests a second to Canva's API gateway (the front door all API calls
 pass through), three times its usual peak, and canva.com was down for about 50 minutes
 ([Canva, 2024](https://www.canva.dev/blog/engineering/canva-incident-report-api-gateway-outage/)).
-Canva's fixes included timeouts on downloads of files like that one and using "did the page finish loading" as a
-canary signal. The lesson: alert on latency and on requests in progress, not only on error rates,
-and give every wait a limit so that a hang becomes an error the alerts can see.
+Canva's fixes included timeouts on downloads of files like that one and using "did the page finish
+loading" as a canary signal. The lesson: alert on latency and on requests in progress, not only on
+error rates, and give every wait a limit so that a hang becomes an error the alerts can see.
 :::
 
 :::caution[A timeout handler that only logs]
@@ -926,11 +1221,11 @@ a total timeout.
 <summary>2. A service has 50 workers and handles 400 requests a second. Each request calls a dependency that takes 30 ms. One day 2% of calls hang. With a 5 s timeout, what happens? What timeout would keep the service up?</summary>
 
 Hanging calls: 2% of 400 is 400 × 2 ÷ 100 = 8 a second. Healthy calls: 400 − 8 = 392 a second,
-each holding a worker for 30 ms, which is 0.03 s, so 392 × 0.03 = 11.76, about 11.8 workers. Hanging calls with a 5 s timeout:
-8 × 5 = 40 workers. Total: 11.8 + 40 = 51.8 workers wanted, more than the 50 there are, so the pool
-fills and requests are rejected. With a 1 s timeout the hanging calls need 8 × 1 = 8 workers, the
-total is 11.8 + 8 = 19.8, and the service stays up. The timeout must still sit above the
-dependency's p99.9 on a good day.
+each holding a worker for 30 ms, which is 0.03 s, so 392 × 0.03 = 11.76, about 11.8 workers.
+Hanging calls with a 5 s timeout: 8 × 5 = 40 workers. Total: 11.8 + 40 = 51.8 workers wanted, more
+than the 50 there are, so the pool fills and requests are rejected. With a 1 s timeout the hanging
+calls need 8 × 1 = 8 workers, the total is 11.8 + 8 = 19.8, and the service stays up. The timeout
+must still sit above the dependency's p99.9 on a good day.
 
 </details>
 
@@ -946,10 +1241,10 @@ B's capacity on an answer nobody will read.
 <details>
 <summary>4. Why does gRPC send the time remaining instead of the deadline as a timestamp?</summary>
 
-Because the two machines' clocks may disagree. If the caller's clock runs 500 ms
-ahead, the deadline it sends is 500 ms too late by the receiver's clock, so the receiver thinks it
-has 500 ms more than the caller will give it. Time remaining, turned into a deadline on the receiver's own clock,
-does not depend on the two clocks agreeing.
+Because the two machines' clocks may disagree. If the caller's clock runs 500 ms ahead, the
+deadline it sends is 500 ms too late by the receiver's clock, so the receiver thinks it has 500 ms
+more than the caller will give it. Time remaining, turned into a deadline on the receiver's own
+clock, does not depend on the two clocks agreeing.
 
 </details>
 
@@ -978,6 +1273,9 @@ database role, check whether the driver sends a cancel request on timeout, and c
   `statement_timeout`, `lock_timeout` or a cancel request in the database.
 - Servers need their own limits on slow clients: header, body and request timeouts.
 
+The one sentence to remember: a timeout decides how much a broken call may cost you, so make the
+cost small, make it cover the whole call, and tell the next service how much time is left.
+
 ## Where to go next
 
 <NextTopics items={[
@@ -992,14 +1290,14 @@ database role, check whether the driver sends a cancel request on timeout, and c
 
 **Specs and official docs**
 
-- [Requests: timeouts](https://requests.readthedocs.io/en/latest/user/advanced/#timeouts) (living docs, checked November 2026) — connect and read timeouts, and why neither is wall clock.
+- [Requests: timeouts](https://requests.readthedocs.io/en/latest/user/advanced/#timeouts) (living docs, checked November 2026) — connect and read timeouts, the `(connect, read)` tuple, and why neither is wall clock.
 - [HTTPX: timeouts](https://www.python-httpx.org/advanced/timeouts/) (living docs, checked November 2026) — a client with timeouts on by default.
 - [Node.js: http](https://nodejs.org/api/http.html) and [AbortSignal](https://nodejs.org/api/globals.html#class-abortsignal) (living docs, checked November 2026) — the `'timeout'` event, server receive limits, `AbortSignal.timeout` and `AbortSignal.any`.
 - [undici: Client options](https://undici.nodejs.org/#/docs/api/Client) (living docs, checked November 2026) — `headersTimeout` and `bodyTimeout` behind Node's `fetch`.
 - [Go: net/http Client and Server](https://pkg.go.dev/net/http) (living docs, checked November 2026) — `Client.Timeout` and the server's read and write timeouts.
 - [gRPC: deadlines](https://grpc.io/docs/guides/deadlines/) and [cancellation](https://grpc.io/docs/guides/cancellation/) (living docs, checked November 2026) — deadlines on client and server, passing them on, clock differences.
 - [Envoy: how do I configure timeouts?](https://www.envoyproxy.io/docs/envoy/latest/faq/configuration/timeouts) (living docs, checked November 2026) — route, per-try, idle and stream timeouts and their defaults.
-- [nginx: proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) and [core module](https://nginx.org/en/docs/http/ngx_http_core_module.html) (living docs, checked November 2026) — read and send timeouts between operations.
+- [nginx: proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) and [core module](https://nginx.org/en/docs/http/ngx_http_core_module.html) (living docs, checked December 2026) — `proxy_connect_timeout`, `proxy_send_timeout`, `proxy_read_timeout` and the client timeouts, with their 60 s defaults.
 - [PostgreSQL: client connection defaults](https://www.postgresql.org/docs/current/runtime-config-client.html) and [connection settings](https://www.postgresql.org/docs/current/runtime-config-connection.html) (living docs, checked November 2026) — statement, lock, idle and transaction timeouts, and `client_connection_check_interval`.
 - [AWS SDKs: smart configuration defaults](https://docs.aws.amazon.com/sdkref/latest/guide/feature-smart-config-defaults.html) (living docs, checked November 2026) — connect and TLS timeouts by defaults mode.
 - [Cloudflare: error 524](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-524/) (living docs, checked November 2026) — the proxy read and write timeouts to an origin server.
