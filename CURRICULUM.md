@@ -150,7 +150,8 @@ function-calling-and-tools → eval-driven-development
 | 2 | Retries, exponential backoff and jitter | retries-and-backoff | 11, 12 | published (2026-11-06) |
 | 3 | Circuit breakers | circuit-breakers | 13 | published (2026-12-01) |
 | 4 | Bulkheads | bulkheads | new | planned |
-| 5 | Rate limiting | rate-limiting | 2 | published (2026-10-17) |
+| 5 | Rate limiting | rate-limiting | 2 | published (2026-12-01) |
+| 5 | Rate limiting algorithms | rate-limiting-algorithms | new | published (2026-12-01) |
 | 6 | Load shedding | load-shedding | new | planned |
 | 7 | Graceful degradation | graceful-degradation | new | planned |
 | 8 | Health checks, liveness and readiness probes | health-checks-and-probes | 74, 75 | planned |

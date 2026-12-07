@@ -19,11 +19,11 @@ import {
 type Mode = AlgorithmId | 'compare';
 
 const ALGORITHMS: { id: AlgorithmId; short: string }[] = [
-  { id: 'token-bucket', short: 'Token' },
-  { id: 'leaky-bucket', short: 'Leaky' },
   { id: 'fixed-window', short: 'Fixed' },
   { id: 'sliding-log', short: 'Log' },
   { id: 'sliding-counter', short: 'Counter' },
+  { id: 'leaky-bucket', short: 'Leaky' },
+  { id: 'token-bucket', short: 'Token' },
 ];
 
 /** What happened to the requests one limiter saw. Times are in seconds. */
@@ -55,8 +55,8 @@ const bucketParams = (capacityLabel: string, rateLabel: string, capacity: number
 
 /** `traffic` defaults to 0 where an empty window makes the boundary effect exact. */
 const windowParams = (traffic: number): ParamSpec[] => [
-  { name: 'limit', label: 'Limit per window', min: 2, max: 20, step: 1, value: 10 },
-  { name: 'window', label: 'Window', min: 2, max: 20, step: 1, value: 10, unit: 's' },
+  { name: 'limit', label: 'Limit per window', min: 2, max: 20, step: 1, value: 5 },
+  { name: 'window', label: 'Window', min: 2, max: 20, step: 1, value: 5, unit: 's' },
   { name: 'traffic', label: 'Background traffic', min: 0, max: 6, step: 0.1, value: traffic, unit: 'req/s' },
 ];
 
@@ -67,9 +67,9 @@ export const createRateLimiterModel: SimFactory = (config) => {
 
   const params: ParamSpec[] =
     mode === 'token-bucket'
-      ? bucketParams('Bucket size', 'Refill rate', 10)
+      ? bucketParams('Bucket size', 'Refill rate', 5)
       : mode === 'leaky-bucket'
-        ? bucketParams('Queue size', 'Leak rate', 8)
+        ? bucketParams('Bucket size', 'Leak rate', 5)
         : windowParams(mode === 'fixed-window' || isCompare ? 0 : 0.3);
 
   let rng: Rng;
@@ -242,7 +242,7 @@ export const createRateLimiterModel: SimFactory = (config) => {
     } else if (lim instanceof LeakyBucketQueue) {
       const waiting = lim.waiting(now);
       const shown = Math.min(lim.capacity, Math.ceil(waiting - 1e-9));
-      header(`${shown} of ${lim.capacity} waiting`, parent);
+      header(`${shown} of ${lim.capacity} in the bucket`, parent);
       const w = 128 / lim.capacity;
       for (let i = 0; i < lim.capacity; i++) {
         const filled = i >= lim.capacity - shown; // the queue drains from the right
@@ -311,7 +311,7 @@ export const createRateLimiterModel: SimFactory = (config) => {
       svg('rect', { x: xAt(now - window), y: 192, width: xAt(now) - xAt(now - window), height: 86, fill: token('--viz-flow-soft') }, live);
     }
     if (isWindow) boundaries(192, 278, live);
-    // Accepted marks stack up to 8 high, so a burst of 20 at a boundary shows as tall columns.
+    // Accepted marks stack up to 8 high, so a burst at a boundary shows as tall columns.
     timeline(tr, 238, 263, live, 5, 8, 3);
     drawMechanism(live);
     drawSprites(live);
@@ -413,10 +413,10 @@ export const createRateLimiterModel: SimFactory = (config) => {
 
     actions: [
       {
-        label: 'Send a burst of 20',
+        label: 'Send a burst of 8',
         run() {
-          schedule(Array.from({ length: 20 }, (_, i) => t + 1 + i * 15));
-          lastEvent = `${stamp(t)} a burst of 20 requests is on its way`;
+          schedule(Array.from({ length: 8 }, (_, i) => t + 1 + i * 15));
+          lastEvent = `${stamp(t)} a burst of 8 requests is on its way`;
         },
       },
       ...(isWindow
