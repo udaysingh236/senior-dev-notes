@@ -6,6 +6,7 @@ The code behind the snippets on the
 | File | What it shows |
 |---|---|
 | `python/payments.py`, `js/payments.mjs` | A `POST /payments` handler two ways over SQLite and a fake bank. `naive` checks for the key, charges, then records the key. `keyed` claims the key first in a transaction that also creates the payment, holds a lease, charges with a downstream key derived from the payment id, and finishes in an update fenced on the lease owner. Each runs three scenarios: a duplicate that arrives 0.1 s into a 0.3 s charge, a process that dies after the bank said yes, and a key reused with a different amount |
+| `SCHEMA` in `python/payments.py` | The `CREATE TABLE idempotency_keys` statement decoded column by column on the page |
 
 ## Run
 

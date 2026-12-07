@@ -239,3 +239,43 @@ in its database before charging, so a repeat finds it and gets either "still wor
 or the saved answer instead of a second charge. The claim can only be won by one try, and it
 expires if the server crashes, while the bank call carries its own key so asking again does not
 charge twice.
+
+## Reframe (2026-12-01, standing feedback 17-19)
+
+Reframed, not rewritten: no new facts or sources. What changed:
+
+- Picture first: a car-workshop job board (hook per booking number, job card, "back by" time,
+  mechanic's name, stage ticks, booking number on the parts order, invoice clipped, cards cleared
+  after a month), with a mapping table to the key row and where the picture breaks (two machines
+  in the same millisecond; a paused program does not know it is late). It replaces the cheque
+  picture and is different from the REST page's restaurant slip, which this page now links to
+  instead of re-teaching the basic scenarios.
+- All variants mapped first: "five designs, from the obvious to the safe" (check-then-act; claim
+  in one transaction; claim as lock; lease + fence; lease + recovery points + key for the bank),
+  then taught in that order, each section opening with the case that broke the previous design.
+- One setup for all scenarios (key 7f3a, 300 ms bank, retries after 0.5/1/2/4 s) with state tables
+  after each step: the race under design 1 and design 2; a crash run side by side through designs
+  3, 4 and 5.
+- Same input, different settings: client timeout 2 s vs 0.75 s; lease 1 s vs 5 s vs 10 s on a
+  crashed and a slow-but-alive first try; exact replay vs current state for one late repeat
+  (labelled illustrative); ack-then-commit vs commit-then-ack for one crash.
+- Confusions named: "the key does not reject a repeat, it returns the first answer"; "409 means
+  wait"; "the fence stops a double write, not a double call".
+- Neighbours moved last (Redis SET NX, body hash, idempotent by design, optimistic concurrency,
+  exactly-once) with a one-line way to remember each.
+- Real config decoded: the key table's CREATE TABLE (from examples/.../payments.py SCHEMA),
+  column by column, mapped to the picture and to the design that needs each column.
+- Consumer section now builds on the message queues page's inbox table instead of re-teaching it.
+- One sentence to remember after Part 1, designs 2 and 4, and at the end.
+- No split: 51 -> 61 min read (11,720 words + 148 code lines), under the 75-minute maximum.
+- Diagrams, sim and code unchanged; examples re-run on 2026-12-01 with identical output.
+
+## Fresher read (2026-12-01)
+
+Fixed during the read: "charged first, wrote the row afterwards" only fails in the slow-bank case
+(now said); design 2's race table commits the claim before the bank call, which is design 3's
+idea (now flagged as a forward reference); input A's crash timing relative to the bank answer was
+ambiguous (now stated for design 3 and design 4); "downstream key" in the sim's lane names is
+explained; the client's reason to retry after a crash (dropped connection) is stated.
+
+Open items: none.
