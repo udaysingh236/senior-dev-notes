@@ -196,3 +196,15 @@ per request" (kept in the step-through summary and the danger aside), and strict
 worked example.
 
 Open items: none.
+
+### Reviewer fixes (2026-12-01)
+
+Fixed the newbie reviewer's list: 42 KB sourced in the JOIN section; "same as queries" and a plain
+loader caveat in the choosing table; the 3.9 vs 4.5 ms run explained against the 5.0 ms page;
+FETCH_PEERS / automatic eager loading described the same way in both places; GitLab's 95th
+percentile explained; Sentry's "source span" cut; the laptop's 17 ms vs 10 ms of trips closed;
+pgbench parenthetical rewritten; "unit of work" replaced by a defined session; M defined in the
+Recap; neighbours moved to the end of "Choosing between them"; a library-picture table for the three
+costs; the ORM-call table moved after the JSON aggregate section; the duplicate one-line list, the
+"survives code review" paragraph, the N re-count and a few repeated real-systems lines cut.
+Open items: none.

@@ -150,7 +150,10 @@ took 112 ms. Of that, 101 trips × 1.06 ms = about 107 ms was waiting, so the da
 for all 101 queries was only 112 − 107 = about 5 ms. The batched page took 5.0 ms: 3 trips ×
 1.06 ms = 3.2 ms of waiting, and 5.0 − 3.2 = about 2 ms of work. That is 112 ÷ 5 = about 22 times
 faster, and every single query was as fast as before. On the laptop, where a trip measured 0.1 ms,
-the N+1 page took 17 ms and felt fine.
+the N+1 page took 17 ms and felt fine. Its trips account for 101 × 0.1 ms = about 10 ms, so the
+other 17 − 10 = about 7 ms was the work of the 101 queries. That is a little more than the 5 ms of
+work in the remote run, because on the laptop the app and the database share one machine's CPU and
+slow each other down a little. Either way, the work stayed a few milliseconds; only the trips grew.
 
 <Figure caption="The same page of 50 orders, asked for in two ways, with the database 1 ms away. One question per order means 101 trips to the database and back, made one after another: 112 ms. One question per kind of data means 3 trips: 5 ms.">
   <MentalModel />
@@ -234,13 +237,11 @@ far more data than most pages use. It turns into N+1 only inside a loop.
 **What it is.** **N** is the number of rows the first query returns, and the pattern is called
 **N+1** because the code then runs one more query for each of those rows.
 
-**Why it matters.** The number of queries, and so the number of round trips, grows with the data.
-That is why a test with 3 orders runs 7 queries and passes, and the same code with 200 orders in
-production runs 401.
+**Why it matters.** The number of queries, and so the number of round trips, grows with the data,
+as the table in situation 3 showed.
 
-**Example.** Situation 3 counted it: 2 queries per order plus 1, so 7 queries for 3 orders and 101
-for 50. If the page read only the customer, not the items, it would be 1 per order plus 1: 51
-queries for 50 orders.
+**Example.** Building on situation 3, change one thing: if the page showed only the customer, not
+the items, it would run 1 query per order plus 1, so 51 queries for 50 orders.
 
 **The precise version.** With k related tables read per row it is k × N + 1 queries. A relation of
 a relation multiplies: if each order also shows the product of each of its items, every item adds
@@ -310,15 +311,13 @@ is 101 × 5 ms = 505 ms of waiting, and the page took 523.7 ms, so about 523.7 �
 trips at 5 ms is 3 × 5 ms = 15 ms of waiting, and the page took 17.5 ms, so about 17.5 − 15 = 2.5 ms was work. The farther the database, the larger
 the gap: at 5 ms the N+1 page is about 30 times slower (523.7 ÷ 17.5 = 29.9).
 
-This is why N+1 survives code review and testing. Test data has three orders, not fifty. Each
-query takes a fraction of a millisecond on the server, so PostgreSQL's **slow query log**, which
-writes down every statement that runs longer than a threshold you set
-(`log_min_duration_statement`), never shows one. The cost appears only when the network is real
-and N is large, which describes production.
-
 So the page is slow, and the usual tools point nowhere. What do people try first?
 
 ## The obvious fix, and why it breaks
+
+**"Find the slow query."** PostgreSQL's **slow query log** writes down every statement that runs
+longer than a threshold you set (`log_min_duration_statement`). Here it stays empty: each of the
+101 queries takes a fraction of a millisecond on the server.
 
 **"Add an index."** An **index** is a lookup structure that lets the database find a row by a column
 without reading the whole table. But the 100 extra queries already use one: they look up
@@ -342,17 +341,6 @@ reasonable pool holds. The database still does all 100 pieces of work.
 **"Then JOIN everything into one query."** This is half right. A JOIN fixes the order-to-customer
 lookup well, but joining two lists multiplies rows, and a `LIMIT` on a JOIN quietly returns the
 wrong page. Both get their own section below.
-
-Three neighbours get confused with N+1. A **slow query** is one statement doing too much work, fixed
-by [indexing](/databases/database-indexing/) or rewriting it. **N+1 API calls** are the same shape
-over HTTP: one request per item to another service, with the same fix, a batch endpoint. And
-**over-fetching** is the opposite mistake: loading related rows the page never uses, which is what
-eager loading everything by default does. One line to remember each:
-
-- **Slow query**: one statement, too much work.
-- **N+1 queries**: many cheap statements, one per row.
-- **N+1 API calls**: the same, over HTTP.
-- **Over-fetching**: the cure taken too far, loading what nobody shows.
 
 Of the obvious fixes, only the JOIN cuts the number of trips, and it brings traps of its own. To
 find the fixes that work, start with where the extra queries come from.
@@ -399,8 +387,16 @@ is how the N+1 queries problem arises
 ### What each extra query costs
 
 So the number of queries grows with N. Before fixing it, it is worth knowing what each extra query
-actually costs, because the fixes differ in which of these costs they remove. Three costs grow with
-N. The first two hide on a laptop.
+actually costs, because the fixes differ in which of these costs they remove. Go back to the
+library: every extra slip costs three things.
+
+| In the library | Cost of one extra query |
+|---|---|
+| You stand at the counter waiting for the book | **Latency**: the request waits one more round trip |
+| The clerk reads and files one more slip | **Database CPU**: the server does fixed work for every statement |
+| You hold your reading-room seat the whole time, so nobody else can use it | **Connection time**: the request holds a database connection while it waits |
+
+All three grow with N. The first two hide on a laptop. Here they are one at a time.
 
 **Latency.** Latency is how long one request takes. Part 1 showed it is about one round trip per
 query. Plot it against the page size at a 1 ms round trip:
@@ -430,8 +426,9 @@ delay, we ran **pgbench**, PostgreSQL's own load-testing tool, with 8 clients ta
 database over a **Unix socket** (a connection between two programs on the same machine that never
 touches the network). The 4-core server completed 337 N+1 requests a second and 3,462 batched ones.
 That is 3,462 ÷ 337 = about 10 times as many batched requests on the same cores, so each N+1 request
-costs about ten times the CPU. (pgbench ran on the same machine and its CPU is in that number, which
-is also true of an app whose driver unpacks 101 results instead of 3.)
+costs about ten times the CPU. pgbench itself ran on the same machine, so the CPU it spent sending
+101 queries and reading 101 answers is counted too. That is fair: a real app's driver does the same
+extra work when it reads 101 results instead of 3.
 
 **Connection time.** This one needs a new idea first.
 
@@ -495,39 +492,7 @@ three queries as batching. Each bar is one request; the longer the bar, the long
 
 The top bar is striped because it is 101 trips laid end to end. The other bars fit in under 7 ms.
 The time is almost the same for every fix; what differs between them is the data they send back and
-the work they give the database, which the next sections measure.
-
-You rarely write these queries by hand. Your ORM writes them when you ask for eager loading, and
-each ORM call produces one of the fixes above. Here is what the common calls send:
-
-| You write | What the ORM sends | Which fix |
-|---|---|---|
-| Django `select_related("customer")` | one query: orders JOIN customers | JOIN |
-| Django `prefetch_related("items")` | one more query: items `WHERE order_id IN (...)` | batch by key |
-| SQLAlchemy `joinedload(Order.customer)` | the same query, with a JOIN added | JOIN |
-| SQLAlchemy `selectinload(Order.items)` | items `WHERE order_id IN (...)`, at most 500 keys per query | batch by key |
-| Rails `preload(:items)` | one more query with `IN` | batch by key |
-| Rails `eager_load(:items)` | the same query, with a JOIN added | JOIN |
-| Rails `includes(:items)` | `preload`, unless a condition mentions the items table; then `eager_load` | either |
-| Laravel `with('items')` | one more query with `IN` | batch by key |
-| Hibernate `@BatchSize` on a relation | lazy loads that collect many keys into one `IN` query | batch by key |
-| Prisma `include: { items: true }` | one query per table, merged in the app | batch by key |
-| Prisma `include` with `relationLoadStrategy: "join"` | one query that nests each order's items as JSON | JSON aggregate |
-
-Same page, two settings. In Django, the plain query `Order.objects.order_by("id")[:50]` with a loop
-that reads `order.customer` and `order.items.all()` runs 101 queries. Change that one line to
-`Order.objects.select_related("customer").prefetch_related("items").order_by("id")[:50]` and leave
-the loop alone:
-
-| | Without eager loading | With `select_related` and `prefetch_related` |
-|---|---|---|
-| Query for the orders | 1 | 1, now with the customers joined in |
-| Queries for the customers | 50, one per order | 0: they came with the orders |
-| Queries for the items | 50, one per order | 1, with all 50 order ids in `IN` |
-| Total | 101 | 2 |
-
-The loop did not change; the line that fetched the orders did. The next sections open each fix, in
-the order of the map.
+the work they give the database, which the next sections measure, one fix at a time.
 
 ### Batch by key: one query per relationship
 
@@ -625,7 +590,9 @@ customers and their items:
 | 18 | 560 | Ravi | E19 |
 
 Two orders became 5 rows, and every row repeats its order's and its customer's columns. In our test
-data every order has 5 items, so every order comes back as 5 rows. Join items and payments in the same query and
+data every order has 5 items, so every order comes back as 5 rows. For the page of 50, one JOIN of
+orders, customers and items returned 50 × 5 = 250 rows and 42 KB, against 19 KB for the three
+batched queries. Join items and payments in the same query and
 every item row is repeated once per payment: 5 items × 3 payments = 15 rows per order. That is a
 small **cartesian product**: every combination of two lists, the way 5 shirts and 3 trousers make
 15 outfits.
@@ -640,9 +607,10 @@ faded bar repeats data the query already sent.
 For the page of 50, the single JOIN with items and payments returned 50 orders × 15 rows = 750 rows,
 106 KB. The batched version of the same data, one query each for orders, items and payments,
 returned 50 orders + 250 items + 150 payments = 450 rows, 23 KB: about a fifth of the bytes
-(23 ÷ 106 = 0.22). On
-our fast test network the JOIN was still a little quicker (3.9 ms against 4.5 ms, one round trip
-against three), but the multiplication grows with each collection's size: orders with 20 items and
+(23 ÷ 106 = 0.22). At the same 1 ms round trip as before, the JOIN was still a little quicker
+(3.9 ms against 4.5 ms, one round trip against three). The 4.5 ms is not the 5.0 ms page from
+Part 1: it fetches payments instead of customers and comes from a separate run, and timings move by
+half a millisecond between runs. But the multiplication grows with each collection's size: orders with 20 items and
 10 payments would send 20 × 10 = 200 rows each.
 
 The second trap is pagination, and it is the one beginners most often get wrong: **`LIMIT` counts
@@ -713,6 +681,40 @@ requests a second against 3,462 batched, about a quarter fewer (3,462 − 2,558 
 
 The sentence to remember: **one query is not automatically less work than three; a JSON aggregate
 saves bytes and trips and spends database CPU.**
+
+### Which fix your ORM call gives you
+
+Batching, JOIN and JSON aggregates are now all on the table, and you rarely write any of them by
+hand. Your ORM writes them when you ask for eager loading, and each call produces one of them.
+Here is what the common calls send:
+
+| You write | What the ORM sends | Which fix |
+|---|---|---|
+| Django `select_related("customer")` | one query: orders JOIN customers | JOIN |
+| Django `prefetch_related("items")` | one more query: items `WHERE order_id IN (...)` | batch by key |
+| SQLAlchemy `joinedload(Order.customer)` | the same query, with a JOIN added | JOIN |
+| SQLAlchemy `selectinload(Order.items)` | items `WHERE order_id IN (...)`, at most 500 keys per query | batch by key |
+| Rails `preload(:items)` | one more query with `IN` | batch by key |
+| Rails `eager_load(:items)` | the same query, with a JOIN added | JOIN |
+| Rails `includes(:items)` | usually `preload`; `eager_load` if a condition refers to the items table | either |
+| Laravel `with('items')` | one more query with `IN` | batch by key |
+| Hibernate `@BatchSize` on a relation | lazy loads that collect many keys into one `IN` query | batch by key |
+| Prisma `include: { items: true }` | one query per table, merged in the app | batch by key |
+| Prisma `include` with `relationLoadStrategy: "join"` | one query that nests each order's items as JSON | JSON aggregate |
+
+Same page, two settings. In Django, the plain query `Order.objects.order_by("id")[:50]` with a loop
+that reads `order.customer` and `order.items.all()` runs 101 queries. Change that one line to
+`Order.objects.select_related("customer").prefetch_related("items").order_by("id")[:50]` and leave
+the loop alone:
+
+| | Without eager loading | With `select_related` and `prefetch_related` |
+|---|---|---|
+| Query for the orders | 1 | 1, now with the customers joined in |
+| Queries for the customers | 50, one per order | 0: they came with the orders |
+| Queries for the items | 50, one per order | 1, with all 50 order ids in `IN` |
+| Total | 101 | 2 |
+
+The loop did not change; the line that fetched the orders did.
 
 ### When there is no loop to fix: batching loaders
 
@@ -812,8 +814,9 @@ fetches the customers of every order that came from the same query, in one query
 keys (a column pointing at another table's row, like `customer_id`) and one-to-one fields, not
 reverse collections such as `customer.orders`. Laravel 12.8 (April 2025) added
 `Model::automaticallyEagerLoadRelationships()`, which does the same for Eloquent collections. Both
-turn N+1 into 2 queries (the list, then all its peers' related rows) without touching the loop, at
-the cost of loading for all peers whether the code needs them or not.
+turn N+1 into 2 queries (the list, then all its peers' related rows) without touching the loop.
+They load only the relations the code touches, but for every row in the list, even rows whose
+relation the code never reads.
 
 The sentence to remember: **a loader is a waiter with a notepad: it waits one tick so that many
 one-row lookups become one query.**
@@ -839,9 +842,7 @@ once.
 **What it is.** **Pipelining** sends many queries one after another without waiting for each
 answer, and reads the answers as they stream back.
 
-**Why it exists.** It removes the waiting between queries without changing the queries. Normally the
-client sends a query and waits for its result before sending the next. In pipeline mode the server
-receives them all, runs them in order, and sends the answers back in the same order.
+**Why it exists.** It removes the waiting between queries without changing the queries.
 
 **Example.** Our 101 queries pipelined took 6.8 ms at a 1 ms round trip and 10.7 ms at 5 ms, against
 112 ms and 524 ms one after another.
@@ -897,10 +898,10 @@ runs; "round trips" counts how many times the request waits for the network.
 | Fix | Queries for the page | Round trips | Data for 50 orders | Best for | Watch out for |
 |---|---|---|---|---|---|
 | None (lazy loading) | 2N + 1 | 2N + 1 | 33 KB | a page with one row | grows with N and with the network |
-| Batch with `IN` / `ANY` | 1 per relation | same | 19 KB | collections; the default | remove duplicate keys; chunk or use an array |
-| JOIN | 1 | 1 | 42 KB; 106 KB with two collections | many-to-one | rows multiply; `LIMIT` on the join |
+| Batch with `IN` / `ANY` | 1 per relation | same as queries | 19 KB | collections; the default | remove duplicate keys; chunk or use an array |
+| JOIN | 1 | 1 | 42 KB with customers and items; 106 KB adding payments | many-to-one | rows multiply; `LIMIT` on the join |
 | JSON aggregate | 1 | 1 | 14 KB | nested JSON APIs on PostgreSQL | server CPU; harder SQL |
-| Loader | 1 per relation per level | same | like `IN` | GraphQL, nested serializers | one per request; clear after writes |
+| Loader | 1 per relation per level | same as queries | like `IN` | GraphQL, nested serializers | create a new loader for each request; after a write, drop the changed keys from it |
 | Pipelining | 2N + 1 | 2 | 33 KB | code you cannot restructure | the database does all the work |
 
 How to choose: JOIN many-to-one relations, batch collections with `IN` or `ANY`, and use a loader
@@ -909,13 +910,16 @@ nested JSON anyway and the database has CPU to spare, and for pipelining only wh
 be merged. Whatever you pick, add the query-count test, because the fix is one new field away from
 coming undone.
 
-One line to remember each:
+Last, now that N+1 and its fixes are clear, its neighbours. Three of them get confused with it. A
+**slow query** is one statement doing too much work, fixed by [indexing](/databases/database-indexing/) or rewriting it. **N+1 API calls** are the same shape
+over HTTP: one request per item to another service, with the same fix, a batch endpoint. And
+**over-fetching** is the opposite mistake: loading related rows the page never uses, which is what
+eager loading everything by default does. One line to remember each:
 
-- **Batch by key**: one query per kind of data, rows matched back by key.
-- **JOIN**: for what there is one of; lists multiply rows.
-- **JSON aggregate**: one row per order, paid for in database CPU.
-- **Loader**: a waiter with a notepad, for code that never sees the list.
-- **Pipelining**: the same queries, without the waiting between them.
+- **Slow query**: one statement, too much work.
+- **N+1 queries**: many cheap statements, one per row.
+- **N+1 API calls**: the same, over HTTP.
+- **Over-fetching**: the cure taken too far, loading what nobody shows.
 
 ## Build it yourself
 
@@ -1170,39 +1174,34 @@ about 6 minutes.
 background jobs) at most 100 SQL queries (as of October 2026), and its test environment raises an
 error above that; since GitLab 17.2, switching the check off for an old endpoint requires setting a
 new, higher threshold rather than none
-([GitLab docs](https://docs.gitlab.com/development/database/query_count_limits/)). Its QueryRecorder
-tests take a control count, create three more records, and expect the same number of queries: the
-test fails if the count goes up, and also if it goes down.
+([GitLab docs](https://docs.gitlab.com/development/database/query_count_limits/)).
 
 In September 2026 GitLab started a triage of N+1 in its GraphQL API: a list of the worst cases,
 ranked from production logs. For each operation (one named GraphQL query that clients send) it
 compares the 90th and the 10th percentile of queries per request: the count that 90% of
 requests stay under against the count that only 10% stay under. An operation whose busiest requests
-run far more queries than its cheapest ones probably grows with its data. The top entries ran
-hundreds of queries per request at the 95th percentile, and one, `GetProjectIssues`, 1,980
+run far more queries than its cheapest ones probably grows with its data. The list also gives each
+operation's 95th percentile, the count 95% of requests stay under: for the top entries it was in
+the hundreds of queries per request, and for one, `GetProjectIssues`, 1,980
 ([GitLab epic, 2026](https://gitlab.com/groups/gitlab-org/-/epics/23614)).
 
-**Django 6.1** made the choice explicit with fetch modes: `FETCH_ONE` (the old behaviour),
-`FETCH_PEERS` (batch for all objects from the same query) and `FETCH_RAISE` (refuse), settable per
-query or as a model's default
-([Django 6.1 release notes](https://docs.djangoproject.com/en/6.1/releases/6.1/)). For collections,
-`prefetch_related` remains the tool.
+**Django 6.1** made the choice explicit with three fetch modes, settable per query or as a model's
+default: `FETCH_ONE` (the old lazy behaviour), `FETCH_PEERS` (the loader-like mode above) and
+`FETCH_RAISE` (refuse)
+([Django 6.1 release notes](https://docs.djangoproject.com/en/6.1/releases/6.1/)).
 
-**Rails** added `strict_loading` in 6.1, which raises `ActiveRecord::StrictLoadingViolationError` on
-a lazy load. It can be turned on per record, per association (Rails' word for a relation), per
-model or for the whole application. Its `:n_plus_one_only` mode raises only
-for lazy loads that would lead to N+1 queries, and `action_on_strict_loading_violation = :log`
-reports instead of failing
+**Rails** has had `strict_loading` since 6.1. It can be turned on per record, per association
+(Rails' word for a relation), per model or for the whole application, and
+`action_on_strict_loading_violation = :log` reports instead of failing
 ([Rails guides](https://guides.rubyonrails.org/active_record_querying.html#strict-loading)).
 
 **Sentry**, an APM and error-tracking service, detects N+1 from its spans. As of October 2026, its
 detector looks for database spans that run one after another without overlapping, with similar
-queries, together longer than 50 ms, usually more than five of them, after a "source" span. It
-groups issues by the parent span, the source span and the repeating query, which only works when
+queries, together longer than 50 ms, usually more than five of them. It groups issues by where in
+the request they happen and by the repeating query, which only works when
 queries are **parameterized** (values sent as bind parameters, so every lookup has the same SQL
 text)
 ([Sentry docs](https://docs.sentry.io/product/issues/issue-details/performance-issues/n-one-queries/)).
-A second detector finds N+1 API calls from browsers and mobile apps.
 
 ## Gotchas and war stories
 
@@ -1218,7 +1217,8 @@ or filter the loaded list in code.
 The reaction to one N+1 incident is often `includes` on every association, or a default that joins
 five tables. Now every page loads relations it never shows, and list endpoints send megabytes. Load
 what the page uses. Rails' `:n_plus_one_only` mode, Django's `FETCH_PEERS` and Laravel's automatic
-eager loading are attractive here because they load only what the code actually touches.
+eager loading are attractive here: they load only the relations the code touches, but for every
+row in the list.
 :::
 
 :::danger[A loader cache shared between requests leaks data]
@@ -1252,9 +1252,9 @@ fine. It is also the right default for a relation the page rarely touches, such 
 that opens on a click: eager loading it on every request costs every request.
 
 The ORM sometimes saves you. Before a lazy load of a many-to-one relation, SQLAlchemy checks its
-**identity map** (its record, for the current unit of work, of objects already loaded, by primary
-key), so 50 orders that
-share 3 customers run 3 lookups, not 50. Do not rely on that for collections, which always query.
+**identity map**: a record, kept for the current **session** (one batch of work with the database,
+usually one web request), of every object already loaded, by primary key. So 50 orders that share
+3 customers run 3 lookups, not 50. Do not rely on that for collections, which always query.
 
 JOINs and JSON aggregates move work to the database; batching moves some of it to the application.
 Which is better depends on which side has spare capacity, and the measurements on this page are one
@@ -1274,8 +1274,6 @@ authors, orders with items), and in debugging questions about slow endpoints.
 - **"A GraphQL query asks for users, their posts and each post's comments. How do you avoid
   N+1?"** A loader per relation, created per request: one query per relation per level of nesting,
   so three queries regardless of the number of users.
-- **"How do you stop it from coming back?"** Strict loading in tests, a test that compares query
-  counts for 10 and 100 rows, and queries per request as a production metric.
 
 Put a number on it once: "at a 1 ms round trip, 101 queries cost over 100 ms of waiting; 3 queries
 cost 3 ms".
@@ -1335,7 +1333,8 @@ Pipelining fixed the waiting, not the work.
 ## Recap
 
 - N+1 is one query for N rows plus one more per row; nesting multiplies it (customers, items and
-  each item's product: 1 + N + N + N × M, which is 351 for 50 orders of 5 items).
+  each item's product: 1 + N + N + N × M, where M is the number of items per order, which is 351 for
+50 orders of 5 items).
 - Cost ≈ queries × (round trip + per-query work). Measured: 101 queries took 17 ms with the database
   local and 112 ms at a 1 ms round trip; 3 batched queries took 1.4 ms and 5 ms.
 - It also costs database CPU (337 against 3,462 requests a second on the same 4 cores) and pool
