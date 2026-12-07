@@ -333,3 +333,64 @@ gets a quick 429 Too Many Requests with a Retry-After telling it when to come ba
 is that real APIs run on many servers, so the counter has to be shared, and then you have to
 handle the network trip, two servers reading the counter at the same moment, and the shared
 counter being down."
+
+## Reframe and split (2026-12-01, standing feedback 17-19)
+
+Owner's complaint: the token bucket was taught in depth in Part 1 before the reader knew what the
+algorithms were; the overview ("each algorithm is a different meaning of recently") came deep in
+Part 2; the order was token bucket, GCRA, leaky bucket, fixed window, sliding log, sliding counter;
+the leaky bucket was explained as "the token bucket upside down"; and the page was past 75 minutes
+of reading with everything on it.
+
+What changed:
+
+- **Split.** The algorithms moved to a sub-page, `rate-limiting-algorithms` (sidebar order 5.5).
+  The main page keeps the problem, Part 1 with the fixed window, a one-table map of all six
+  algorithms at the end of Part 1 (what each remembers, the most it lets through in one window's
+  time, reject or delay), a one-paragraph plain token bucket (Part 2's Lua script, cost limits and
+  client pacer build on it), and the production problems. Main page 66 → 56 min read; sub-page 42.
+- **Order on the sub-page:** fixed window → sliding log → sliding counter → leaky bucket (as a
+  queue, taught first, with the bucket-with-a-hole picture and a mapping table) → token bucket (as
+  the contrast: tokens saved while idle allow a burst) → the leaky bucket as a meter (named only
+  once both buckets are known: level + tokens = capacity) → nginx `limit_req` decoded → GCRA (a
+  clinic's "booked until" time).
+- **One small setup:** 5 requests per 5 seconds, buckets of 5 at 1 a second. Six scenarios that get
+  harder: slow (one every 2 s), a burst that fits (5 at once), a burst that overflows (8 at once),
+  the edge (5 at 4.9 s, 5 at 5.0 s), the edge then a pause (5 at 4.9 s, 5 at 7.5 s), overload (3 a
+  second for 20 s). Every algorithm gets state tables on these.
+- New diagram `LeakyBucket.astro`; `FixedWindow`, `SlidingCounter` and `TokenBucket` redrawn with
+  the small setup (the sliding counter diagram now shows its even-spread guess going wrong).
+- The rate limiter sim's defaults now match the setup (limit 5 per 5 s, buckets of 5 at 1 a
+  second, a burst of 8), and the compare mode lists the algorithms in teaching order.
+
+### New measurements (2026-12-07)
+
+- `compare.py` / `compare.mjs` rewritten for the six scenarios; both print identical output.
+  Scenario 3 (8 at once): every algorithm 5 yes, 3 no; leaky queue serves at 0, 1, 2, 3, 4 s.
+  Scenario 4 (edge): fixed window 10 yes; all others 5. Scenario 5: fixed 10, log 5, counter,
+  leaky, token and GCRA 7. Scenario 6 (overload): most in any 5 s is 5 for the windows and the
+  leaky queue, 9 for the token bucket and GCRA.
+- nginx 1.24.0, `rate=1r/s burst=4` vs `burst=4 nodelay`, same 8 requests at once: both 5 × 200 and
+  3 × 429; without `nodelay` the 200s arrive after 0, 1, 2, 3, 4 s, with `nodelay` all after 0 s.
+  With `nodelay`, one more request 0.5 s after the burst got 429, and one about 1.1 s after got 200
+  (the meter's level drains at the rate).
+
+### Fresher read (2026-12-07)
+
+Read both pages top to bottom as a final-year student. Found and fixed:
+
+- The opening question on the sub-page said "the fourth and fifth requests wait"; in fact four of
+  the five wait, the last for 4 s. Rewritten.
+- The leaky bucket's "one-second turn at the hole" was used in a table before it was said; now in
+  the mapping table.
+- GCRA's "booked until starts in the past, at 0 s at the latest" and the Retry-After sentence were
+  hard to parse; rewritten as plain steps.
+- The main page's map had a "Bursts" column that claimed only the token bucket and GCRA let a
+  burst through; every algorithm accepts a full limit at once. The column now says the most each
+  lets through in one window's time.
+- "the token bucket and GCRA in the examples disagreed: 19 against 20" referred to the old compare
+  script; the 1e-9 note now says what goes wrong without the tolerance.
+- "How to choose" promised a hard per-minute limit from the sliding counter, which scenario 5
+  shows it can overshoot; reworded.
+
+Open items: none.

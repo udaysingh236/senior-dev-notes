@@ -155,3 +155,56 @@ customer. Every query is a trip to the database and back, and the code waits for
 trips at 1 ms cost about 100 ms even though each query is tiny, which a laptop hides because its
 trips take a tenth of a millisecond. The fix is to batch: ask for all the related rows at once with
 WHERE id IN (...), so the page needs 3 queries whatever N is."
+
+## Reframe (2026-12-01, standing feedback 17-19)
+
+Reframed the page so each mechanism is taught tutor-style, without dropping depth:
+- Part 1 now opens with the library picture and a mapping table, then one setup (the orders page,
+  1 ms per trip, database work ignored) run through five situations with state tables: one order,
+  three orders, fifty orders, the same fifty on a laptop (laptop vs production side by side), and the
+  batched version. Measured numbers follow. Added "N+1 is not a slow query" as a named confusion,
+  "lazy loading is not a bug", and the sentence to remember.
+- Part 2: the index explanation moved into "The obvious fix"; one-line way to remember each
+  neighbour. "What each extra query costs" now comes before the fixes (why before how), with a
+  side-by-side pool table. New "The map: five ways out" lists every fix before any detail, in the
+  order taught, then decodes the common ORM calls (Django, SQLAlchemy, Rails, Laravel, Hibernate,
+  Prisma) into the fix each produces, and shows the same Django page with and without
+  `select_related`/`prefetch_related` (101 vs 2 queries).
+- Batch by key: a three-order state table for the hash-map step. JOIN: spreadsheet picture with
+  two-order result tables for many-to-one and one-to-many, the LIMIT trap named and shown on the
+  tiny table (LIMIT 2 returns one order; LIMIT 3 cuts an order in half) and side by side at 50.
+  JSON aggregate is its own section, opening with the same two orders as two rows.
+- Loaders: a waiter-with-a-notepad picture and mapping table before promises and the tick, and a
+  three-resolver state table before the 50-order step-through. Pipelining: reuses the library
+  picture (50 separate slips in one visit) with a mapping table; "neither batching nor parallel".
+- Every mechanism ends with a sentence to remember; "Choosing between them" ends with one line per
+  fix. Description rewritten as one plain sentence.
+- No new facts or sources: the ORM decode table comes from the docs already listed (Django
+  QuerySet reference, SQLAlchemy loading techniques, Rails guides, Laravel docs, Prisma blog).
+- Not split: about 62 min by the site's counter (was 51), under the 75-minute limit, and no part
+  stands alone without Part 1's setup.
+
+### Fresher read (2026-12-01)
+
+Read top to bottom as a final-year student. Fixed: "easy to follow" (banned word), the mental-model
+caption sentence claiming the batched page's time was mostly database work (it is still mostly
+travel), the repeated origin of the name "N+1", a JOIN/`LATERAL` term used in the ORM decode table
+before the JOIN section (now plain words), `$1` in the page subquery unexplained, Django's
+fetch-modes example switched from books/authors to the running orders/customers example, a
+neighbour sentence claiming no obvious fix cut trips (the JOIN does), a repeated "loader memory is
+per request" (kept in the step-through summary and the danger aside), and strict loading given a
+worked example.
+
+Open items: none.
+
+### Reviewer fixes (2026-12-01)
+
+Fixed the newbie reviewer's list: 42 KB sourced in the JOIN section; "same as queries" and a plain
+loader caveat in the choosing table; the 3.9 vs 4.5 ms run explained against the 5.0 ms page;
+FETCH_PEERS / automatic eager loading described the same way in both places; GitLab's 95th
+percentile explained; Sentry's "source span" cut; the laptop's 17 ms vs 10 ms of trips closed;
+pgbench parenthetical rewritten; "unit of work" replaced by a defined session; M defined in the
+Recap; neighbours moved to the end of "Choosing between them"; a library-picture table for the three
+costs; the ORM-call table moved after the JSON aggregate section; the duplicate one-line list, the
+"survives code review" paragraph, the N re-count and a few repeated real-systems lines cut.
+Open items: none.

@@ -35,7 +35,7 @@ function-calling-and-tools → eval-driven-development
 | 1 | What happens when you type a URL | how-the-web-works | new | published (2026-12-01) |
 | 2 | Slow start, connection reuse and head-of-line blocking | how-the-web-works-connections | new | published (2026-12-01) |
 | 3 | Back-of-the-envelope estimation | back-of-the-envelope-estimation | new | published (2026-11-23) |
-| 4 | Latency vs throughput | latency-vs-throughput | 89, 90 | published (2026-10-25) |
+| 4 | Latency vs throughput | latency-vs-throughput | 89, 90 | published (2026-12-01) |
 | 5 | Percentiles, P99 and tail latency | percentiles-and-tail-latency | 91, 92 | published (2026-11-23) |
 | 6 | Monolith vs microservices | monolith-vs-microservices | new | planned |
 
@@ -45,31 +45,34 @@ function-calling-and-tools → eval-driven-development
 |---|---|---|---|---|
 | 1 | DNS | dns | 60 | published (2026-12-01) |
 | 2 | DNSSEC and big DNS answers | dns-dnssec | new | published (2026-12-01) |
-| 3 | TCP vs UDP | tcp-vs-udp | 59 | published (2026-10-18) |
-| 4 | TLS and encryption in transit | tls | 49, 51 | published (2026-12-01) |
-| 5 | TLS in production | tls-in-production | new | published (2026-12-01) |
-| 6 | HTTP/1.1 → HTTP/2 → HTTP/3 | http-evolution | 58 | planned |
-| 7 | REST API design | rest-api-design | new | published (2026-10-23) |
-| 8 | API versioning | api-versioning | 77 | planned |
-| 9 | Pagination | pagination | new | planned |
-| 10 | gRPC | grpc | 57 | planned |
-| 11 | Long polling | long-polling | 56 | planned |
-| 12 | Server-Sent Events | server-sent-events | 55 | planned |
-| 13 | WebSockets | websockets | 54 | planned |
-| 14 | Webhooks | webhooks | 17 | planned |
-| 15 | CORS | cors | 18 | planned |
+| 3 | TCP vs UDP | tcp-vs-udp | 59 | published (2026-12-01) |
+| 4 | TCP flow and congestion control | tcp-vs-udp-congestion-control | new | published (2026-12-01) |
+| 5 | TLS and encryption in transit | tls | 49, 51 | published (2026-12-01) |
+| 6 | TLS in production | tls-in-production | new | published (2026-12-01) |
+| 7 | HTTP/1.1 → HTTP/2 → HTTP/3 | http-evolution | 58 | planned |
+| 8 | REST API design | rest-api-design | new | published (2026-12-01) |
+| 9 | REST API responses | rest-api-design-responses | new | published (2026-12-01) |
+| 10 | API versioning | api-versioning | 77 | planned |
+| 11 | Pagination | pagination | new | planned |
+| 12 | gRPC | grpc | 57 | planned |
+| 13 | Long polling | long-polling | 56 | planned |
+| 14 | Server-Sent Events | server-sent-events | 55 | planned |
+| 15 | WebSockets | websockets | 54 | planned |
+| 16 | Webhooks | webhooks | 17 | planned |
+| 17 | CORS | cors | 18 | planned |
 
 ## 3. Traffic & edge — `traffic`
 
 | # | Topic | Slug | Post # | Status |
 |---|---|---|---|---|
 | 1 | Reverse proxies | reverse-proxies | 3 | planned |
-| 2 | Load balancing | load-balancing | 8 | published (2026-10-26) |
-| 3 | API gateways | api-gateways | 9 | planned |
-| 4 | Reverse proxy vs load balancer vs API gateway | proxy-lb-gateway | new | published (2026-10-22) |
-| 5 | CDNs and edge caching | cdn-and-edge-caching | 84, 85 | planned |
-| 6 | Service discovery | service-discovery | 64 | planned |
-| 7 | Consistent hashing | consistent-hashing | new | planned |
+| 2 | Load balancing | load-balancing | 8 | published (2026-12-01) |
+| 3 | Load balancer filters: subsets, zones and ejection | load-balancing-filters | new | published (2026-12-01) |
+| 4 | API gateways | api-gateways | 9 | planned |
+| 5 | Reverse proxy vs load balancer vs API gateway | proxy-lb-gateway | new | published (2026-10-22) |
+| 6 | CDNs and edge caching | cdn-and-edge-caching | 84, 85 | planned |
+| 7 | Service discovery | service-discovery | 64 | planned |
+| 8 | Consistent hashing | consistent-hashing | new | planned |
 
 ## 4. Databases — `databases`
 
@@ -77,29 +80,32 @@ function-calling-and-tools → eval-driven-development
 |---|---|---|---|---|
 | 1 | SQL vs NoSQL | sql-vs-nosql | new | planned |
 | 2 | ACID and isolation levels | acid-and-isolation-levels | new | planned |
-| 3 | Database indexing (scan vs seek) | database-indexing | 20 | published (2026-10-26) |
-| 4 | Storage engines: B-trees vs LSM trees | b-trees-vs-lsm-trees | new | planned |
-| 5 | Write-ahead log | write-ahead-log | new | planned |
-| 6 | Query optimization | query-optimization | 21 | planned |
-| 7 | N+1 queries | n-plus-one-queries | 5 | published (2026-10-29) |
-| 8 | Connection pooling | connection-pooling | 4 | published (2026-10-26) |
-| 9 | Replication | replication | 30 | published (2026-11-20) |
-| 10 | Read replicas | read-replicas | 22 | planned |
-| 11 | Partitioning and sharding | partitioning-and-sharding | 28, 29 | planned |
-| 12 | Schema migrations and versioning | schema-migrations | 23, 24 | planned |
-| 13 | Optimistic vs pessimistic locking | optimistic-vs-pessimistic-locking | 25, 26 | planned |
-| 14 | Race conditions | race-conditions | 14 | planned |
-| 15 | Deadlocks | deadlocks | 15 | planned |
+| 3 | Database indexing (scan vs seek) | database-indexing | 20 | published (2026-12-01) |
+| 4 | Designing database indexes | database-indexing-design | new | published (2026-12-01) |
+| 5 | Storage engines: B-trees vs LSM trees | b-trees-vs-lsm-trees | new | planned |
+| 6 | Write-ahead log | write-ahead-log | new | planned |
+| 7 | Query optimization | query-optimization | 21 | planned |
+| 8 | N+1 queries | n-plus-one-queries | 5 | published (2026-12-01) |
+| 9 | Connection pooling | connection-pooling | 4 | published (2026-12-01) |
+| 10 | External connection poolers | connection-pooling-external-poolers | new | published (2026-12-01) |
+| 11 | Replication | replication | 30 | published (2026-11-20) |
+| 12 | Read replicas | read-replicas | 22 | planned |
+| 13 | Partitioning and sharding | partitioning-and-sharding | 28, 29 | planned |
+| 14 | Schema migrations and versioning | schema-migrations | 23, 24 | planned |
+| 15 | Optimistic vs pessimistic locking | optimistic-vs-pessimistic-locking | 25, 26 | planned |
+| 16 | Race conditions | race-conditions | 14 | planned |
+| 17 | Deadlocks | deadlocks | 15 | planned |
 
 ## 5. Caching — `caching`
 
 | # | Topic | Slug | Post # | Status |
 |---|---|---|---|---|
-| 1 | Caching strategies | caching-strategies | 6 | published (2026-10-26) |
-| 2 | Cache invalidation | cache-invalidation | 7 | planned |
-| 3 | Cache stampede (thundering herd) | cache-stampede | new | planned |
-| 4 | Hot keys | hot-keys | new | planned |
-| 5 | Bloom filters | bloom-filters | new | planned |
+| 1 | Caching strategies | caching-strategies | 6 | published (2026-12-01) |
+| 2 | Cache eviction policies | caching-strategies-eviction | new | published (2026-12-01) |
+| 3 | Cache invalidation | cache-invalidation | 7 | planned |
+| 4 | Cache stampede (thundering herd) | cache-stampede | new | planned |
+| 5 | Hot keys | hot-keys | new | planned |
+| 6 | Bloom filters | bloom-filters | new | planned |
 
 ## 6. Distributed systems — `distributed-systems`
 
@@ -129,7 +135,7 @@ function-calling-and-tools → eval-driven-development
 | 3 | Event-driven architecture | event-driven-architecture | 38 | planned |
 | 4 | Log-based messaging (Kafka) | log-based-messaging | new | planned |
 | 5 | Delivery semantics: at-most, at-least, exactly once | delivery-semantics | new | planned |
-| 6 | Idempotency keys | idempotency-keys | 1 | published (2026-11-06) |
+| 6 | Idempotency keys | idempotency-keys | 1 | published (2026-12-01) |
 | 7 | Transactional outbox | transactional-outbox | new | planned |
 | 8 | CQRS and event sourcing | cqrs-and-event-sourcing | new | planned |
 | 9 | Dead letter queues | dead-letter-queues | 39 | planned |
@@ -140,18 +146,19 @@ function-calling-and-tools → eval-driven-development
 
 | # | Topic | Slug | Post # | Status |
 |---|---|---|---|---|
-| 1 | Timeouts | timeouts | 10 | published (2026-11-06) |
+| 1 | Timeouts | timeouts | 10 | published (2026-12-01) |
 | 2 | Retries, exponential backoff and jitter | retries-and-backoff | 11, 12 | published (2026-11-06) |
-| 3 | Circuit breakers | circuit-breakers | 13 | published (2026-11-18) |
+| 3 | Circuit breakers | circuit-breakers | 13 | published (2026-12-01) |
 | 4 | Bulkheads | bulkheads | new | planned |
-| 5 | Rate limiting | rate-limiting | 2 | published (2026-10-17) |
-| 6 | Load shedding | load-shedding | new | planned |
-| 7 | Graceful degradation | graceful-degradation | new | planned |
-| 8 | Health checks, liveness and readiness probes | health-checks-and-probes | 74, 75 | planned |
-| 9 | Failover and high availability | failover | 96 | planned |
-| 10 | Multi-region architecture | multi-region | 95 | planned |
-| 11 | Backups and disaster recovery (RPO/RTO) | backups-and-disaster-recovery | 97, 98 | planned |
-| 12 | Chaos engineering | chaos-engineering | 99 | planned |
+| 5 | Rate limiting | rate-limiting | 2 | published (2026-12-01) |
+| 6 | Rate limiting algorithms | rate-limiting-algorithms | new | published (2026-12-01) |
+| 7 | Load shedding | load-shedding | new | planned |
+| 8 | Graceful degradation | graceful-degradation | new | planned |
+| 9 | Health checks, liveness and readiness probes | health-checks-and-probes | 74, 75 | planned |
+| 10 | Failover and high availability | failover | 96 | planned |
+| 11 | Multi-region architecture | multi-region | 95 | planned |
+| 12 | Backups and disaster recovery (RPO/RTO) | backups-and-disaster-recovery | 97, 98 | planned |
+| 13 | Chaos engineering | chaos-engineering | 99 | planned |
 
 ## 9. Security — `security`
 

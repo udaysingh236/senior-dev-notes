@@ -1,0 +1,1003 @@
+---
+title: Rate Limiting Algorithms
+description: The six common ways a rate limiter decides whether a caller has sent too much recently, from the fixed window to the leaky bucket, the token bucket and GCRA, each taught with one picture and run on the same small traffic, plus what nginx's rate, burst and nodelay settings really do.
+tagline: Six ways a rate limiter can decide what "too many requests recently" means, each run on the same traffic so you can see where they differ.
+difficulty: intermediate
+track: resilience
+prerequisites: [rate-limiting, proxy-lb-gateway]
+next: [load-shedding, backpressure, rate-limiter-service, llm-rate-limits]
+lastReviewed: 2026-12-01
+sidebar:
+  order: 5.5
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Figure from '../../../components/Figure.astro';
+import NextTopics from '../../../components/NextTopics.astro';
+import FixedWindowDiagram from '../../../components/diagrams/rate-limiting/FixedWindow.astro';
+import SlidingCounterDiagram from '../../../components/diagrams/rate-limiting/SlidingCounter.astro';
+import LeakyBucketDiagram from '../../../components/diagrams/rate-limiting/LeakyBucket.astro';
+import TokenBucketDiagram from '../../../components/diagrams/rate-limiting/TokenBucket.astro';
+import RateLimiterSim from '../../../components/sims/rate-limiting/RateLimiterSim.astro';
+
+## The question
+
+"At most 5 requests per 5 seconds" sounds like one clear rule. Yet send the same 8 requests at
+once to two rate limiters that both claim that rule. Both accept 5 and refuse 3, but one answers
+all 8 in a millisecond, while the other makes the requests it accepts wait their turn, the last
+one for 4 seconds. Why are there six common algorithms for one sentence, and what does each one
+actually do?
+
+The short answer: the rule says "recently", and "recently" can mean different things. It can mean
+"since the clock last passed a 5-second mark", or "in the 5 seconds before this exact moment", or
+"compared with an allowance that refills at one request a second". Each algorithm picks one
+meaning. That choice decides three things: what the limiter must store for each caller, whether
+a sudden group of requests gets through, and whether extra requests are turned away or made to
+wait.
+
+## The idea in plain words
+
+The [rate limiting page](/resilience/rate-limiting/) showed the simplest limiter: a counter per
+caller per fixed window of time, checked before the real work, with a quick 429 when the counter
+is full. It also listed the six algorithms
+[in one map](/resilience/rate-limiting/#six-ways-to-count-recently). This page takes them one at a time, in
+this order, from the one you already know to the cleverest:
+
+1. **Fixed window**: one counter per slot of clock time.
+2. **Sliding window log**: the time of every recent request.
+3. **Sliding window counter**: two counters and a guess.
+4. **Leaky bucket**: requests wait in a line and leave at a fixed pace, like water dripping
+   from a hole in a bucket.
+5. **Token bucket**: an allowance that refills at a fixed pace and builds up while the caller is
+   quiet, so a quiet caller can spend several at once.
+6. **GCRA**: the token bucket written down as one time.
+
+To compare them fairly, every algorithm gets **the same setup and the same traffic**.
+
+**The setup.** The rule is "5 requests per 5 seconds", which is one request a second on average.
+The window algorithms count 5 per 5-second window. The two buckets hold 5 and move at 1 per
+second. These are smaller numbers than the 10 per 10 seconds on the main page, so every table
+fits on a phone; the average rate, one a second, is the same.
+
+**The traffic.** One caller, whose key has been quiet for a long time, sends one of these
+patterns. The scenarios get harder, one change at a time:
+
+| # | Scenario | Requests arrive at |
+|---|---|---|
+| 1 | Slow | 0 s, 2 s, 4 s, 6 s and 8 s |
+| 2 | A burst that fits | 5 requests at 0 s, all at once |
+| 3 | A burst that overflows | 8 requests at 0 s, all at once |
+| 4 | The edge | 5 at 4.9 s, then 5 at 5.0 s |
+| 5 | The edge, then a pause | 5 at 4.9 s, then 5 at 7.5 s |
+| 6 | Overload | 3 requests every second for 20 seconds |
+
+Here is what the six do with the two most telling patterns. A comparison script ran each of them
+(it is linked at the end of the page), and each cell says how many of the requests were answered
+yes:
+
+| Algorithm | 8 at once (scenario 3) | 5 at 4.9 s, 5 at 5.0 s (scenario 4) |
+|---|---|---|
+| Fixed window | 5 yes at once, 3 no | **all 10 yes** |
+| Sliding window log | 5 yes at once, 3 no | 5 yes, 5 no |
+| Sliding window counter | 5 yes at once, 3 no | 5 yes, 5 no |
+| Leaky bucket | 5 yes, **sent at 0, 1, 2, 3 and 4 s**, 3 no | 5 yes, sent one a second, 5 no |
+| Token bucket | 5 yes at once, 3 no | 5 yes, 5 no |
+| GCRA | 5 yes at once, 3 no | 5 yes, 5 no |
+
+Two cells stand out, and they are the two big differences on this page. The fixed window lets 10
+through in a tenth of a second at a window edge, twice the rule. The leaky bucket accepts the same
+5 requests as everyone else but makes them wait in line and sends them one a second. Everything
+else on this page is about smaller, subtler differences, and about why each design exists.
+
+## The building blocks
+
+Three ideas come up again and again below.
+
+### A burst
+
+**What it is.** A **burst** is a group of requests that arrive close together, much faster than
+the caller's average.
+
+**Why it matters.** Real callers are bursty. An app that opens may send five requests at once,
+then nothing for a minute. Its average is low, yet for one moment it is fast. Each algorithm
+treats that moment differently.
+
+**Example.** A caller sends 5 requests at 10:00:00 and nothing else for a minute. Its average
+over the minute is 5 ÷ 60 seconds, about 0.08 requests a second, far under one a second. During
+the first instant, its speed is 5 requests in no time at all.
+
+**The precise version.** When this page asks "does it let a burst through?", it means: if a caller
+has been quiet, how many requests may it send at the same instant and get a yes for all of them?
+
+### A sliding window
+
+**What it is.** A **sliding window** always looks back the same length of time from *now*, so
+the span it covers moves forward with every request.
+
+**Why it exists.** The fixed window on the main page counts from fixed moments on the clock
+(0 s, 5 s, 10 s), and it forgets everything at each of those moments. A sliding window never
+forgets all at once: it has no fixed moment to slip through.
+
+**Example.** With a 5-second window and a request arriving at 7.5 s:
+
+| Kind of window | Which earlier requests it counts |
+|---|---|
+| Fixed, the slot from 5 s to 10 s | Only those since 5.0 s |
+| Sliding, the last 5 seconds | Those since 7.5 − 5 = 2.5 s |
+
+A request at 4.9 s is forgotten by the fixed window and still counted by the sliding one.
+
+**The precise version.** A sliding window is exact only if the limiter knows when each recent
+request arrived, which costs memory. The sliding log stores every time; the sliding counter
+guesses. Both are below.
+
+### A queue
+
+**What it is.** A **queue** is a line: items join at the back and leave from the front, in the
+order they came.
+
+**Why it matters here.** A limiter can do two things with a request it cannot serve right now:
+answer "no" (a 429), or put it in a queue and serve it a little later. One of the six, the leaky
+bucket, does the second.
+
+**Example.** A queue that lets one item out each second gets 3 items at 0 s. The first leaves at
+0 s, the second at 1 s and the third at 2 s. Nobody was turned away; the third waited 2 seconds.
+
+**The precise version.** In a limiter, a queue has a size limit. When it is full, a new request
+is rejected. So a queueing limiter both delays and rejects, which no other algorithm here does.
+
+:::tip[If you stop here]
+- Every algorithm answers the same question, "has this caller sent too much recently?", with a
+  different meaning of **recently**, and that meaning decides what it stores per caller.
+- A **fixed window** is cheapest, but at a window edge it lets through twice the limit. The
+  **sliding log** and **sliding counter** close that gap, exactly or by a good guess.
+- A **leaky bucket** makes extra requests wait in line and sends them at a fixed pace. A **token
+  bucket** saves up permission while the caller is quiet, so a burst passes at once. **GCRA** is
+  a token bucket stored as one time.
+- To see what a setting really does, run the same traffic through both settings and compare.
+:::
+
+## Going deeper
+
+nginx's limiter, set to let 1 request a second through with 4 more allowed to wait (its
+`rate=1r/s burst=4` setting, decoded later on this page), and a token bucket that holds 5 and
+refills 1 a second, say yes and no to exactly the same requests. Yet one makes a caller's fifth request wait 4
+seconds and the other answers it at once. And a token bucket that everyone describes as "5 per 5
+seconds" lets 9 requests through in 5 seconds under load. Which of these is your limit actually
+doing, and which one did you mean to promise your callers?
+
+Two questions separate every algorithm on this page, and the rest of the page answers them for
+each one in turn:
+
+- **What does it remember about each caller?** One counter, two counters, a list of times, or a
+  couple of numbers about a bucket. This decides the memory cost and how exact the limit is.
+- **When it says yes, does the request go now or wait?** Five of the six answer at once. The
+  leaky bucket, used as a queue, makes the request wait (the name has a second meaning, which
+  comes later). That decides whether the limiter adds
+  waiting time to every accepted request.
+
+## The obvious fix, and why it breaks: the fixed window
+
+The first limiter almost everyone writes is the fixed window from the main page. It is worth
+running it through the scenarios properly, because every other algorithm exists to fix
+something you will see here.
+
+**The picture.** Think of a notebook with one page per 5-second slot of the clock: a page for 0 s
+to 5 s, the next for 5 s to 10 s, and so on. Each request gets a tick on the current page. When a
+page already has 5 ticks, the answer is no. When the clock reaches the next slot, you turn to a
+fresh page.
+
+| In the picture | In the limiter |
+|---|---|
+| The page for one 5-second slot | The **window number**: the time in seconds ÷ 5, with the fraction dropped (4.9 s is window 0; 5.0 s is window 1) |
+| A tick on the page | The counter for this caller and this window goes up by 1 |
+| A page with 5 ticks | The counter has reached the limit: answer 429 |
+| Turning to a fresh page | A new window number, whose counter starts at 0 |
+| Throwing old pages away | The stored counter deletes itself after the window ends (an expiry) |
+
+**Scenario 1, slow (one every 2 s).** Nothing unusual happens:
+
+| Time | Window | Count before | Answer | Count after |
+|---|---|---|---|---|
+| 0 s | 0 | 0 | yes | 1 |
+| 2 s | 0 | 1 | yes | 2 |
+| 4 s | 0 | 2 | yes | 3 |
+| 6 s | 1 (a fresh page) | 0 | yes | 1 |
+| 8 s | 1 | 1 | yes | 2 |
+
+**Scenario 3, 8 at once.** Requests 1 to 5 take the count from 0 to 5 and get a yes. Requests 6,
+7 and 8 find 5 and get a 429. The window ends at 5 s, so their Retry-After is 5 − 0 = 5 seconds.
+
+**Scenario 4, the edge.** Five requests arrive at 4.9 s, in window 0, and take its count from 0 to
+5. Five more arrive at 5.0 s. That is window 1, a fresh page with a count of 0, so all five get a
+yes as well. Ten requests passed in 5.0 − 4.9 = 0.1 seconds, under a rule of 5 per 5 seconds.
+
+<Figure caption="Five requests right before the 5-second boundary count against window 0; five right after count against window 1. Each counter says 5 of 5, so all ten are accepted within a tenth of a second.">
+  <FixedWindowDiagram />
+</Figure>
+
+That is the **boundary problem**: the rule holds inside each window, but not in every 5-second
+span. In the worst case, a caller gets twice the limit through, half on each side of an edge.
+
+Two less famous problems often hurt more in production. First, every caller's window ends at the
+same moment, so every caller that was turned away is told to come back at the same instant, and
+the traffic graph grows a spike at every boundary. Second, a caller who uses a whole hourly limit
+in its first second is locked out for the other 59 minutes and 59 seconds.
+
+**What it stores.** One counter per caller per window. In Redis, the shared in-memory store from
+the main page, that is one `INCR` on a key such as `rl:wx-42:2` (caller `wx-42`, window 2), plus
+an expiry so the key deletes itself. Nothing is cheaper.
+
+One sentence to remember: **a fixed window is a fresh notebook page per slot of time; it is the
+cheapest limiter, and it forgets everything at the edge of each page.**
+
+## How it works, one algorithm at a time
+
+### Sliding window log
+
+The boundary problem raises the obvious next question: what if the limiter never forgot a request
+until it was really 5 seconds old?
+
+**The picture.** A guard at a door keeps a visitors' book with the time of each visit. When
+someone arrives, the guard first crosses out every entry older than 5 seconds, then counts the
+entries left. Fewer than 5: write down this visit and let them in. Five already: no.
+
+| In the picture | In the limiter |
+|---|---|
+| The visitors' book | A list of times, one per accepted request, kept per caller |
+| Crossing out old entries | Removing every time older than now − 5 s |
+| Counting what is left | The number of requests in the last 5 seconds |
+| Writing down this visit | Adding the current time to the list |
+
+**Scenario 4, the edge.** This is where the log earns its place:
+
+| Time | Book before (after crossing out) | Answer | Book after |
+|---|---|---|---|
+| 4.9 s, requests 1–5 | 0 to 4 entries | yes, five times | five entries of 4.9 s |
+| 5.0 s, requests 6–10 | Cross out entries before 5.0 − 5 = 0.0 s: none. Five left | no, five times | unchanged |
+
+When will there be room again? The oldest entry, 4.9 s, leaves the book when it is 5 seconds old,
+at 4.9 + 5 = 9.9 s. So the rejected requests at 5.0 s get a Retry-After of 9.9 − 5.0 = 4.9
+seconds. In scenario 5, the five requests at 7.5 s are all refused for the same reason: at 7.5 s
+all five entries from 4.9 s are still in the book.
+
+**Scenarios 1 to 3** look the same as for the fixed window: slow traffic always finds room, and
+of 8 at once, 5 get a yes and 3 a no. The log differs only where the fixed window was wrong.
+
+**What it stores, and what that costs.** One stored time per accepted request. In Redis this is a
+**sorted set**, a collection that keeps its entries ordered by a number, here the time. Each
+request removes entries older than the window, counts what is left, and adds itself.
+
+The memory adds up fast. Take a limit of 1,000 requests an hour and a million active callers.
+
+1. Each caller can have up to 1,000 entries, so all callers together hold up to 1,000 ×
+   1,000,000 = 1,000,000,000 (a billion) entries.
+2. One entry in a Redis sorted set takes about 16 bytes (a **byte** is the unit of computer
+   memory; one byte holds one plain-text character), counting the time and Redis's own
+   bookkeeping. That is a lean guess; real overhead is often higher.
+3. 1,000,000,000 × 16 bytes = 16,000,000,000 bytes, which is 16 GB, for one limit.
+
+So the log suits small limits on valuable actions: 5 password resets an hour, 10 payouts a
+minute. Watch it below: the shaded band is the last 5 seconds, and it slides with time.
+
+<RateLimiterSim algorithm="sliding-log" />
+
+One sentence to remember: **a sliding log remembers the time of every request; it is exact, and
+its memory grows with the limit.**
+
+### Sliding window counter
+
+Can we get close to the log's answer without storing every time? That is this algorithm's whole
+reason to exist.
+
+**The picture.** Keep only two notebook pages per caller: the previous 5-second page, of which you
+remember only the total, and the current page. To guess how many requests came in the last 5
+seconds, take the part of the previous page that still falls inside those 5 seconds, and assume
+its ticks were spread evenly across the page.
+
+| In the picture | In the limiter |
+|---|---|
+| The previous page's total | The previous fixed window's counter |
+| The current page | The current fixed window's counter |
+| "Spread evenly across the page" | The guess that makes two numbers enough |
+| The part of the previous page still inside the last 5 s | Its count × the share of that window still inside |
+
+**Scenario 5, the edge then a pause.** Five requests at 4.9 s filled window 0, the previous page.
+At 7.5 s, five more arrive. Here is the guess, step by step:
+
+1. Window 1 runs from 5 s to 10 s. At 7.5 s, 7.5 − 5 = 2.5 seconds of it have passed, which is
+   2.5 ÷ 5 = 0.5, half of it.
+2. The last 5 seconds run from 2.5 s to 7.5 s. They cover the second half of the previous window
+   (2.5 s to 5 s), so the share of the previous window still inside is 1 − 0.5 = 0.5.
+3. Assume the previous window's 5 requests were spread evenly: half of them, 5 × 0.5 = 2.5, fall
+   inside the last 5 seconds.
+4. Add the current window's count, 0: the estimate is 2.5 + 0 = 2.5.
+
+Now the five requests at 7.5 s:
+
+| Request at 7.5 s | Estimate before | With this request | Answer | Current count after |
+|---|---|---|---|---|
+| 1st | 2.5 | 2.5 + 1 = 3.5, not over 5 | yes | 1 |
+| 2nd | 3.5 | 3.5 + 1 = 4.5, not over 5 | yes | 2 |
+| 3rd | 4.5 | 4.5 + 1 = 5.5, over 5 | no | 2 |
+| 4th, 5th | 4.5 | 5.5 | no | 2 |
+
+<Figure caption="At 7.5 s the counter assumes the previous window's 5 requests were spread evenly, so it counts half of them: 5 × 0.5 + 0 = 2.5, room for 2 more. In fact all 5 came at 4.9 s, inside the last 5 seconds, so the sliding log would have said no.">
+  <SlidingCounterDiagram />
+</Figure>
+
+So the counter said yes twice where the log said no, because the guess was wrong: the 5 earlier
+requests were bunched at the end of their window, not spread out. Over the 5 seconds from 2.5 s
+to 7.5 s, it let through 5 + 2 = 7 requests against a limit of 5.
+
+**Scenario 4, the edge,** comes out right, though. At 5.0 s none of window 1 has passed, so the
+share of the previous window still inside is 1 − 0 = 1, and the estimate is 5 × 1 + 0 = 5: full.
+All five requests at 5.0 s get a no, the same as the log. The sharp double burst of the fixed
+window is gone.
+
+**How wrong is the guess in real traffic?** In 2017, Cloudflare, which runs a large network in
+front of millions of websites, compared the sliding window counter with exact counting on 400
+million requests from 270,000 sources. It found 0.003% of requests wrongly allowed or limited,
+about 3 in every 100,000
+([Cloudflare, 2017, kept as history](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/)).
+Traffic built to fool it, like scenario 5, does worse.
+
+**The precise version.** The rule from the steps above, written out:
+
+```text
+estimate = previous count × (1 − share of the current window that has passed) + current count
+```
+
+In scenario 5 at 7.5 s: 5 × (1 − 0.5) + 0 = 2.5. The limiter stores two counters per caller and
+the current window number, and allows a request if the estimate plus one is not over the limit.
+
+One sentence to remember: **a sliding counter keeps two pages and guesses that the old page was
+spread evenly; it is nearly exact for the price of two numbers.**
+
+### Leaky bucket
+
+All three window algorithms answer every request at once: yes or no. Sometimes the system behind
+the limiter cannot take even a short burst. That is the problem the leaky bucket solves.
+
+**Why it matters, before how it works.** Imagine your service sends email through a provider that
+accepts at most one email a second from you. Eight sign-ups arrive at once.
+
+- **Without a leaky bucket**, your service sends all 8 to the provider in the same instant. The
+  provider accepts 1 and refuses 7, and your code must now deal with 7 failures.
+- **With a leaky bucket** in front of the provider, 5 of the 8 wait in line and go out at 0, 1, 2,
+  3 and 4 seconds, one a second, which the provider accepts. The other 3 are turned away
+  immediately, so the caller knows to try later.
+
+**The picture.** A bucket with a small hole in the bottom. Requests are poured in at the top, as
+fast as callers send them. Water leaves through the hole at a fixed pace, however full the bucket
+is. If the bucket is full, whatever is poured in spills over the rim.
+
+<Figure caption="Requests pour into the bucket at any speed, wait there, and drip out to the server through a hole at exactly 1 per second. A request that finds all 5 places taken spills over and gets a 429.">
+  <LeakyBucketDiagram />
+</Figure>
+
+| In the picture | In the limiter |
+|---|---|
+| Water poured in at the top | Incoming requests, at whatever speed callers send them |
+| The bucket's size: 5 | How many requests may be inside: the one going to the server now plus 4 waiting |
+| The hole, one drop a second | Requests are handed to the server at a fixed rate: 1 per second. Each has a one-second turn at the hole, and counts as inside until its turn ends |
+| The water level | How many requests are inside right now |
+| Water spilling over the rim | A request that finds the bucket full is rejected with a 429 |
+
+Our setup: the bucket holds 5 and drains 1 per second.
+
+**Scenario 1, slow (one every 2 s).** The normal case, where nothing happens:
+
+| Time | In the bucket before | Answer | Reaches the server at |
+|---|---|---|---|
+| 0 s | 0 | yes | 0 s, no wait |
+| 2 s | 0 (the last one left after its 1 s turn) | yes | 2 s, no wait |
+| 4 s, 6 s, 8 s | 0 | yes | at once, no wait |
+
+Traffic slower than the hole never notices the bucket.
+
+**Scenario 2, a burst that fits (5 at once).** The edge case: everything fits, but now the line
+forms.
+
+| Request (all at 0 s) | In the bucket before | Answer | Reaches the server at |
+|---|---|---|---|
+| 1st | 0 | yes | 0 s |
+| 2nd | 1 | yes | 1 s |
+| 3rd | 2 | yes | 2 s |
+| 4th | 3 | yes | 3 s |
+| 5th | 4 | yes | 4 s |
+
+After the burst, the level falls one a second: 5 at 0 s, 4 at 1 s, 3 at 2 s, and empty at 5 s.
+Nothing was rejected, but the fifth request waited 4 seconds.
+
+**Scenario 3, a burst that overflows (8 at once).** Going over the edge: requests 1 to 5 behave
+exactly as in scenario 2. Requests 6, 7 and 8 find 5 inside, the bucket is full, and they spill
+over: 429. One place opens when the first request's 1-second turn ends, so their Retry-After is
+1 second.
+
+One thing beginners often confuse: **a leaky bucket does not reject bursts; it delays them.** It
+rejects only what does not fit, and makes everything else wait. And the hole never speeds up:
+a bucket that has been empty for an hour still sends the next burst out one a second.
+
+**What the code stores.** You might expect a real list of waiting requests, and a limiter that
+holds requests does keep one. To decide yes or no, though, one number per caller is enough: the
+moment the bucket will be empty again. In our runnable example it is called `next_free`.
+
+1. After the burst of 5 at 0 s, the last request leaves at 4 s, so `next_free` is 5 s: that is
+   when the fifth request's 1-second turn ends and the bucket is empty.
+2. At any moment, the level is (`next_free` − now) × the rate. At 2 s: (5 − 2) × 1 = 3 requests
+   inside.
+3. A new request fits if level + 1 is not over 5. If it fits, it reaches the server at
+   max(`next_free`, now), and `next_free` moves forward by 1 ÷ rate = 1 second.
+
+The same steps settle **scenario 5**, the edge then a pause. The 5 requests at 4.9 s go out at
+4.9, 5.9, 6.9, 7.9 and 8.9 s, so `next_free` is 9.9 s. At 7.5 s the level is (9.9 − 7.5) × 1 =
+2.4. The first new request makes 2.4 + 1 = 3.4, not over 5: yes, sent at 9.9 s. The second makes
+3.4 + 1 = 4.4: yes, sent at 10.9 s. The third would make 5.4: no, and so would the last two.
+That is 5 + 2 = 7 yes and 3 no.
+
+**When to pick it.** When the system behind the limiter needs a smooth stream: an email or SMS
+provider with a per-second cap, a payment partner, an old database. Not when a person is waiting
+for a button to respond: for them, four seconds of waiting is worse than a quick "try again".
+
+Here is the same bucket running live. Press "Send a burst of 8" and watch five requests wait in
+the bucket and leave one a second.
+
+<RateLimiterSim algorithm="leaky-bucket" />
+
+One sentence to remember: **a leaky bucket is a line that drains at a fixed pace; it smooths
+traffic perfectly, and the price is waiting.**
+
+### Token bucket
+
+The leaky bucket leaves one question open: what if the server behind the limiter can take a
+short burst, and you do not want callers to wait at all?
+
+**The picture.** A jar of tickets on a counter. A machine drops one new ticket into the jar every
+second, but the jar holds at most 5; a ticket that would not fit is thrown away. Every request
+must take a ticket to pass. If the jar is empty, the request is turned away. When nobody comes
+for a while, tickets pile up, up to 5.
+
+| In the picture | In the limiter |
+|---|---|
+| A ticket | A **token**: permission for one request. It is not an object anywhere, only a number going down by one |
+| The jar, holding at most 5 | The bucket's **capacity**: the biggest burst a quiet caller may send at once |
+| The machine adding 1 ticket a second | The **refill rate**: the long-run average the caller is held to |
+| Taking a ticket | An accepted request: the token count goes down by 1, and the request passes at once |
+| An empty jar | A 429, with Retry-After = time until the next ticket |
+
+<Figure caption="A token bucket that holds 5 tokens and gains 1 a second. Each request takes a token and passes at once; a request that finds the bucket empty is rejected and told when the next token arrives.">
+  <TokenBucketDiagram />
+</Figure>
+
+The bucket in this setup holds 5, gains 1 token a second, and starts full, because the caller has
+been quiet.
+
+**Scenario 1, slow (one every 2 s).** Again, nothing happens. Each request takes a token, and the
+2 seconds until the next request add 2 more, but the jar cannot go above 5:
+
+| Time | Tokens before | Answer | Tokens after |
+|---|---|---|---|
+| 0 s | 5 (full) | yes, at once | 4 |
+| 2 s | 4 + 2 s × 1 a second = 6, capped at 5 | yes, at once | 4 |
+| 4 s, 6 s, 8 s | 5 again each time | yes, at once | 4 |
+
+**Scenario 2, a burst that fits (5 at once).** Here the two buckets part ways:
+
+| Request (all at 0 s) | Tokens before | Answer | Reaches the server at |
+|---|---|---|---|
+| 1st | 5 | yes | 0 s |
+| 2nd | 4 | yes | 0 s |
+| 3rd | 3 | yes | 0 s |
+| 4th | 2 | yes | 0 s |
+| 5th | 1 | yes | 0 s |
+
+The same 5 requests the leaky bucket accepted, but all of them reach the server at 0 s instead of
+at 0, 1, 2, 3 and 4 s. The difference is the tokens **saved while the caller was quiet**. The
+leaky bucket has no memory of quiet time: its hole has a fixed pace. The token bucket turns quiet
+time into permission to burst.
+
+**Scenario 3, 8 at once.** The first five empty the bucket, as above. Requests 6, 7 and 8 find 0
+tokens and get a 429. One token is missing, and tokens arrive at 1 a second, so the wait is
+1 ÷ 1 = 1 second: Retry-After 1.
+
+**Scenario 5, the edge then a pause.** The 5 requests at 4.9 s empty the bucket. At 7.5 s,
+7.5 − 4.9 = 2.6 seconds have passed, which earned 2.6 × 1 = 2.6 tokens. The first request at 7.5 s
+takes one (1.6 left), the second takes one (0.6 left), and the other three find less than one
+whole token and get a 429. Two yes, three no.
+
+**The surprise: "5 per 5 seconds" lets 9 through.** A bucket of 5 refilling 1 a second sounds like
+"5 per 5 seconds", but it is not the same promise. Start with a full bucket: 5 requests can go at
+once. Over the next 5 seconds, 5 s × 1 token a second = 5 more tokens arrive. So up to 5 + 5 = 10
+requests can pass within about 5 seconds. Under scenario 6, 3 requests every second, the
+comparison script found 9 accepted in one 5-second span: the 5 saved tokens plus the 4 that
+refilled at 1, 2, 3 and 4 seconds.
+
+In general, over any T seconds a token bucket admits at most **capacity + rate × T**. A token
+bucket limits the average rate and the burst size, not the count in every window. If your docs
+promise callers "at most 100 in any minute", a window algorithm keeps that promise; a token
+bucket does not.
+
+**What the code stores.** Two numbers per caller: the token count and the time it was last
+updated. No timer adds tokens in the background. When a request arrives, the limiter works out
+the tokens earned since the last update, caps them at the capacity, and takes one if it can. That
+is called a **lazy refill**, and it is how scenario 5 worked: the bucket was last updated at
+4.9 s with 0 tokens, and at 7.5 s it added 2.6. A million quiet callers therefore cost memory but
+no work.
+
+<RateLimiterSim algorithm="token-bucket" />
+
+One sentence to remember: **a token bucket is saved-up permission; a burst passes at once, and
+the average is held to the refill rate.**
+
+### The other "leaky bucket": a meter
+
+Now that both buckets are clear, one source of confusion can be named. The words "leaky bucket"
+are used for two different mechanisms.
+
+- **The leaky bucket as a queue**, taught above: accepted requests wait and leave at a fixed
+  pace.
+- **The leaky bucket as a meter**: no line at all. The bucket holds a *number*, a water level of
+  at most 5, that rises by one for each accepted request and drains at 1 a second. A request that would
+  make it overflow is rejected; a request that fits passes **at once**.
+
+Run the meter on scenario 3, 8 at once, and compare with the token bucket:
+
+| Request (all at 0 s) | Meter: level before | Token bucket: tokens before | Both answer |
+|---|---|---|---|
+| 1st | 0 | 5 | yes, at once |
+| 2nd | 1 | 4 | yes, at once |
+| 5th | 4 | 1 | yes, at once |
+| 6th to 8th | 5, full | 0, empty | no |
+
+Notice that in every row, level + tokens = 5. The meter counts the space used; the token bucket
+counts the space left. They make exactly the same decisions, always. So when a library or a
+product says "leaky bucket", ask one question: **does an accepted request wait?** If yes, it is
+the queue. If no, it behaves like a token bucket.
+
+### nginx `limit_req`, decoded
+
+nginx, the widely used web server and proxy, sits in front of many APIs, and its limiter,
+`limit_req`, is the leaky bucket. Here is a configuration with two locations that use the same
+bucket, one with each of the two behaviours:
+
+```nginx title="nginx.conf (trimmed)"
+# runnable version: examples/rate-limiting/nginx/nginx.conf (run it with test-nginx.sh)
+limit_req_zone $binary_remote_addr zone=queued:10m rate=1r/s;
+limit_req_zone $binary_remote_addr zone=nodelay:10m rate=1r/s;
+limit_req_status 429;
+
+server {
+    location /queued/ {
+        limit_req zone=queued burst=4;
+    }
+    location /nodelay/ {
+        limit_req zone=nodelay burst=4 nodelay;
+    }
+}
+```
+
+Read it line by line:
+
+| Setting | What it means | In the bucket picture |
+|---|---|---|
+| `limit_req_zone` | Defines one bucket per key, kept in memory that all of one nginx machine's processes share | One bucket per caller |
+| `$binary_remote_addr` | The key: the client's IP address, stored in a compact form | Whose bucket it is |
+| `zone=queued:10m` | A name for this set of buckets and 10 MB of memory for them, enough for about 80,000 callers (the nginx docs say one megabyte holds about 8,000, and 10 × 8,000 = 80,000) | Where the buckets are kept |
+| `rate=1r/s` | 1 request per second | The size of the hole |
+| `burst=4` | Up to 4 requests may wait beyond the one being served | A bucket of 1 + 4 = 5 places: our setup |
+| `nodelay` | Serve the waiting requests at once instead of spacing them out. With `nodelay`, `burst` is how many extra requests may pass at once, on top of the one the rate allows | Turns the queue into the meter |
+| `limit_req_status 429` | The status for a rejected request. nginx answers 503 unless told otherwise | What spilling over returns |
+
+**Same input, two settings.** The test script sends the same 8 requests at once to each location.
+This is the real output, one line per request, sorted by when the answer came back:
+
+| Answer | `burst=4` | `burst=4 nodelay` |
+|---|---|---|
+| 1st yes | after 0.0 s | after 0.0 s |
+| 2nd yes | after 1.0 s | after 0.0 s |
+| 3rd yes | after 2.0 s | after 0.0 s |
+| 4th yes | after 3.0 s | after 0.0 s |
+| 5th yes | after 4.0 s | after 0.0 s |
+| 3 × 429 | after 0.0 s | after 0.0 s |
+
+```text title="test-nginx.sh output (nginx 1.24.0)"
+burst=4, 8 requests at once:
+  200 after 0.0 s
+  429 after 0.0 s
+  429 after 0.0 s
+  429 after 0.0 s
+  200 after 1.0 s
+  200 after 2.0 s
+  200 after 3.0 s
+  200 after 4.0 s
+burst=4 nodelay, the same 8 requests:
+  200 after 0.0 s
+  200 after 0.0 s
+  200 after 0.0 s
+  200 after 0.0 s
+  200 after 0.0 s
+  429 after 0.0 s
+  429 after 0.0 s
+  429 after 0.0 s
+nodelay, 1 more request half a second after the burst:
+  429
+nodelay, 1 more request about a second after the burst:
+  200
+```
+
+What to notice: both settings accept the same 5 and reject the same 3. Without `nodelay`, nginx
+is the leaky bucket queue from scenario 3, down to the waits of 0, 1, 2, 3 and 4 seconds. With
+`nodelay`, it is the meter: the 5 pass at once. The last two lines show that the meter's level
+still drains at 1 a second: half a second after the burst the bucket is still full, so a new
+request gets a 429; a second after the burst one place has freed, and the next request passes.
+For an API that people wait on, `nodelay` is usually what you want; without it, nginx quietly
+adds seconds to the slowest accepted requests.
+
+### GCRA: the token bucket as one time
+
+The token bucket stores two numbers per caller. With tens of millions of callers, the next
+question is whether one number would do. It would.
+
+**What it is.** **GCRA**, the generic cell rate algorithm, makes exactly the decisions of a token
+bucket while storing a single time per caller. The name comes from ATM, a 1990s
+telephone-network technology (not a cash machine).
+
+**The picture.** A clinic receptionist books patients into one-second slots and writes down only
+one thing: "booked until", the moment the last booked slot ends. When a patient walks in, the
+receptionist books the next free slot: from "booked until" if that is in the future, or from now
+if it has passed. The clinic's rule: never book more than 5 seconds ahead. A booking that would
+end more than 5 seconds from now is refused, and nothing is written down.
+
+| In the picture | In the limiter |
+|---|---|
+| "Booked until" | The one stored time, called the **theoretical arrival time** (TAT) |
+| A one-second slot | 1 ÷ rate = 1 ÷ 1 = 1 second per request |
+| Never more than 5 seconds ahead | Capacity ÷ rate = 5 ÷ 1 = 5 seconds: the burst allowance |
+| "Booked until" is in the past | The caller has been quiet: start booking from now |
+
+**Scenario 3, 8 at once, all at 0 s.** The caller has been quiet, so "booked until" is in the
+past, and the first booking starts from now, 0 s.
+
+| Request | Booked until before | New booking ends at | How far ahead of now | Answer |
+|---|---|---|---|---|
+| 1st | in the past | 0 + 1 = 1 s | 1 s | yes |
+| 2nd | 1 s | 2 s | 2 s | yes |
+| 3rd | 2 s | 3 s | 3 s | yes |
+| 4th | 3 s | 4 s | 4 s | yes |
+| 5th | 4 s | 5 s | 5 s, not over 5 | yes |
+| 6th to 8th | 5 s | 6 s | 6 s, over 5 | no, nothing written |
+
+Five yes and three no, at once, the same as the token bucket. A refused booking would end at
+6 s. That is no more than 5 seconds ahead once the time reaches 6 − 5 = 1 s, so Retry-After is 1
+second.
+
+**Scenario 5, the edge then a pause.** The 5 requests at 4.9 s book slots up to 4.9 + 5 = 9.9 s.
+At 7.5 s, the first request would end at 10.9 s, which is 10.9 − 7.5 = 3.4 s ahead: yes. The
+second ends at 11.9 s, 4.4 s ahead: yes. The third would end at 12.9 s, 5.4 s ahead: no. Two yes
+and three no, exactly what the token bucket did.
+
+**The precise version.** On each request:
+
+```text
+new TAT = the later of (TAT, now) + 1 ÷ rate
+allow if new TAT − now ≤ capacity ÷ rate, and only then store new TAT
+```
+
+It accepts exactly the requests a token bucket of the same capacity and rate would, and it stores
+one number instead of two, which is also simpler to update in one step in a shared store.
+
+One sentence to remember: **GCRA is a token bucket written down as one "booked until" time.**
+
+## Choosing between them
+
+Here are all of them on the same traffic. (GCRA is not drawn: its rows would match the token
+bucket's.) Press "Hit the window boundary" and only the fixed window row lets the second group
+through. Then, after a quiet spell, press "Send a burst of 8" and compare the leaky and token
+rows.
+
+<RateLimiterSim algorithm="compare" />
+
+And the measured results from the comparison script, all configured as "5 per 5 seconds" or a
+bucket of 5 at 1 a second:
+
+| Algorithm | Stores per caller | 8 at once | 5 at 4.9 s, 5 at 5.0 s | 5 at 4.9 s, 5 at 7.5 s | Most in any 5 s under overload | Accepted requests wait? |
+|---|---|---|---|---|---|---|
+| Fixed window | 1 counter | 5 yes, 3 no | **10 yes, 0 no** | **10 yes, 0 no** | 5 | No |
+| Sliding log | 1 time per request | 5 yes, 3 no | 5 yes, 5 no | 5 yes, 5 no | 5 | No |
+| Sliding counter | 2 counters | 5 yes, 3 no | 5 yes, 5 no | 7 yes, 3 no | 5 | No |
+| Leaky bucket (queue) | 1 time (or a real queue) | 5 yes (sent over 4 s), 3 no | 5 yes, 5 no | 7 yes, 3 no | 5 | **Yes** |
+| Token bucket | 2 numbers | 5 yes, 3 no | 5 yes, 5 no | 7 yes, 3 no | **9** | No |
+| GCRA | 1 time | 5 yes, 3 no | 5 yes, 5 no | 7 yes, 3 no | **9** | No |
+
+What to notice: only the sliding log holds "5 in any 5 seconds" in every column; the fixed window
+breaks it sharply at an edge; the sliding counter, the buckets and GCRA let 7 through in scenario
+5; the two token-style algorithms allow 9 in a 5-second span under steady overload; and only the
+leaky bucket queue makes accepted requests wait.
+
+How to choose, as questions:
+
+- **Must callers wait rather than be refused, because the system behind you needs a smooth
+  stream?** Leaky bucket as a queue.
+- **Is it a public API, where short bursts are normal and you want to say "this fast on average,
+  this much at once"?** Token bucket, or GCRA if you store millions of callers. Most APIs land
+  here, and it also handles requests of different cost (the
+  [main page](/resilience/rate-limiting/#count-cost-not-requests) shows how).
+- **Do you publish an "at most N per minute" limit, at large scale, where a rare small overshoot
+  is acceptable?** Sliding window counter.
+- **Is the limit small and the action valuable (login attempts, payouts)?** Sliding log.
+- **Is it a daily quota, where an edge burst does not matter?** Fixed window.
+
+## Build it yourself
+
+Every algorithm is in `limiters.py` and `limiters.mjs` in
+[examples/rate-limiting](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/rate-limiting),
+each with a clock you can set by hand, and `compare` runs all six on this page's six scenarios.
+Here are the two buckets, side by side. Notice how little separates them: the token bucket
+remembers tokens, the leaky bucket remembers when it will next be free.
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="limiters.py (two of the six)"
+# runnable version: examples/rate-limiting/python/limiters.py
+class TokenBucket:
+    def __init__(self, capacity: int, rate: float, clock: Clock = time.monotonic) -> None:
+        self.capacity = capacity
+        self.rate = rate
+        self.clock = clock
+        self.tokens = float(capacity)  # start full: a new client may burst immediately
+        self.updated = clock()
+
+    def try_acquire(self, cost: int = 1) -> Decision:
+        now = self.clock()
+        elapsed = max(0.0, now - self.updated)  # never refill backwards if the clock jumps
+        self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
+        self.updated = now
+        # A tiny tolerance: ten refills of 0.1 add up to 0.9999999999999999, not 1.0.
+        if self.tokens + 1e-9 >= cost:
+            self.tokens = max(0.0, self.tokens - cost)
+            return Decision(True, math.floor(self.tokens))
+        return Decision(False, 0, retry_after=(cost - self.tokens) / self.rate)
+
+
+class LeakyBucketQueue:
+    def __init__(self, capacity: int, rate: float, clock: Clock = time.monotonic) -> None:
+        self.capacity = capacity
+        self.rate = rate
+        self.clock = clock
+        self.next_free = clock()
+
+    def try_acquire(self) -> Decision:
+        now = self.clock()
+        start = max(self.next_free, now)
+        waiting = (start - now) * self.rate  # requests already queued ahead of this one
+        if waiting + 1 > self.capacity + 1e-9:
+            return Decision(False, 0, retry_after=(waiting + 1 - self.capacity) / self.rate)
+        self.next_free = start + 1 / self.rate
+        return Decision(True, math.floor(self.capacity - waiting - 1), delay=start - now)
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="limiters.mjs (two of the six)"
+// runnable version: examples/rate-limiting/js/limiters.mjs
+export class TokenBucket {
+  constructor(capacity, rate, clock = monotonic) {
+    Object.assign(this, { capacity, rate, clock });
+    this.tokens = capacity; // start full: a new client may burst immediately
+    this.updated = clock();
+  }
+
+  tryAcquire(cost = 1) {
+    const now = this.clock();
+    const elapsed = Math.max(0, now - this.updated); // never refill backwards if the clock jumps
+    this.tokens = Math.min(this.capacity, this.tokens + elapsed * this.rate);
+    this.updated = now;
+    // A tiny tolerance: ten refills of 0.1 add up to 0.9999999999999999, not 1.
+    if (this.tokens + EPS >= cost) {
+      this.tokens = Math.max(0, this.tokens - cost);
+      return decision(true, Math.floor(this.tokens));
+    }
+    return decision(false, 0, (cost - this.tokens) / this.rate);
+  }
+}
+
+export class LeakyBucketQueue {
+  constructor(capacity, rate, clock = monotonic) {
+    Object.assign(this, { capacity, rate, clock });
+    this.nextFree = clock();
+  }
+
+  tryAcquire() {
+    const now = this.clock();
+    const start = Math.max(this.nextFree, now);
+    const waiting = (start - now) * this.rate; // requests already queued ahead of this one
+    if (waiting + 1 > this.capacity + EPS) {
+      return decision(false, 0, (waiting + 1 - this.capacity) / this.rate);
+    }
+    this.nextFree = start + 1 / this.rate;
+    return decision(true, Math.floor(this.capacity - waiting - 1), 0, start - now);
+  }
+}
+```
+  </TabItem>
+</Tabs>
+
+Read them like this. Both start by reading the clock. The token bucket adds the tokens earned
+since its last update, capped at the capacity, then takes one if a whole token is there; if not,
+it says how long until one will be. The leaky bucket works out when this request could start
+(`next_free`, or now if that has passed), how many are inside ahead of it, and refuses if adding
+this one would overflow. If it fits, it moves `next_free` one slot later and returns how long the
+request must wait (`delay`). The `1e-9` (0.000000001) in both is a tolerance: computers store
+decimals in binary, where 0.1 cannot be written exactly, so ten refills of 0.1 add up to slightly
+less than 1.
+
+Running `compare` prints the scenario results used on this page. The burst that overflows:
+
+```text title="compare.py output (scenario 3)"
+3. a burst that overflows: 8 at once (8 requests)
+  fixed window           5 ok, 3 rejected   served at: 0 0 0 0 0
+  sliding log            5 ok, 3 rejected   served at: 0 0 0 0 0
+  sliding counter        5 ok, 3 rejected   served at: 0 0 0 0 0
+  leaky bucket (queue)   5 ok, 3 rejected   served at: 0 1 2 3 4
+  token bucket           5 ok, 3 rejected   served at: 0 0 0 0 0
+  GCRA                   5 ok, 3 rejected   served at: 0 0 0 0 0
+```
+
+To share any of these across many servers, the state has to move into a shared store and be
+updated in one step. The [main page](/resilience/rate-limiting/#check-then-act-the-race-that-grows-with-load)
+shows the token bucket as a Redis Lua script, and why reading and writing in two steps breaks it.
+
+## How real systems do it
+
+nginx's leaky bucket and Cloudflare's sliding counter are covered above, and the main page
+describes Stripe's token bucket per user.
+Two more are worth knowing:
+
+- **AWS API Gateway** uses token buckets: in its docs, the "rate" is the refill and the "burst"
+  is the bucket size, applied in layers per client, per method, per account and per Region
+  ([AWS docs](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-request-throttling.html),
+  checked October 2026).
+- **Envoy**, another widely used proxy, has a local rate limit that is a token bucket per Envoy
+  process ([Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/local_rate_limit_filter),
+  checked October 2026).
+
+## Gotchas
+
+**Retry-After means something different in each algorithm.** In a fixed window it is the time
+to the next window; in a sliding log, the time until the oldest entry is 5 seconds old; in a
+token bucket, tokens missing ÷ refill rate. Compute it from the algorithm you run, not from the
+limit's name, or clients come back too early and are rejected again.
+
+**Setting a token bucket from a "per window" limit.** Product asks for "100 per minute"; someone
+configures capacity 100 and refill 100 ÷ 60 a second. A quiet caller can then send 100 at once
+and about 100 more over the next minute, nearly 200 in one minute. If that is too many, lower
+the capacity: the capacity is the burst, not the limit.
+
+**A leaky bucket queue in front of people.** The queue's waits add straight to response time. A
+bucket of 20 at 2 a second makes the last request of a burst wait 19 ÷ 2 = 9.5 seconds, longer
+than many clients' own timeouts, so the caller gives up on a request your server still sends.
+
+**Fixed windows that all reset together.** If every caller's window starts at the top of the
+minute, every limited caller returns at the same instant. Either use a sliding algorithm, or
+start each caller's window at a different offset.
+
+## Trade-offs and when not to use it
+
+Every step from the fixed window towards the sliding log buys accuracy with memory. Every step
+from the window algorithms to the buckets buys burst tolerance at the price of the "in any N
+seconds" promise. The leaky bucket queue buys a smooth stream with waiting time. None of the six
+handles many servers, the wrong key or a store that is down; those are the main page's problems,
+and they matter more than the choice here.
+
+When not to agonise: if your limit is a daily quota or a defence against floods, a fixed window
+is fine. The difference between a token bucket and a sliding counter matters for limits that are
+close to what callers really send.
+
+## Interview corner
+
+"Which rate limiting algorithm would you use?" is rarely the whole question; it opens a system
+design answer. A strong answer names two or three algorithms, says what each stores and how each
+treats bursts, then picks one for the stated requirement and moves on to the distributed design.
+
+**"Explain the difference between a token bucket and a leaky bucket."** The leaky bucket, as a
+queue, makes accepted requests wait and sends them at a fixed rate; the token bucket answers at
+once and allows a burst up to its capacity, because it saves tokens while the caller is quiet.
+Then the twist that impresses: the leaky bucket as a meter makes the same decisions as a token
+bucket, so ask whether accepted requests wait.
+
+**"How much memory for 10 million keys?"** A token bucket in a Redis hash (a small record of
+named fields), with Redis's per-key overhead, is perhaps 100 bytes per key. 10,000,000 × 100
+bytes = 1,000,000,000 bytes, about 1 GB: one Redis server holds it. A sliding log with 1,000
+entries of about 16 bytes is 1,000 × 16 = 16,000 bytes per key, and 10,000,000 × 16,000 bytes is
+160,000,000,000 bytes, 160 GB: it does not fit on one server. The sliding counter is two whole
+numbers per key, close to the token bucket.
+
+**"Why does a fixed window allow twice the limit?"** Draw the edge: a full window's worth right
+before the boundary and another right after, each counted against a different window.
+
+## Check yourself
+
+<details>
+<summary>1. A fixed window allows 100 per minute. What is the most a caller can get through in 2 seconds, and when?</summary>
+
+200. It sends 100 in the last second of one minute and 100 in the first second of the next. Each
+window's counter says 100 of 100, so all 200 pass within about 2 seconds.
+
+</details>
+
+<details>
+<summary>2. A token bucket holds 10 and refills 2 a second. The caller has been quiet for a minute and sends 15 at once. How many pass, and when can the next one go?</summary>
+
+10 pass: the bucket is full at 10 (a minute of refill is capped at the capacity). The other 5
+are rejected. One token is missing, and tokens arrive at 2 a second, so the next request can
+pass after 1 ÷ 2 = 0.5 seconds.
+
+</details>
+
+<details>
+<summary>3. The same 15 requests reach a leaky bucket queue that holds 10 and drains 2 a second. What changes?</summary>
+
+The same 10 are accepted and the same 5 rejected, but the 10 do not pass at once: they leave
+one every 1 ÷ 2 = 0.5 seconds, at 0, 0.5, 1.0 … 4.5 seconds. The last one waits 9 × 0.5 = 4.5
+seconds.
+
+</details>
+
+<details>
+<summary>4. A sliding window counter (limit 10 per 10 s) saw 10 requests last window. You are 30% into the current window, which has 4 so far. Is the next request allowed?</summary>
+
+The share of the previous window still inside is 1 − 0.3 = 0.7, so it counts 10 × 0.7 = 7 of
+them. Add the current 4: the estimate is 7 + 4 = 11. With this request it would be 12, over 10,
+so it is rejected.
+
+</details>
+
+<details>
+<summary>5. Your nginx config says `rate=10r/s burst=20`. Users complain that some requests take two seconds. Why, and what one word fixes it?</summary>
+
+Without `nodelay`, nginx queues up to 20 requests above the rate and lets them out at 10 a
+second, so the twentieth waits about 20 ÷ 10 = 2 seconds. Adding `nodelay` serves them at once;
+the same requests are still accepted and rejected.
+
+</details>
+
+## Recap
+
+- Every algorithm is a different meaning of **"recently"**, and that meaning decides what it
+  stores per caller.
+- **Fixed window**: one counter per slot; cheapest; up to twice the limit at an edge.
+- **Sliding log**: exact, one stored time per request. **Sliding counter**: two counters and an
+  even-spread guess; nearly exact.
+- **Leaky bucket queue**: accepted requests wait and leave at a fixed pace. **Token bucket**:
+  saved tokens let a burst through at once; at most capacity + rate × T in T seconds.
+- The **leaky bucket meter**, nginx's `nodelay`, and **GCRA** all make the token bucket's
+  decisions; ask whether accepted requests wait.
+- Compare settings by running **the same input through both**, as with `burst=4` with and
+  without `nodelay`.
+
+## Where to go next
+
+<NextTopics items={[
+  { slug: 'rate-limiting', why: 'Back to the main page: many servers sharing one limit, the race between them, the key to count, and what to do when the store is down.' },
+  { slug: 'load-shedding', why: 'When the whole system, not one caller, is overloaded: rejecting work by priority to stay alive.' },
+  { slug: 'backpressure', why: 'The leaky bucket\'s idea of waiting instead of rejecting, applied to pipelines you control end to end.' },
+  { slug: 'rate-limiter-service', why: 'A rate limiter as a shared service for many teams, with rules, storage and failover.' },
+  { slug: 'llm-rate-limits', why: 'Token buckets counted in language model tokens per minute.' },
+]} />
+
+## Further reading
+
+**Specs & official docs**
+
+- [nginx `ngx_http_limit_req_module` (checked October 2026)](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html) — `rate`, `burst`, `nodelay`, the zone size and the 503 default.
+- [AWS API Gateway throttling (checked October 2026)](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-request-throttling.html) — rate and burst as a token bucket's refill and size.
+- [Envoy local rate limit filter (checked October 2026)](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/local_rate_limit_filter) — a token bucket per proxy process.
+- [Redis: build 5 rate limiters with Redis (2026)](https://redis.io/tutorials/howtos/ratelimiting/) — each algorithm as a Lua script, and the two meanings of "leaky bucket".
+
+**Engineering blogs**
+
+- [Cloudflare: Counting things, a lot of different things (2017, kept as history)](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/) — the sliding window counter and its measured error.
+
+**Explainers**
+
+- [smudge.ai: Rate limiting algorithms (2024)](https://smudge.ai/blog/ratelimit-algorithms) — interactive demos of windows and buckets.

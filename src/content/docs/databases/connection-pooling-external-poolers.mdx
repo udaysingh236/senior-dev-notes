@@ -1,0 +1,696 @@
+---
+title: External Connection Poolers
+description: How a pooler such as PgBouncer lets hundreds of app processes share a few PostgreSQL connections, explained with one small setup and measured on PostgreSQL 16. Session, transaction and statement mode side by side, a real pgbouncer.ini decoded line by line, what sharing a connection between clients breaks (SET, advisory locks, prepared statements), and how RDS Proxy, Supavisor and Figma's PGKeeper handle it.
+tagline: How many apps share a few database connections through one program in the middle, and what that sharing changes for your queries.
+difficulty: intermediate
+track: databases
+prerequisites: [connection-pooling, latency-vs-throughput]
+next: [serverless-cold-starts-and-limits, timeouts, n-plus-one-queries]
+lastReviewed: 2026-12-07
+sidebar:
+  order: 8.5
+---
+
+import Figure from '../../../components/Figure.astro';
+import NextTopics from '../../../components/NextTopics.astro';
+import MentalModel from '../../../components/diagrams/connection-pooling-external-poolers/MentalModel.astro';
+import PoolModes from '../../../components/diagrams/connection-pooling-external-poolers/PoolModes.astro';
+
+## The question
+
+Your API runs as 200 copies, and each copy keeps a pool of 5 database connections. That is
+200 × 5 = 1,000 connections, but the database accepts 100, and, with 4 cores, does its best work with
+about 8 busy at once. Shrinking each pool to 1 still leaves 200, and leaves each copy able to send only one query
+at a time. How can 200 apps, or 2,000 short-lived functions, share 8 connections?
+
+The answer is a program in the middle, an **external pooler**. Every app connects to the pooler
+instead of to the database. Those connections are cheap, because the pooler is not a database. The
+pooler keeps a few real connections to the database and lends one to an app only while that app is
+actually doing database work, usually for one transaction. Most apps, most of the time, are between
+transactions and hold nothing. The price is that apps now take turns on shared connections, and
+whatever one app leaves on a connection, the next app finds there.
+
+This page builds on [Connection Pooling](/databases/connection-pooling/): what a connection,
+a transaction, a lock and a pool are, why the database wants few busy connections, and the
+connection budget across many app servers.
+
+## The idea in plain words
+
+### The picture: meeting rooms and a front desk
+
+Picture an office building with 4 meeting rooms and 200 employees. Nobody owns a room. A front desk
+hands out room keys.
+
+**Rule one: keep the room all day.** You get a key when you arrive at work and return it when you go
+home. Four people get rooms; the other 196 wait at the desk all day, even though most of the rooms
+sit empty while their owners are at lunch or at their desks.
+
+**Rule two: one room per meeting.** You get a key for one meeting and return it when the meeting
+ends. Between meetings you hold nothing. Four rooms now serve all 200 people, because each person
+needs a room only for a short meeting now and then.
+
+**Rule three: one room per sentence.** You return the key after every sentence. Rooms are never idle,
+but nobody can hold a conversation.
+
+**The catch with rule two.** Nobody cleans the rooms between meetings. If one person writes "all
+meetings end in 5 minutes" on the whiteboard, the next person in that room follows it. If someone
+locks a cupboard and leaves, the cupboard stays locked for everyone after them.
+
+Each part of the picture is a part of a real pooler:
+
+| In the picture | In the real system |
+|---|---|
+| The 200 employees | App processes or functions, each with a **client connection** to the pooler |
+| The 4 meeting rooms | The pooler's **server connections** to the database |
+| The front desk | The pooler, a separate program such as PgBouncer |
+| Rule one: the room all day | **Session mode**: a server connection is yours while you are connected |
+| Rule two: one room per meeting | **Transaction mode**: a server connection is yours for one transaction |
+| Rule three: one room per sentence | **Statement mode**: a server connection is yours for one statement |
+| Writing on the whiteboard | Changing a setting with `SET` on the connection |
+| Locking a cupboard | Taking an **advisory lock**, a lock that lasts until the session ends |
+| Nobody cleans between meetings | The next client inherits what the last one left on the connection |
+
+The picture stops working in one place. A person waiting for a room notices the wait. An app
+waiting for a server connection usually does not: the pooler holds its query in a line, and to the
+app it only looks like a slower query.
+
+### One small setup: 10 clients, 4 server connections
+
+Now the real thing, with numbers fixed once. A pooler has 4 server connections to the database. Ten
+clients connect to it. Each client runs 3 short transactions, each taking about 1 ms, and after each
+one it sits idle for 200 ms, the way a web request might spend most of its time elsewhere. So one
+client is busy for about 3 × (1 + 200) = 603 ms in total, and in a transaction for only
+3 × 1 = 3 ms of that.
+
+**Scenario 1: 4 clients, session mode.** Each of the 4 clients gets its own server connection and
+keeps it until it disconnects. Nobody waits. With no more clients than
+server connections, the mode makes no difference.
+
+**Scenario 2: the edge. 10 clients, session mode.** Only 4 can hold a server connection; the other 6
+wait until a whole client finishes and disconnects:
+
+| Time | Holding server connections | Waiting at the pooler |
+|---|---|---|
+| 0 to about 600 ms | clients 1 to 4 | clients 5 to 10 |
+| about 600 to 1,200 ms | clients 5 to 8 | clients 9, 10 |
+| about 1,200 to 1,800 ms | clients 9, 10 (2 connections stay unused) | nobody |
+
+The 10 clients need 3 rounds of about 600 ms, so about 3 × 600 = 1,800 ms. During all of it, the
+server connections are in a transaction for only 3 ms of every 603 ms each client holds them:
+3 ÷ 603 = 0.005, about half a percent of the time. The rest is idle time that nobody else can use.
+
+**Scenario 3: the same 10 clients, transaction mode.** A server connection goes back to the pooler
+the moment a transaction commits:
+
+| Time | Server connections in a transaction | What happens |
+|---|---|---|
+| 0 ms | 4 (clients 1 to 4) | all 10 start a transaction; 6 wait at the pooler |
+| 1 ms | 4 (clients 5 to 8) | clients 1 to 4 commit and go idle; their connections go to 5 to 8 |
+| 2 ms | 2 (clients 9, 10) | 9 and 10 get connections; every client has had its first transaction |
+| 3 to 200 ms | 0 | all 10 clients are idle; the 4 server connections are free |
+| about 200 ms | 4, then the rest | the second transactions start, and the same 3 ms shuffle repeats |
+
+Every client finishes after about 600 ms, the time its own work takes, and the longest any client
+waited for a connection was about 2 ms.
+
+We ran exactly this setup through PgBouncer 1.22, with the same input through both modes. Here are
+the results side by side:
+
+| The same 10 clients, 4 server connections | Session mode | Transaction mode |
+|---|---|---|
+| All 10 clients done in | 1,823 ms | 614 ms |
+| Longest wait for a server connection | about 1,200 ms (clients 9, 10) | about 2 ms |
+| What one client's `SET` reaches | only that client | whichever client gets the connection next |
+
+What to notice: transaction mode finished in a third of the time (614 ÷ 1,823 = 0.34) with the same 4
+server connections, because idle clients stopped holding them. The last row is the price.
+
+**Scenario 4: over the edge. A client leaves something behind.** Shrink the pool to 1 server
+connection, so every client shares it, and stay in transaction mode. Client A runs
+`SET statement_timeout = 50`, a setting that cancels any statement running longer than 50 ms, and
+disconnects. Client B connects and runs a query that takes 100 ms:
+
+| Step | Client | Server connection | What happens |
+|---|---|---|---|
+| 1 | A | backend 1513 | runs `SET statement_timeout = 50`; the setting is stored on the connection |
+| 2 | A | back in the pool | A disconnects; nobody resets the connection |
+| 3 | B | backend 1513 | B's 100 ms query is cancelled after 50 ms: "canceling statement due to statement timeout" |
+
+Client B never set a timeout. It got one anyway, from a client it has never heard of. Part 2 shows the
+full output and the safe ways to write such code.
+
+Here is the whole idea as one picture:
+
+<Figure caption="Apps connect to the pooler, not to the database. In transaction mode, only the apps in a transaction right now hold a server connection; idle apps hold nothing, so the database sees a few connections whatever the number of apps.">
+  <MentalModel />
+</Figure>
+
+### One thing beginners often confuse
+
+"A pooler makes the database faster." It does not. Every query still runs on the same database with
+the same cores. A pooler changes *how many* queries reach the database at once and *where the rest
+wait*: in the pooler's line instead of inside the database. Part 2 measures when that helps the
+database and when it costs it work.
+
+The second wrong idea is "the pooler is invisible to my app". In session mode it nearly is. In
+transaction mode your app's connection to the pooler is no longer one connection to the database:
+two transactions on it may run on two different server connections.
+
+## The building blocks
+
+### A proxy
+
+**What it is.** A **proxy** is a program that sits between a client and a server, receives the
+client's messages and passes them on, as if it were the server.
+
+**Why it exists here.** To share connections between many apps, something outside every app has to
+own the real connections. A proxy speaks the database's protocol to the apps, so they connect to it
+with their normal driver and do not know the difference.
+
+**Example.** Your app's connection string says `host=pgbouncer.internal port=6432` instead of
+`host=db.internal port=5432`. Nothing else in the app changes; its queries now travel app → pooler →
+database, and the rows come back the same way.
+
+**The precise version.** PgBouncer speaks PostgreSQL's **wire protocol**, the exact format of the
+messages a PostgreSQL client and server exchange, on both sides. It checks the
+client's password itself, reads each message far enough to know where transactions begin and end,
+and forwards it on a server connection. It is **single-threaded**: all its work runs as one line of
+work on one core, which keeps it simple and fast per message, and caps one instance at one core.
+
+### Client connections and server connections
+
+**What it is.** A **client connection** goes from an app to the pooler; a **server connection** goes
+from the pooler to the database.
+
+**Why it exists.** The two kinds cost very different amounts. A client connection costs the pooler
+a few kilobytes of memory. A server connection costs the database a process, about 1.3 MB of memory
+(we measured 1.29 MB per idle backend) and one of its `max_connections` slots.
+
+**Example.** 2,000 client connections, each costing a few kilobytes, add up to a few megabytes in
+PgBouncer. The same 2,000 as server connections would need 2,000 processes and 2,000 × 1.29 MB =
+2,580 MB, about 2.6 GB, on the database, and a `max_connections` of 2,000.
+
+**The precise version.** The pooler keeps a separate pool of server connections for each pair of
+database and user. `max_client_conn` caps the client side; `default_pool_size` caps each pool of
+server connections. The rest of this page is about one question: *when does a server connection go
+back from a client to the pool?*
+
+### Session state
+
+**What it is.** **Session state** is everything the database remembers about one connection beyond
+the data in its tables.
+
+**Why it matters here.** In the parent page, a connection belonged to one request at a time, and its
+state followed the connection. Behind a pooler in transaction mode, one client's state can reach
+another client, so you need to know what counts as state.
+
+**Example.** Client A runs `SET statement_timeout = 50`. From then on, every statement on that
+connection is cancelled after 50 ms, until someone runs `RESET` or the connection closes. That 50 is
+session state.
+
+**The precise version.** The common kinds of session state in PostgreSQL:
+
+- settings changed with `SET`, such as `statement_timeout` or `search_path` (which picks the
+  **schema**, a named group of tables, that queries look in first);
+- **advisory locks** taken with `pg_advisory_lock`: locks on a number of the app's own choosing, not
+  on a row, used to coordinate the app's own work, such as making sure only one copy of a nightly job
+  runs; they last until they are unlocked or the session ends;
+- `LISTEN`, which subscribes the session to a named channel: whenever another session runs `NOTIFY`
+  on that channel, the database sends a short message to every session listening, so the app hears
+  about a change without asking again and again;
+- temporary tables, which exist only for one session;
+- **prepared statements**: queries the database has read and planned once and kept under a name.
+  Many drivers create them on their own, inside the messages they send, without you writing
+  `PREPARE`; Part 2 explains both kinds.
+
+For most of these there is a second form that ends with the transaction, such as `SET LOCAL` instead
+of `SET`; a few, such as `LISTEN`, have no such form at all. Part 2 lists both cases. This is the list
+to check before you move an app behind a pooler in transaction mode.
+
+:::tip[If you stop here]
+- An **external pooler** is a program between many apps and the database. Apps open cheap **client
+  connections** to it; it keeps a few **server connections** to the database and lends them out.
+- **Session mode** lends a server connection for as long as the client is connected; it saves the
+  cost of opening connections, not their number.
+- **Transaction mode** lends a server connection for one transaction, so idle clients hold nothing
+  and a few connections serve hundreds of clients. Our 10 clients finished in 614 ms instead of
+  1,823 ms on the same 4 connections.
+- The price of transaction mode: a `SET`, an advisory lock or a temporary table left by one client
+  is still there for the next one. Keep such state inside a transaction.
+- Clients notice the pooler only through its line: a query may wait there for a free server
+  connection.
+:::
+
+The one sentence to remember: **a pooler lends a connection for one transaction, so anything you
+leave on it outside a transaction, you leave for a stranger.**
+
+## Going deeper
+
+Part 1 used 10 clients. In production the questions are sharper. Behind a pooler with 8 server
+connections, 512 clients did 41% more write transactions a second than 512 direct connections, yet
+their median wait got worse; why both? Why did the same pooler cut throughput by almost half with
+only 8 clients? And why did prepared statements, which most drivers use without being asked, fail
+outright in transaction mode until 2023?
+
+The measurements on this page come from two scripts. The throughput numbers come from the parent
+page's run on a PostgreSQL 16 database with 4 virtual CPUs and PgBouncer 1.22
+([`examples/connection-pooling/postgres`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/connection-pooling/postgres));
+the pool modes, session state and prepared statements come from
+[`examples/connection-pooling-external-poolers`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/connection-pooling-external-poolers).
+
+### The map: three pool modes
+
+Every pooler answers one question: when does a server connection go back from a client to the pool?
+The answer is its **pool mode**. Here are all three on one map, from the one closest to the pool in
+your app to the cleverest:
+
+| Mode | Server connection returns when | Saves | Breaks | PgBouncer |
+|---|---|---|---|---|
+| Session | the client disconnects | the cost of opening connections | nothing | the default |
+| Transaction | the client's transaction ends | the number of connections | session state left outside a transaction | `pool_mode = transaction` |
+| Statement | each statement ends | the most connections | any transaction of more than one statement | `pool_mode = statement` |
+
+The sections below take them in that order. The figure shows two clients, A and B, each running two
+short transactions with idle time between them, under the first two modes.
+
+<Figure caption="In session mode each client owns a server connection while it is connected, idle or not. In transaction mode a server connection is lent for one transaction, so idle clients cost nothing, and whatever a client leaves on the connection is still there for the next one.">
+  <PoolModes />
+</Figure>
+
+## The obvious fix, and why it breaks
+
+**"Raise `max_connections` to 2,000."** The connections fit, but then up to 2,000 queries can be
+inside the database at once. The parent page measured where that leads: with 512 busy connections, a
+write test finished about a third of the transactions it did with 8, and the slowest request in 100
+took 1.7 seconds.
+
+**"Give every app a pool of 1."** With 200 copies, that is still 200 connections, over the 97 slots
+applications get by default (100 minus 3 for administrators). Each copy can also run only one query
+at a time, so one slow request blocks every other request in that copy. And serverless functions,
+small pieces of code a cloud platform starts on demand, can number in the thousands, each with its
+own connection.
+
+## How it works, piece by piece
+
+### Session mode: an app pool in a separate process
+
+Session mode is the pool you already know from the parent page, moved out of the app. A connecting client
+gets a server connection from PgBouncer, already open, and keeps it until it disconnects. Then PgBouncer cleans the connection with `DISCARD ALL`, its
+default `server_reset_query`, which clears every kind of session state, and lends it to the next
+client.
+
+**What it saves:** the 2–10 ms of opening a connection, for clients that connect often and briefly,
+such as scripts, cron jobs or an app without its own pool. **What it does not save:** the number of
+connections. Scenario 2 showed it: 10 clients on 4 connections ran in three rounds, because idle
+clients kept their connection. Use it when clients need every session feature and you mainly want
+to stop paying for connection setup.
+
+### Transaction mode: a connection per transaction
+
+In transaction mode PgBouncer watches the messages on each client connection. When a client starts a
+transaction (or sends a single statement outside one), the pooler lends it a server connection.
+When the transaction commits or rolls back, the connection goes straight back to the pool, without
+`DISCARD ALL`, and the client holds nothing until its next transaction. Scenario 3 was this.
+
+To see what that does under load, we ran the parent page's two tests through PgBouncer in
+transaction mode with 8 server connections, against the same database with 512 clients: the same
+input, direct and through the pooler. ("p50" is the median time; "p99" is the time only 1 request in
+100 was slower than.)
+
+| 512 clients | Direct: transactions/s, p50, p99 | Through PgBouncer: transactions/s, p50, p99 |
+|---|---|---|
+| `tpcb-like` writes | 2,370, 93 ms, 1,667 ms | 3,347, 152 ms, 199 ms |
+| 2 ms CPU query | 1,826, 186 ms, 624 ms | 1,826, 280 ms, 331 ms |
+
+What to notice: for the writes, more transactions a second and a p99 about 8 times shorter
+(1,667 ÷ 199 = 8.4); for both, a worse median; for the 2 ms CPU query, no gain in throughput at all.
+
+The CPU query gained nothing because it takes no locks: the only thing its transactions compete for
+is the 4 cores, and both runs kept all 4 busy, so both finished the same 1,826 a second. A pooler
+cannot add cores. All it changed there was the order of waiting, which cut the p99 from 624 ms to
+331 ms. The writes gained because they compete for 10 rows as well as for the cores.
+
+PgBouncer did not make the database faster. It kept only 8 transactions inside the database at once,
+so the writes stopped fighting over the same row locks and the database finished 3,347 ÷ 2,370 =
+1.41 times as many, 41% more. And it served its line in order, so nobody's wait ran to 1.7 seconds.
+
+The median got worse because the waiting moved. Little's law, from the latency page, says the time
+each transaction takes is the number of clients waiting or running divided by the number finished
+per second: 512 clients ÷ 3,347 transactions a second = 0.153 s, about 150 ms, wherever the waiting
+happens. Direct, the average was even longer, 512 ÷ 2,370 = 0.216 s, but it was spread unevenly:
+half the transactions finished within 93 ms while the slowest waited 1.7 s. Through the pooler,
+almost everyone waits about the same 150 ms.
+
+The pooler also has a price when there are few clients. With only 8 clients, the same `tpcb-like`
+test ran 3,813 transactions a second through PgBouncer against 6,598 direct, a little more than half
+(3,813 ÷ 6,598 = 0.58). Each of the test's 7 statements makes an extra hop through a process that
+shared the same 4 cores with everything else. An external pooler earns its place when there are many
+more clients than the database can serve at once, not before.
+
+### Statement mode: a connection per statement
+
+Statement mode returns the server connection after every statement, so a transaction of more than
+one statement is impossible: PgBouncer refuses it. It fits only clients that send single statements
+and never need a transaction around them, which rules out most application code. In practice you
+will meet transaction mode far more often, and session mode for the clients that cannot live with it.
+
+### What transaction mode breaks: session state
+
+Scenario 4 showed one client's `SET` reaching another. Here is the full run from our script, with one
+server connection shared by every client, so the effect is certain rather than occasional:
+
+```text
+client A: backend 1513, ran SET statement_timeout = 50
+client B: backend 1513, statement_timeout 50ms
+client B: ERROR:  canceling statement due to statement timeout
+client C took advisory lock 42 and disconnected; held by backend 1513
+-- the safe forms, scoped to one transaction:
+client D: statement_timeout 0, advisory locks held: 0
+```
+
+Read it like this. All four clients got the same backend, process number 1513. Client A's setting
+was still in force for client B, so B's 100 ms query was cancelled after 50 ms. Client C took
+advisory lock 42 with `pg_advisory_lock` and disconnected, and the lock outlived C's connection: any
+other client asking for lock 42 would now wait forever. (The script then cleans the connection by
+hand.) Client D ran the safe forms in one transaction, `SET LOCAL statement_timeout = 50` and
+`pg_advisory_xact_lock(42)`; both ended at `COMMIT`, so the next client saw no timeout and no lock.
+
+The same rule covers the rest of Part 1's list:
+
+| Session state | Leaks in transaction mode? | The form that is safe |
+|---|---|---|
+| `SET` a setting | yes | `SET LOCAL` inside the transaction, or set it per user or database |
+| `pg_advisory_lock` | yes, until unlocked | `pg_advisory_xact_lock`, released at commit |
+| `LISTEN` | the notifications go to whoever holds the connection | a separate session-mode connection for listeners |
+| Temporary tables | yes, visible to the next client | `CREATE TEMP TABLE ... ON COMMIT DROP` |
+| SQL `PREPARE` | yes, or missing on the next connection | prepared statements created by the driver, with tracking on (next section) |
+
+What to notice: every safe form ties the state to the transaction, the one unit transaction mode
+promises to keep together.
+
+### Prepared statements
+
+**What it is.** A **prepared statement** is a query the database has read and planned once and kept
+under a name, so later runs send only the name and the values.
+
+**Why it exists.** Reading and planning a query takes time on every run; a busy endpoint that runs
+the same query thousands of times a second saves that work by preparing it once. It also keeps values
+apart from the SQL text, which is one defence against SQL injection.
+
+**Example.** A driver sends "prepare `P_0` as `SELECT * FROM orders WHERE user_id = $1`" once, then
+"run `P_0` with 42", "run `P_0` with 43", and so on, on the same connection.
+
+**The precise version.** Many **drivers**, the libraries your app uses to talk to the database, do
+this for every query inside the protocol's messages, without you writing `PREPARE`. In transaction
+mode that used to fail: `P_0` was prepared on one server connection and the next run landed on
+another, where `P_0` did not exist, or a different client's `P_0` already did.
+
+PgBouncer 1.21 (2023) learned to track prepared statements and prepare them again on whichever server
+connection a client lands on, and 1.24 (January 2025) turned this on by default with
+`max_prepared_statements = 200`
+([PgBouncer changelog](https://www.pgbouncer.org/changelog.html)). Our script ran the same input, 16
+clients preparing every query for 5 seconds, with tracking off and on:
+
+```text
+max_prepared_statements = 0: prepared statement "P_0" already exists
+max_prepared_statements = 200: tps = 35493
+```
+
+With tracking off, the run stopped at once; with it on, it ran 35,493 transactions a second. If you
+run a PgBouncer older than 1.24, set `max_prepared_statements` yourself.
+
+### Decoding a real pgbouncer.ini
+
+Here is a PgBouncer configuration of the kind you will find in front of a production database, the
+file our script runs:
+
+```ini title="pgbouncer.ini"
+; runnable version: examples/connection-pooling-external-poolers/pgbouncer.ini
+[databases]
+shop = host=127.0.0.1 port=5432 dbname=shop
+
+[pgbouncer]
+listen_addr = 127.0.0.1
+listen_port = 6432
+auth_type = scram-sha-256
+auth_file = /etc/pgbouncer/userlist.txt
+pool_mode = transaction
+default_pool_size = 8
+max_client_conn = 2000
+query_wait_timeout = 5
+server_lifetime = 3600
+server_idle_timeout = 600
+max_prepared_statements = 200
+```
+
+Line by line, with what each one means in this page's terms and PgBouncer's default where the file
+changes it (from the [PgBouncer configuration docs](https://www.pgbouncer.org/config.html), checked
+December 2026):
+
+| Line | What it means | Default |
+|---|---|---|
+| `shop = host=... dbname=shop` | clients that ask for database `shop` are sent to this real database | |
+| `listen_port = 6432` | apps connect here instead of to the database's 5432 | 6432 |
+| `auth_type`, `auth_file` | the pooler checks client passwords itself, against this list | |
+| `pool_mode = transaction` | a server connection returns after each transaction | `session` |
+| `default_pool_size = 8` | at most 8 server connections per database and user: about twice the database's 4 cores | 20 |
+| `max_client_conn = 2000` | up to 2,000 client connections in total | 100 |
+| `query_wait_timeout = 5` | a client waiting more than 5 s for a server connection is disconnected with an error: the pooler's acquire timeout | 120 s |
+| `server_lifetime = 3600` | close a server connection after an hour, so connections move after a failover | 3,600 s |
+| `server_idle_timeout = 600` | close a server connection unused for 10 minutes | 600 s |
+| `max_prepared_statements = 200` | track up to 200 prepared statements per server connection | 0 in 1.22, 200 from 1.24 |
+
+What to notice: the two lines that change behaviour most are `pool_mode` and `default_pool_size`,
+and the default for `query_wait_timeout` lets a client wait two minutes, far longer than most request
+deadlines. Set it below them.
+
+Two sizing rules follow from the file. First, `default_pool_size` is per database *and user*: three
+app users on the same database get three pools of 8, so 3 × 8 = 24 server connections. Count every
+pool against the database's budget, or cap them all at once with `max_db_connections`, which limits
+the server connections to one database across every user's pool. Second, one PgBouncer process uses one core, because it is
+single-threaded. When it runs out, run several PgBouncer processes on the same port with
+`so_reuseport = 1`, which lets the operating system spread new client connections between them; each
+process then keeps its own pools, so the server connections multiply by the number of processes.
+
+### Neighbours: what a pooler is not
+
+Two neighbours get confused with an external pooler. Now that the modes are clear, here is how each
+differs.
+
+**A pool inside your app.** It lends connections the same way, but only to requests in its own
+process. A connection idle in pod 1 cannot serve a request waiting in pod 2, which is why 200 pods
+need 200 pools however idle most of them are.
+
+**A TCP load balancer.** A TCP load balancer, such as HAProxy, passes
+each client connection through to its own server connection. It spreads connections over several
+databases; it does not reduce them. Two hundred clients still means 200 database connections.
+
+The neighbours, with one line to remember each: a pool in your app shares connections within one
+process; a load balancer spreads connections, one for one, over servers; a pooler shares a few
+connections between many processes.
+
+## Choosing between them
+
+The table puts the options side by side. What to notice: each row down shares more and keeps less of
+the session.
+
+| Setup | What it saves | What it costs | Pick it when |
+|---|---|---|---|
+| Pooler, session mode | connection setup for short-lived clients | an extra hop; idle clients still hold a connection | clients that need session features |
+| Pooler, transaction mode | connections: many clients, few server connections | an extra hop per statement; session state leaks | many pods or serverless functions, short transactions |
+| Pooler, statement mode | the most connections | no transactions of more than one statement | single-statement clients only |
+| Managed proxy (RDS Proxy, Supavisor) | the same as transaction mode, run for you | falls back to one connection per client when it cannot share safely | you already run on that platform |
+
+How to choose: keep a small pool inside every app, and put a pooler in transaction mode in front of
+the database once the sum of all pools no longer fits the budget, connection counts swing with
+autoscaling, or serverless functions connect. Check the app for the session state in the table
+above first. Give the few clients that need session features (a `LISTEN`er, a migration tool) a
+session-mode database entry or a direct connection.
+
+## Run it yourself
+
+Everything in Part 1 and the session-state, prepared-statement and configuration sections comes from
+one script, which starts a throwaway PostgreSQL and a PgBouncer using the `pgbouncer.ini` above:
+
+```text
+$ ./modes.sh
+PgBouncer 1.22.0
+
+== 1. Same clients, two pool modes: 10 clients, 4 server connections
+   each client runs 3 short transactions with 200 ms of idle time after each one
+   shop_session  all 10 clients done in  1823 ms
+   shop_tx       all 10 clients done in   614 ms
+```
+
+It needs PostgreSQL 16 or later and PgBouncer 1.21 or later, runs in about 30 seconds, and prints the
+two output blocks shown earlier as its parts 2 and 3. The full script and our output are in
+[`examples/connection-pooling-external-poolers`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/connection-pooling-external-poolers).
+
+## How real systems do it
+
+**Amazon RDS Proxy**, the pooler for Amazon's managed database service, shares server connections
+after each transaction by default, which AWS calls **multiplexing**: many client connections taking
+turns on a few server connections. It handles the session-state problem by **pinning**: when it
+cannot tell whether reusing a server connection is safe, it ties the client to one server connection
+until the client disconnects, which turns that client back into session mode. For PostgreSQL, one
+`SET` is enough to pin a session. The metric `DatabaseConnectionsCurrentlySessionPinned` in
+CloudWatch, AWS's monitoring service, shows how much sharing you have lost
+([AWS docs](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html)).
+
+**Supabase** built Supavisor, a pooler written in Elixir (a language built to run very many small
+tasks at once), for platforms with huge numbers of mostly idle clients. Their 2023 test held one
+million client connections open through the pooler, funnelled into 400 connections on one database
+with 64 virtual CPUs ([Supabase, 2023](https://supabase.com/blog/supavisor-1-million)). That is
+1,000,000 ÷ 400 = 2,500 clients per server connection: transaction mode's idea at its extreme.
+
+**Figma** ran PgBouncer in front of its PostgreSQL databases and in 2026 replaced it with PGKeeper, a
+pooler written in Go
+([Figma, 2026](https://www.figma.com/blog/pgkeeper-building-the-bouncer-we-needed-for-postgres/)).
+Their reasons match this page's trade-offs. PgBouncer's single thread capped how far one instance
+could grow. It could not put important traffic ahead of misbehaving traffic. And nothing stopped a
+**reconnection storm**: after an outage, every pooler reopening its connections at once and
+overloading the database again. PGKeeper limits how fast connections are opened and closed and lets
+queries in by priority. Figma gives each database a pool of about 100 connections, sized for its own production
+database machines, which are far larger than our 4-core test database, and shared by
+hundreds of copies of the service that routes queries: the parent page's budget idea at large scale.
+
+## Gotchas and war stories
+
+:::danger[Client deadlines and the pooler's queue must agree]
+On 10 October 2026, Inngest's poolers lost almost all their database connections twice. Some
+lookups had short deadlines. When one expired while its query was still waiting in PgBouncer's line,
+the driver cancelled it by closing its client connection. PgBouncer later ran the abandoned query
+anyway, then closed that server connection instead of returning it. Each pooler opened new server
+connections one at a time, so they were destroyed faster than they were replaced
+([Inngest, 2026](https://www.inngest.com/blog/2026-10-15-incident-report-for-october-9-and-10-2026)).
+Know what your driver does when a deadline expires, keep client deadlines longer than the pooler's
+normal queue time, and alert on server connections being opened and closed, not only on how many
+are open.
+:::
+
+:::caution[A pinned proxy is a direct connection with extra steps]
+Behind RDS Proxy, an **ORM** (object-relational mapper: a library such as SQLAlchemy or Prisma
+that turns objects in your code into SQL) that runs a `SET` when it connects pins every session, so the proxy keeps
+one server connection per client and the database sees as many connections as before, plus the extra
+hop. Watch the pinning metric after the first deploy behind a proxy, and move such settings into the
+database user's defaults (`ALTER ROLE ... SET`).
+:::
+
+:::caution[The pooler is now on every query's path]
+One PgBouncer process is one core and one point of failure. If it is saturated, every query waits
+behind it while the database looks idle. Run at least two, watch their CPU as you would the
+database's, and remember that each extra process brings its own pools of server connections.
+:::
+
+## Trade-offs and when not to use it
+
+A pooler trades session features and one network hop for far fewer database connections. That is a
+good trade when clients are many and mostly idle: hundreds of pods, thousands of functions. It is a
+bad one with a few long-running app servers that already have well-sized pools, where the extra hop
+costs throughput, as the 8-client run measured.
+
+A pooler does not fix slow queries or long transactions. A transaction that holds a lock for a
+minute holds a server connection for a minute too, and the clients queued behind it wait in the
+pooler instead of the database; the parent page's Inngest incident from September 2026 shows the
+pools filling exactly that way. And it adds a component that must be sized, monitored and kept
+highly available like the database itself.
+
+## Interview corner
+
+Poolers come up when a design has many app servers or serverless functions and one PostgreSQL. A
+strong answer names the mode and its price, not only "add PgBouncer".
+
+- **"We have 300 pods and the database allows 500 connections. What would you do?"** Work out the
+  busy connections the database wants (about twice its cores), then put a pooler in transaction mode
+  in front with pools of about that size, keep small pools in the pods, and set the pooler's queue
+  timeout below the request deadline.
+- **"What breaks with PgBouncer in transaction mode?"** Session state: `SET`, advisory locks,
+  `LISTEN`, temporary tables and SQL `PREPARE`. Protocol-level prepared statements work from 1.21
+  with tracking on, the default from 1.24.
+- **"Why would a pooler make things slower?"** With few clients, each statement takes an extra hop,
+  and the pooler is one more process sharing CPU. It pays off only when clients outnumber what the
+  database can serve at once.
+
+## Check yourself
+
+<details>
+<summary>1. After moving to PgBouncer in transaction mode, some queries fail with "canceling statement due to statement timeout", though nobody changed the timeout. What would you look for?</summary>
+
+A client that runs `SET statement_timeout` for its whole session, outside a transaction. In
+transaction mode that setting stays on the server connection and applies to whichever client gets
+it next. Use `SET LOCAL` inside the transaction, set the timeout per role or per database, or set it
+in the pooler's connection settings.
+
+</details>
+
+<details>
+<summary>2. Why did 512 clients through PgBouncer with 8 server connections complete more write transactions per second than 512 direct connections, while the median latency got worse?</summary>
+
+Behind the pooler only 8 transactions were inside the database at once, so they rarely waited on each
+other's row locks and the database did more useful work. The median is set by the line: 512 clients
+sharing about 3,300 transactions a second wait 512 clients ÷ 3,300 transactions per second = about
+0.15 s, or 150 ms, each, wherever the line is. The pooler made the waiting orderly and the slowest
+waits far shorter, not shorter for everyone.
+
+</details>
+
+<details>
+<summary>3. Ten clients each keep a connection open for an hour but run a 2 ms transaction once a second. Session mode or transaction mode, and how many server connections do they need?</summary>
+
+Transaction mode. In session mode each client holds a server connection for the whole hour: 10
+connections, almost all idle. In transaction mode each client needs a connection for 2 ms a second,
+so the ten together need 10 × 2 ms = 20 ms of connection time every second, which one server
+connection covers with 1,000 − 20 = 980 ms to spare. A pool of 2 leaves room for clients that
+happen to arrive together.
+
+</details>
+
+<details>
+<summary>4. A PgBouncer serves 3 app users against one database with default_pool_size = 20 and the database allows 100 connections. Is that safe?</summary>
+
+Each database-and-user pair gets its own pool, so the pooler may open 3 × 20 = 60 server
+connections, which fits under 97. But the database does its best work with about twice its cores
+busy, so on a 4-core database 60 is far too many if all are busy at once. Lower the pool size, or
+cap the total with `max_db_connections`.
+
+</details>
+
+## Recap
+
+- An external pooler lets many apps share a few server connections; apps connect to it with their
+  normal driver.
+- Session mode lends a connection per client and saves setup cost; transaction mode lends one per
+  transaction and saves connections; statement mode forbids multi-statement transactions.
+- On the same 4 connections, 10 mostly idle clients finished in 614 ms in transaction mode against
+  1,823 ms in session mode.
+- With 512 clients, the database did 41% more writes behind a pooler and p99 fell from 1.7 s to
+  0.2 s; with 8 clients, it did about half the work. Poolers pay off only with many clients.
+- In transaction mode, `SET`, advisory locks, `LISTEN` and temporary tables leak to the next client:
+  use `SET LOCAL`, `pg_advisory_xact_lock` and `ON COMMIT DROP`. Track prepared statements.
+- Set `query_wait_timeout` below request deadlines, count `default_pool_size` per database and user,
+  and treat the pooler as part of the database's availability.
+
+## Where to go next
+
+<NextTopics items={[
+  { slug: 'serverless-cold-starts-and-limits', why: 'Functions that start and stop by the thousand, and why they need a pooler or a data API in front of the database.' },
+  { slug: 'timeouts', why: 'How the request deadline, the pooler queue timeout and the statement timeout should fit inside each other.' },
+  { slug: 'n-plus-one-queries', why: 'Every extra query now takes an extra hop through the pooler: the case for fewer, bigger queries.' },
+]} />
+
+## Further reading
+
+**Specs and official docs**
+
+- [PgBouncer configuration](https://www.pgbouncer.org/config.html) (living docs, checked December 2026) — every setting decoded above and its default.
+- [PgBouncer changelog](https://www.pgbouncer.org/changelog.html) (living docs, checked December 2026; 1.25.2 is current, May 2026) — prepared statement tracking in 1.21 and its default in 1.24.
+- [PgBouncer features: SQL feature map for pooling modes](https://www.pgbouncer.org/features.html) (living docs, checked December 2026) — which session features each mode supports.
+- [Amazon RDS Proxy: avoiding pinning](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html) (living docs, checked October 2026) — multiplexing and what pins a session.
+- [PostgreSQL docs: advisory locks](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS) (living docs, checked December 2026) — session-level and transaction-level advisory locks.
+
+**Engineering writing**
+
+- [Crunchy Data: prepared statements in transaction mode for PgBouncer](https://www.crunchydata.com/blog/prepared-statements-in-transaction-mode-for-pgbouncer) (2023) — how 1.21's tracking works.
+- [Figma: PGKeeper, building the bouncer we needed for Postgres](https://www.figma.com/blog/pgkeeper-building-the-bouncer-we-needed-for-postgres/) (2026) — outgrowing PgBouncer, admission by priority, reconnection storms.
+- [Supabase: Supavisor, scaling Postgres to 1 million connections](https://supabase.com/blog/supavisor-1-million) (2023) — many clients, few server connections.
+- [Inngest: incident report for October 9 and 10, 2026](https://www.inngest.com/blog/2026-10-15-incident-report-for-october-9-and-10-2026) (2026) — cancelled queued queries and a pooler that could not rebuild.

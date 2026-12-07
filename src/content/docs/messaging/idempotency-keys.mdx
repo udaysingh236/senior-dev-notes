@@ -1,12 +1,12 @@
 ---
 title: Idempotency Keys
-description: How a server makes sure a payment or any other write happens only once when the same request arrives twice, explained from zero with one payment. Then, in depth, claiming the key with a unique insert, answering 409 while the first try still runs, leases and fencing after a crash, a key of your own for the bank, what to send back to a repeat, how long to keep keys, and the same idea for message consumers.
+description: How a server makes sure a payment or any other write happens only once when the same request arrives twice, explained from zero with one payment. Then, in depth, five server designs from the one everyone writes first to one that survives two copies arriving at once, a crash after the bank said yes and a server that was only slow, plus what to send back to a repeat, how long to keep keys, and the same idea for message consumers.
 tagline: How a server makes sure a payment sent twice is charged only once.
 difficulty: intermediate
 track: messaging
 prerequisites: [rest-api-design, retries-and-backoff, acid-and-isolation-levels]
 next: [delivery-semantics, transactional-outbox, distributed-locks, saga-pattern]
-lastReviewed: 2026-11-09
+lastReviewed: 2026-12-01
 sidebar:
   order: 6
 ---
@@ -34,71 +34,119 @@ The short answer: when you tap Pay, the app makes up a unique label for this one
 that same label with every attempt. The server keeps a table of the labels it has seen and the
 answer it gave for each. A new label means "do the work and save the answer". A label it already
 has means "this is a repeat: send back the saved answer and do not charge again". That label is
-called an **idempotency key**. The rest of Part 1 walks through it slowly; Part 2 shows what it
-takes to make it hold when repeats arrive at the same moment and servers crash halfway.
+called an **idempotency key**.
+
+That much fits in a paragraph. The hard part is the server's side: two copies of the same payment
+can arrive at the same moment on two different machines, and a server can crash after the bank said
+yes but before it wrote anything down. This page is about building a key table that stays right in
+both cases.
 
 ## The idea in plain words
 
+If you have read the [REST API design page](/networking/rest-api-design/#timeouts-are-ambiguous-retrying-a-post-safely),
+you have met the key from the client's side, pictured as the number on a restaurant order slip.
+For the server's side we need a picture with a little more in it.
+
+### A picture: the job board in a car workshop
+
+A busy car workshop keeps a board on the wall with one hook for each booking number. Before a
+mechanic starts on a car, they hang a job card on that booking's hook. A hook holds one card, so a
+second mechanic who walks up with the same booking sees the card and leaves the car alone.
+
+The card says three more things. It names the mechanic and says "back by 11:30": if they have not
+come back by then, another mechanic may take the card over. It has a tick box for each stage of the
+job, ticked as each stage is done, so whoever takes over knows where to carry on. And when the job
+is done, the invoice is clipped to it, so anyone who asks about that booking gets a copy of the same
+invoice. Parts are ordered from the supplier with the booking number on the order, so if the order
+is sent twice, the supplier sends one set. Old cards are cleared off the board after a month.
+
+Every part of that picture is a part of the server's design:
+
+| In the workshop | On the server |
+|---|---|
+| the booking number | the idempotency key the app sends |
+| one hook per booking number, holding one card | the key table allows only one row per key |
+| hanging the card **before** touching the car | the server writes the key's row before any work |
+| "a card is already up: the job is in progress" | the answer "still working, try again later" |
+| "back by 11:30" | the row's expiry time, after which another attempt may take over |
+| the mechanic's name; only they may close the card | the row records which attempt owns it; only that attempt may mark it finished |
+| the stage tick boxes | the row records the last step that finished |
+| the booking number on the parts order | the server's call to the bank carries a key of its own |
+| the invoice clipped to the card | the saved answer, sent to every repeat |
+| clearing old cards after a month | deleting old rows after a set time |
+
+Part 1 uses the first four rows and the invoice; Part 2 builds the rest, one row at a time.
+
+The picture breaks in two places, and both matter later. Two mechanics standing at the board see
+each other; two copies of a request on two server machines do not, and can reach the hook in the
+same millisecond. So the database, not the server's code, must make sure only one row can exist.
+And a mechanic who is late knows they are late; a server program that was frozen for a few seconds
+does not, and may come back still believing the card is its own.
+
+### One payment, start to finish
+
 Follow one payment. Meera pays ₹500 to a shop through its app.
 
-1. **Meera taps Pay.** At that moment the app makes up a key, a long random text such as
+1. **Meera taps Pay.** The app makes up a key, a long random text such as
    `7f3a9c2e-41b8-4d6a-9e57-0c1d2b3a4f60`. We will shorten it to `7f3a`. The app saves the key on
    the phone, next to the order, before sending anything.
 2. **Try 1.** The app sends `POST /payments` with the amount, ₹500, and a header
    `Idempotency-Key: 7f3a`. It will wait up to 2 seconds for an answer.
-3. **The server looks the key up.** It has a table of keys. There is no row for `7f3a`, so this is
-   a new payment. The server writes a row, "`7f3a`: in progress", and only then asks the bank to
-   charge ₹500.
+3. **The server looks for a row for `7f3a`.** There is none, so this is a new payment. The server
+   writes a row, "`7f3a`: in progress" (it hangs the card), and only then asks the bank to charge
+   ₹500.
 4. **The bank says yes**, with a charge ID, `ch_1`. The server updates the row to "`7f3a`: finished,
-   answer `201 Created`, charge `ch_1`" and sends that answer back. The whole thing took 1.2 seconds.
-5. **The answer is lost.** Meera's phone switched from Wi-Fi to mobile data at that moment, and the
-   answer never arrived. The app waits its full 2 seconds, hears nothing, and gives up on try 1.
-6. **Try 2.** The app waits another 0.5 seconds and sends the same payment again, with the same key
-   `7f3a`. It arrives 2 + 0.5 = 2.5 seconds after try 1 was sent.
-7. **The server finds the row.** `7f3a` is there and says "finished". So the server does not call
-   the bank. It sends back the saved answer: `201`, charge `ch_1`, ₹500.
+   answer `201 Created`, charge `ch_1`" (it clips the invoice) and sends that answer back. The whole
+   thing took 1.2 seconds.
+5. **The answer is lost.** Meera's phone switched from Wi-Fi to mobile data at that moment. The app
+   waits its full 2 seconds, hears nothing, and gives up on try 1.
+6. **Try 2.** The app waits another 0.5 seconds and sends the same payment again, with the same key.
+   It arrives 2 + 0.5 = 2.5 seconds after try 1 was sent.
+7. **The server finds the row**, and it says "finished". So the server does not call the bank. It
+   sends back the saved answer: `201`, charge `ch_1`, ₹500.
 8. **Meera sees "Payment successful"**, and her card was charged once.
 
 <Figure caption="The app labels one payment with a key and sends the same key on every try. The server looks the key up in its key table and does one of three things, so the card is charged once however many tries arrive.">
   <MentalModel />
 </Figure>
 
-The figure shows the three things a server can find when it looks a key up. Steps 3 and 7 above
-were the first and the last: a new key, and a finished one. The middle case happens when the
-bank is slow.
+The figure shows the three things a server can find when it looks a key up. Steps 3 and 7 were the
+first and the last: no row, and a finished row. The middle one happens when the bank is slow.
 
-Change one number. Today the bank takes 3 seconds instead of 1.2. Try 2 still arrives at
-2.5 seconds, but now try 1 is still waiting for the bank. The row says "`7f3a`: in progress". The
-server must not charge again, and it has no answer to send yet, so it says "still working on it,
-try again later" (`409 Conflict`). The app waits a little longer this time,
-1 second, and tries again, at 2.5 + 1 = 3.5 seconds. Try 1 finished at 3 seconds, so this third try finds the row finished and gets the
-saved answer. Still one charge.
+Change one number. The bank now takes 3 seconds instead of 1.2. Try 2 still arrives at 2.5
+seconds, but try 1 is still waiting for the bank, so the row says "in progress". The server must not
+charge again, and it has no answer to give yet, so it says "still working on it, try again later",
+the status `409 Conflict`. The app waits 1 second this time and tries again at 2.5 + 1 = 3.5 seconds.
+Try 1 finished at 3 seconds, so this third try finds the row finished and gets the saved answer.
+Still one charge.
 
-Two details in that story carry the whole idea:
+:::caution[One thing beginners often confuse]
+The key does not make the server ignore or reject a repeat. A repeat gets **the same answer the
+first try got**: if the first try succeeded, the repeat is told "success, charge `ch_1`" too. That
+is the point: the app needs the answer it lost. And the key belongs to the payment Meera meant, not
+to one HTTP request: an app that makes a new key for each retry has turned every retry into a new
+payment.
+:::
 
-- **The row is written before the bank is called.** If the server charged first and wrote the row
-  afterwards, try 2 at 2.5 seconds would find no row, think the payment is new, and charge again.
+Two rules from the workshop carry the whole idea:
+
+- **The row is written before the bank is called**, as the card is hung before work starts. If the
+  server charged first and wrote the row afterwards, then in the slow-bank case try 2 at 2.5
+  seconds would find no row (try 1 is still waiting for the bank and has written nothing), think
+  the payment is new, and charge again.
 - **Only one try can create the row.** Two tries can reach two different server machines at the
-  same moment. The database, not the server code, must make sure that only one of them creates
-  the row for `7f3a`; the other must see that it lost. Part 2 shows how.
+  same moment. The database must make sure only one of them creates the row for `7f3a`, and the
+  other learns that it lost.
 
-One case is still open: what if the server crashes after the bank said yes but before it marked
-the row finished? The row would say "in progress" for ever, and every retry would get `409`. The
-fix has two parts, both in Part 2: the "in progress" mark expires after a while, so a later try
-can take over, and the server sends a key of its own to the bank, so that asking the bank again
-returns the first charge instead of making a new one.
-
-An everyday picture: a bank will not pay the same cheque twice. Each cheque carries a number, and
-the bank's books record which numbers it has already paid. Present the same cheque again and the
-clerk finds the number in the books and refuses. The picture stops working in one place: one clerk
-handles one cheque at a time, while a server handles two copies of the same request on two
-machines in the same millisecond. "Look in the book, then pay" is no longer safe when two clerks
-can look at the same moment, which is why the database has to decide.
+One case is still open: what if the server crashes after the bank said yes but before it marked the
+row finished? The row would say "in progress" for ever, and every retry would get `409`. The
+workshop already has the answer: the card's "back by" time, and the booking number on the parts
+order. Part 2 builds both.
 
 ## The building blocks
 
-Eight ideas carry the rest of the page. Each gets a plain sentence, the reason it exists, a small
-example, and then its precise version.
+Eight ideas carry the rest of the page. The first three are taught in more depth on the REST API
+design page; here they get enough for this page to stand on its own.
 
 ### Idempotent
 
@@ -109,12 +157,12 @@ once.
 send the same request twice. If the operation is idempotent, the repeat does no harm.
 
 **Example.** "Set the order status to shipped" is idempotent: after one run or five, the status is
-shipped. "Charge ₹500" is not: five runs charge ₹2,500.
+shipped. "Charge ₹500" is not: five runs charge 5 × ₹500 = ₹2,500.
 
 **The precise version.** HTTP defines `GET`, `PUT` and `DELETE` as idempotent and `POST` as not
 ([RFC 9110](https://www.rfc-editor.org/rfc/rfc9110), the current HTTP standard). An idempotency key
-is a way to make a `POST`, which is not idempotent by nature, behave as if it were: the server
-turns the second and later copies into a lookup.
+makes a `POST`, which is not idempotent by nature, behave as if it were: the server turns the second
+and later copies into a lookup.
 
 ### A retry, and why repeats are normal
 
@@ -130,16 +178,16 @@ three cases the server sees the same request twice.
 then 0.5 seconds more, then retried. The server had already finished. Without the key, that retry
 would have been a second ₹500 payment.
 
-**The precise version.** Repeats come from many places, and they are normal traffic, not a rare
-edge case:
+**The precise version.** Repeats are normal traffic, not a rare edge case. They come from:
 
-- **Client code and SDKs** (the libraries a company ships for calling its API) retry after a timeout or a dropped connection, often several times
-  with growing waits (the [retries page](/resilience/retries-and-backoff/) covers how many).
-- **People** tap twice, or refresh a slow checkout page.
-- **Proxies**, the servers that sit between clients and your service, may retry a request they
-  think failed.
-- **Message queues** deliver "at least once". A message queue holds messages from one program
-  until another program, the **consumer**, takes them. The consumer tells the queue "done" (it
+- **Client code and SDKs** (the libraries a company ships for calling its API), which retry after a
+  timeout or a dropped connection, often several times with growing waits (the
+  [retries page](/resilience/retries-and-backoff/) covers how many).
+- **People**, who tap twice or refresh a slow checkout page.
+- **Proxies**, the servers between clients and your service, which may retry a request they think
+  failed.
+- **Message queues**, which deliver "at least once". A queue holds messages from one program until
+  another program, the **consumer**, takes them. The consumer tells the queue "done" (it
   **acknowledges** the message); if it crashes before that, the queue delivers the message again.
 
 ### An idempotency key
@@ -154,30 +202,26 @@ payment.
 **Example.** Meera's ₹500 payment has key `7f3a`. If she pays the same shop ₹500 again tomorrow,
 on purpose, the app makes a new key, say `b91e`, and the server charges again, correctly.
 
-**The precise version.** The usual key is a **UUID version 4** (universally unique identifier): a 36-character ID made almost
-entirely of random characters, with so many possible values that two phones picking the same one
-by chance is not a real concern. The client sends it in an HTTP header, `Idempotency-Key`. Two
-rules matter from the start: the key is made once per intent and saved before the first send
-(a key made fresh for each attempt protects nothing), and the server scopes it per customer
-account, so two customers who pick the same key do not share a row. The
-[REST API design page](/networking/rest-api-design/#timeouts-are-ambiguous-retrying-a-post-safely)
-covers the client side of this contract; this page is about the server side.
+**The precise version.** The usual key is a random **UUID** (universally unique identifier): a
+36-character ID with so many possible values that two phones picking the same one by chance is not
+a real concern. It travels in an HTTP header, `Idempotency-Key`. The server scopes it per customer
+account, so two customers who happen to pick the same key never share a row.
 
 ### A side effect, local or remote
 
 **What it is.** A **side effect** is anything a request changes in the world: a row written, a
 card charged, an email sent.
 
-**Why it matters.** The whole point of the key is to stop a side effect from happening twice. And
-the side effects come in two kinds, which need different protection.
+**Why it matters.** The whole point of the key is to stop a side effect from happening twice, and
+side effects come in two kinds that need different protection.
 
 **Example.** Meera's payment has two side effects. Writing the payment row in your own database is
 **local**: it lives in your database. Charging her card is **remote**: it happens at the bank, a
 different company's system.
 
 **The precise version.** A local side effect can be grouped with the key row so that both happen
-or neither does (the next block). A remote one cannot: you cannot undo a card charge by rolling
-back your own database. Most of the hard work on this page is about remote side effects.
+or neither does (the next block). A remote one cannot: you cannot undo a card charge by undoing a
+write in your own database. Most of Part 2 is about remote side effects.
 
 ### A transaction
 
@@ -193,13 +237,13 @@ neither row and starts cleanly.
 
 **The precise version.** In SQL a transaction starts with `BEGIN` and ends with `COMMIT` (keep the
 writes) or `ROLLBACK` (throw them away); a crash counts as a rollback. "All or nothing" is called
-**atomic**. A transaction can only cover writes to the one database that runs it, which is exactly
-why a bank call cannot join it.
+**atomic**. A transaction covers only writes to the one database that runs it, which is exactly why
+a bank call cannot join it.
 
 ### A unique index
 
 **What it is.** A **unique index** is a rule in the database that a column, or a set of columns,
-may never hold the same value in two rows.
+may never hold the same value in two rows. It is the workshop's one hook per booking number.
 
 **Why it exists.** It lets the database itself refuse duplicates, even when two writes arrive at
 the same instant from two machines. Code that checks first and writes afterwards cannot promise
@@ -221,22 +265,23 @@ on every insert, that the value is not there yet.
 the same time gets to a step first.
 
 **Why it matters here.** The obvious way to use a key table is "look the key up; if it is not
-there, do the work and insert the key". Two tries of the same payment, running at the same time,
-can both look before either inserts.
+there, do the work and write the key". Two tries of the same payment, running at the same time,
+can both look before either writes.
 
 **Example.** Try 1 arrives at 0 ms and looks up `7f3a`: no row. Try 2 arrives at 100 ms and looks
-up `7f3a`: still no row, because try 1 is busy calling the bank and has not inserted anything yet.
+up `7f3a`: still no row, because try 1 is busy calling the bank and has not written anything yet.
 Both charge ₹500.
 
-**The precise version.** This pattern has a name: a **check-then-act** race, or a
-time-of-check to time-of-use race. The answer to "does the key exist?" was true only at the moment
-it was read. The fix is to make checking and claiming one indivisible step, and the unique index
-gives us that: insert first, and let the insert's success or failure be the check.
+**The precise version.** This pattern is called a **check-then-act** race. The answer to "does the
+key exist?" was true only at the moment it was read. The fix is to make checking and claiming one
+step that cannot be split, and the unique index gives us that: insert first, and let the insert's
+success or failure be the check.
 
 ### A lock and a lease
 
 **What it is.** A **lock** is a mark that says "someone is working on this; everyone else keep
-out". A **lease** is a lock that expires at a stored time.
+out". A **lease** is a lock that expires at a stored time. The job card is a lock; "back by 11:30"
+makes it a lease.
 
 **Why it exists.** The "in progress" row is a lock on key `7f3a`: it keeps other tries away while
 try 1 works. But if try 1's process crashes, nobody will ever remove the mark. An expiry time means
@@ -247,7 +292,7 @@ a dead owner cannot hold the key for ever.
 10:00:31 sees the lease has run out, writes itself in as the new owner, and finishes the payment.
 
 **The precise version.** The key row stores two columns for this: `owner`, an ID of the attempt
-that holds the lock, and `locked_until`, the time the lease ends. Part 2 shows how to pick the
+that holds the lock, and `locked_until`, the time the lease ends. Part 2 shows how to choose the
 lease length, and what stops an owner that was only slow, not dead, from finishing the payment a
 second time.
 
@@ -262,6 +307,11 @@ second time.
   the bank carries a key of its own, so asking the bank again returns the first charge.
 :::
 
+:::note[One sentence to remember]
+Hang the card before you touch the car: claim the key with an insert only one try can win, then do
+the work, then save the answer every repeat will get.
+:::
+
 ## Going deeper
 
 Here is the question Part 1 skipped. Two copies of `POST /payments` arrive 100 ms apart with the
@@ -270,17 +320,48 @@ the key; both copies find nothing, because neither has stored it yet. Now let th
 process die after the bank said yes but before your `COMMIT`. What does the third attempt find in
 your table, and what stops it from charging a third time?
 
-The hard cases share one property: the repeat arrives while the server's knowledge of the first
+The hard cases share one thing: the repeat arrives while the server's knowledge of the first
 attempt is incomplete. Either the first attempt is still running, or it died halfway and left half
 a record behind. A design that is correct when attempts arrive one at a time, each after the
-previous one finished, can still charge twice in production. The rest of the page builds the key
-row that survives both: how to claim it, what a duplicate gets meanwhile, how a crashed attempt is
-taken over, how remote calls are made safe to repeat, what to store, and how long to keep it.
+previous one finished, can still charge twice in production.
+
+### The map: five designs, from the obvious to the safe
+
+Teams rarely build the safe design first. They build the obvious one, meet the case that breaks it,
+fix that case, and meet the next. The rest of Part 2 walks the same road, so here is the whole road
+before we start. Each design adds one thing to the one before it:
+
+| # | Design | What it adds | The case that still breaks it |
+|---|---|---|---|
+| 1 | Check the key, then charge | a key table | two copies at once both charge |
+| 2 | Claim first, work in the same transaction | an insert only one copy can win | a remote call, which cannot join the transaction |
+| 3 | Claim first, then call out: the row as a lock | "in progress" committed before the bank call | a crash leaves the key locked for ever |
+| 4 | A lock with a lease, fenced | an expiry time, and "only the owner may finish" | a takeover repeats the bank call and charges twice |
+| 5 | Lease + recovery points + a key for the bank | steps recorded on the row, and a key on every outside call | nothing on this list |
+
+Every design below uses one setup, so you can compare them. Meera's ₹500 payment, key `7f3a`. The
+bank call takes 300 ms unless a scenario says otherwise. All times are counted from 0 s, the moment
+try 1 arrives. The client gives up on a try after 1 s without an answer (its timeout), or at once if
+the connection drops or it gets a `409`. Then it waits 0.5, 1, 2 and then 4 seconds before each next
+try, and after the fourth retry it gives up for good. A second copy can also arrive with no timeout
+at all, from a double tap or a proxy retrying.
+
+The figure shows the row that design 5 ends with: the states a key passes through, and what a
+request with the same key gets in each. Do not try to learn it now; come back to it after each
+design, and you will see where that design's piece sits.
+
+<Figure caption="One row per key carries the whole design. A unique insert decides who works on it; the lease and recovery point decide what a later attempt may do while it is unfinished; the stored response is what every repeat gets once it is finished; retention decides when the server forgets.">
+  <Overview />
+</Figure>
+
+Three labels in it are new and get their own sections below: the **lease** (design 4), the
+**recovery point**, the name of the last step that finished (design 5), and **retention**, how long
+the server keeps the row before a background job deletes it.
 
 ## The obvious fix, and why it breaks
 
-The handler most teams write first. `db` is the database, `bank` is a client for the bank's API,
-and `crash_after_charge` lets the example simulate the process dying at the worst moment:
+Design 1 is the handler most teams write first. `db` is the database, `bank` is a client for the
+bank's API, and `crash_after_charge` lets the example simulate the process dying at the worst moment:
 
 <Tabs syncKey="lang">
   <TabItem label="Python">
@@ -325,94 +406,53 @@ async function payNaive(db, bank, account, key, amount, { crashAfterCharge = fal
 
 Read it like this: look the key up; if a row exists, send back what it stored. Otherwise charge
 the bank, and only then insert the key with the answer. The insert has a `try` around it because
-the table's primary key will reject a second row for the same key.
+the table's primary key rejects a second row for the same key.
 
-It passes every test that sends one request at a time. It has three faults:
+It passes every test that sends one request at a time. Now run the first scenario: a double tap
+sends try 2 100 ms after try 1, while try 1 is still waiting 300 ms for the bank. Here is the state after every
+step:
+
+| Time | Try 1 | Try 2 | Key row for `7f3a` | Charges |
+|---|---|---|---|---|
+| 0 ms | looks up `7f3a`: no row; calls the bank | | none | 0 |
+| 100 ms | (waiting for the bank) | looks up `7f3a`: no row; calls the bank | none | 0 |
+| 300 ms | bank answers `ch_1` | (waiting) | none | 1 |
+| 310 ms | inserts the row: finished, `201` | | finished | 1 |
+| 400 ms | | bank answers `ch_2` | finished | 2 |
+| 410 ms | | insert fails on the primary key: `500` | finished | 2 |
+
+What to notice: the primary key did fire, at 410 ms, but the money had left at 400 ms. Meera was
+charged twice and her app got an error for a payment that went through.
+
+Design 1 has three faults, and the rest of the page fixes them in order:
 
 1. **Check-then-act.** The `SELECT` and the `INSERT` are separate steps with a bank call between
-   them: the race from Part 1. The primary key does not help; it fires after the second charge,
-   and the user gets a `500` for a payment that went through.
+   them, so two copies can both see "no row". Design 2 fixes this.
 2. **The crash window.** If the process dies between the bank call and the `INSERT`, the money
-   moved and no record says so. The next attempt charges again.
+   moved and no record says so. The next attempt charges again. Designs 3 to 5 fix this.
 3. **No fingerprint.** A client bug that reuses a key for a different amount gets the first
-   payment's answer sent back, and believes the second payment succeeded. A **fingerprint** stops
-   this, and it needs one new idea, a hash.
-
-A **hash** is a short, fixed-size value computed from any input, such that different inputs almost
-always give different values. It exists so you can compare two large things by comparing two
-small ones. For example, the hash called SHA-256 turns the body `{"amount": 1199}` into a string
-of 64 letters and numbers, and `{"amount": 2500}` into 64 completely different ones. A fingerprint is the hash of
-the request body, stored with the key. When a repeat arrives, the server hashes its body and
-compares: same fingerprint, a genuine repeat; different fingerprint, the key was reused for a
-different request, a client bug.
-
-**"Then store the key in Redis with `SET NX` first."** Redis is an in-memory key-value store that
-many teams already run, and `SET NX` means "set this key only if it does not exist yet", so only
-one of two racing tries succeeds. That closes the race, but now the key lives in one store and the
-payment in another, and no transaction spans both. Crash after the Redis write and before the
-database commit, and the key says "done" for a payment that does not exist. Give the Redis key an
-expiry so it can recover, and a slow attempt can lose it while still running.
-
-**"Then hash the request body instead of asking for a key."** AWS (Amazon Web Services, Amazon's cloud) considered this and rejected it
-for its own APIs. Two identical calls to `RunInstances`, the call that starts virtual machines on
-Amazon EC2, a second apart may mean "start two identical machines", and a hash cannot tell a retry
-from a second intent
-([AWS Builders' Library, 2021](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-apis/)).
-A key carries intent; a hash guesses it.
-
-Three neighbours get mixed up with idempotency keys:
-
-- **Idempotent by design.** An operation like `PUT` with the full resource, or
-  `UPDATE orders SET status = 'shipped'`, is already idempotent (Part 1) and needs no key. Prefer
-  it when you can.
-- **Optimistic concurrency.** The server gives each version of a resource a version tag (an
-  `ETag`); a client sends it back in an `If-Match` header, and the write fails if someone else
-  changed the resource in between. That stops *different* writers from overwriting each other; a
-  key stops the *same* writer from repeating.
-- **Exactly-once delivery.** It does not exist over a network. What you can build is
-  at-least-once delivery (Part 1's retries) plus a receiver that recognises repeats, which is what
-  this page does.
+   payment's answer back, and believes the second payment succeeded. The claim in design 2 adds the
+   check.
 
 ## How it works, piece by piece
 
-Part 1 described the key row as a mark that says "in progress" or "finished". The precise version
-treats the row as two things at once:
+### Design 2: claim the key with a unique insert
 
-- **A lock.** The first attempt claims it with an atomic insert before doing anything, and every
-  other attempt with the same key sees that it is taken.
-- **A log.** It records how far the work got. An attempt that finds it unfinished knows where to
-  resume, and an attempt that finds it finished sends back the stored response.
+**Why it matters, before how.** In design 1 the decision "is this key new?" was made in your code,
+from a read that could go stale 1 ms later. Design 2 moves the decision into the database, at the
+moment of the insert, where the unique index makes it for every machine at once. In the workshop,
+this is the rule that the card goes on the hook **before** anyone touches the car.
 
-Two more rules make it hold under crashes. The lock is a lease, so a dead owner cannot hold the key
-for ever. And every step that cannot join the local transaction, every remote call, must itself be
-safe to repeat, usually by passing a key of your own to the service you call.
+**How the database decides.** Here is what PostgreSQL, a widely used open-source SQL database, does
+when two transactions insert the same key
+([PostgreSQL 18 docs](https://www.postgresql.org/docs/current/index-unique-checks.html)). The
+second insert waits until the first transaction commits or rolls back, then checks again. If the
+first committed, the second gets a uniqueness conflict. If the first rolled back, the second insert
+succeeds. There is no moment in which both see "absent".
 
-The figure below is the life of one key row: the four states down the left, and on the right what
-a request with the same key gets in each state.
-
-<Figure caption="One row per key carries the whole protocol. A unique insert decides who works on it; the lease and recovery point decide what a later attempt may do while it is unfinished; the stored response is what every repeat gets once it is finished; retention decides when the server forgets.">
-  <Overview />
-</Figure>
-
-Two labels in it are new. The **recovery point** is the name of the last step that finished, and
-**retention** is how long the server keeps the row before a **purge job**, a background job, deletes it; both get their own sections below. The rest of
-the page takes the states in order: claiming, waiting, taking over, doing the work, storing the
-outcome, and forgetting.
-
-### Claiming the key: let the index decide
-
-The claim must be one atomic step: "insert this key if no row has it, and tell me whether I won".
-A unique index does exactly that, because of how a database handles two inserts of the same value.
-
-Here is what PostgreSQL, a widely used open-source SQL database, does
-([PostgreSQL 18 docs](https://www.postgresql.org/docs/current/index-unique-checks.html)). When two
-transactions insert the same key, the second one waits until the first commits or rolls back,
-then checks again. If the first committed, the second gets a uniqueness conflict. If the first
-rolled back, the second insert succeeds. There is no moment in which both see "absent".
-
-`INSERT … ON CONFLICT DO NOTHING` turns that conflict into a count instead of an error. The
-database reports how many rows the statement inserted: 1 means you won, 0 means the key was
-already taken. One statement both claims and tells you the result:
+`INSERT … ON CONFLICT DO NOTHING` turns that conflict into a count instead of an error. The database
+reports how many rows the statement inserted: 1 means you won, 0 means the key was already taken.
+One statement both claims and tells you the result:
 
 ```sql
 INSERT INTO idempotency_keys (account_id, key, fingerprint, recovery_point, owner, locked_until, ...)
@@ -422,140 +462,220 @@ SELECT * FROM idempotency_keys WHERE account_id = $1 AND key = $2;
 ```
 
 Read it like this: try to insert the key row, marked with this attempt as `owner` and a lease that
-ends 30 seconds from now. Then read the row back, whoever wrote it, to see its state.
+ends 30 seconds from now (both are explained in design 4; ignore them for now). Then read the row
+back, whoever wrote it, to see its state.
 
-A tiny example. Attempt A inserts key `k1` at 0 ms and commits at 2 ms. Attempt B inserts `k1` at
-1 ms: it waits on A's uncommitted row, sees A commit at 2 ms, and gets 0 rows. B then reads the
-row, sees it is in progress, and answers `409`. The decision happened inside the index, at insert
-time, not in your code.
+Now run the same double tap through design 2. For a moment, make the payment local: Meera pays
+from a wallet balance kept in your own database, so "charging" her is an `UPDATE` in the same
+transaction as the claim. The work takes 300 ms, like the bank call:
 
-The figure puts the two designs side by side on a timeline from 0 to 500 ms: try 1 arrives at
-0 ms, try 2 with the same key at 100 ms, and the bank call takes 300 ms.
+| Time | Try 1 | Try 2 | Key row for `7f3a` | Charges |
+|---|---|---|---|---|
+| 0 ms | `BEGIN`; inserts the key row: 1 row | | written, not yet committed | 0 |
+| 0–300 ms | debits the wallet ₹500 and inserts payment `pay_7`, same transaction | | not yet committed | 0 |
+| 100 ms | (working) | `BEGIN`; inserts `7f3a`: **waits**, because try 1's row is not committed | not yet committed | 0 |
+| 300 ms | stores the `201` answer on the key row; `COMMIT` | | finished, `201` | 1 |
+| 300 ms | | its insert wakes: 0 rows; reads the row: finished, so sends the stored `201` | finished | 1 |
+
+What to notice: try 2 never decided anything in your code. Its insert waited inside the database
+until try 1 committed, and then it lost. There was no moment in which both saw "no row".
+
+**If every side effect is local, design 2 is the whole answer.** Insert the key row and every write
+it protects in **one transaction**. AWS (Amazon Web Services) states this as a requirement: recording
+the key and all the changes must be atomic, or you can end up with the key and no changes, or the
+changes and no key
+([AWS Builders' Library, 2021](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-apis/)).
+A crash anywhere rolls everything back, and the next attempt starts clean. The
+[IRCTC case study](/case-studies/irctc-tatkal-booking/) does this with a unique request ID on the
+bookings table.
+
+**The fingerprint.** Design 1's third fault is fixed in the same transaction. A **hash** is a short,
+fixed-size value computed from any input, such that different inputs almost always give different
+values; it lets you compare two large things by comparing two small ones. The hash called SHA-256
+turns the body `{"amount": 1199}` (amounts are in paise, hundredths of a rupee, so this is ₹11.99)
+into 64 letters and digits, and `{"amount": 2500}` into 64
+completely different ones. The **fingerprint** is the hash of the request body, stored on the key
+row. A repeat with a different fingerprint is a client bug, not a retry: answer `422` and change
+nothing.
+
+Three more details make the claim correct rather than nearly correct:
+
+- **Scope the key.** The primary key is `(account_id, key)`, not `key`. Keys are chosen by clients;
+  two customers can pick the same one, and the second must not receive the first one's response.
+- **Watch the isolation level.** Under some database settings a transaction cannot see the row the
+  winner has just committed; there, treat "0 rows inserted and no row visible" as a conflict and
+  retry (the ACID and isolation levels page, coming soon, explains why).
+- **Keep the claim transaction short**, which is the next question.
+
+:::note[One sentence to remember]
+Do not ask "is the key there?" and then write it; write it, and let the unique index tell you
+whether you were first.
+:::
+
+### Design 3: commit the claim, then call the bank
+
+**The question design 2 leaves.** Meera's payment has a remote side effect, the bank charge. Why not
+keep the transaction open across the bank call, so the claim and the payment commit together after
+the bank says yes?
+
+Because the duplicates would pile up inside your database. A server keeps a small, fixed number of
+open database connections, its **connection pool** (say 20; the
+[connection pooling page](/databases/connection-pooling/) explains why it is fixed). A second insert
+of the same key waits on the first one's uncommitted row, and waits while holding a connection. If
+the first transaction stays open across a 3-second bank call, each duplicate holds a connection for
+3 seconds, and ten duplicates of one slow payment hold 10 of the 20 connections: half the pool,
+for one payment.
+
+So design 3 commits the claim first, as its own short transaction, and calls the bank after. The
+committed "in progress" row is now a **lock**: every other attempt sees it at once and gets `409`.
+This is exactly Part 1's "slow bank" story. Run the double tap again, now with the real bank call:
+
+| Time | Try 1 | Try 2 | Key row for `7f3a` | Charges |
+|---|---|---|---|---|
+| 0 ms | inserts the row: 1 row, commits; calls the bank | | in progress, owner try 1 | 0 |
+| 100 ms | (waiting for the bank) | inserts: 0 rows; reads the row: in progress, so `409` | in progress | 0 |
+| 300 ms | bank answers `ch_1` | | in progress | 1 |
+| 310 ms | updates the row: finished, `201` stored | | finished | 1 |
+| later | | the client's next try gets the stored `201` | finished | 1 |
+
+What to notice: try 2 lost at 100 ms, before any money moved, and it did not wait: it got `409` at
+once. The figure puts this table and design 1's table on one timeline from 0 to 500 ms.
 
 <Figure caption="Check-then-act lets both attempts read 'absent' before either writes, so both charge. Insert-first moves the decision into the unique index before any money moves: the second insert conflicts and gets a 409.">
   <Race />
 </Figure>
 
-In the top timeline, try 1 inserts its key only at 310 ms, after the bank answered, so try 2's
+In the top timeline, try 1 writes its key only at 310 ms, after the bank answered, so try 2's
 lookup at 100 ms found nothing. In the bottom one, try 1's row exists from 0 ms, so try 2 loses at
-100 ms, before any money moves.
+100 ms.
 
-Three details make the claim correct rather than nearly correct:
-
-- **Keep the claim transaction short.** Commit it before the slow work. A server keeps a small,
-  fixed number of open database connections, its **connection pool** (say 20; the
-  [connection pooling page](/databases/connection-pooling/) explains why it is fixed). A second
-  insert waits on the first one's uncommitted row while holding a connection. If the first
-  transaction stays open across a 3 s bank call, every duplicate holds a connection for 3 s, and
-  ten duplicates of one slow payment hold half of those 20.
-- **Scope the key.** The primary key is `(account_id, key)`, not `key`. Keys are chosen by clients;
-  two customers can pick the same one, and the second must not receive the first one's response.
-- **Check the fingerprint in the same transaction.** If the stored fingerprint differs, answer
-  `422` and change nothing.
-
-One database setting can bite here. A transaction's reads come from a **snapshot**, a frozen
-picture of the committed data at one moment, so that a query sees consistent data while others
-write. The **isolation level** decides when that picture is taken (the ACID and isolation levels page, coming soon, covers them).
-In PostgreSQL's default level, Read Committed, every statement takes a new snapshot, so the
-`SELECT` after a conflict sees the winner's committed row. Under the stricter Repeatable Read, the
-whole transaction reads the snapshot from its first statement and may not see the winner's row.
-There, treat "0 rows inserted and no row visible" as a conflict and retry.
-
-### A duplicate while the first is still running
-
-With the claim in place, a duplicate that arrives mid-way finds a row in progress. It has two
-choices: wait for the first attempt to finish, or answer at once.
-
-The draft standard for this header says answer at once with `409 Conflict`, and the client retries
-later with the same key. That draft comes from the IETF, the body that writes internet standards
-such as HTTP; it is not final yet, at version 08 as of November 2026
+**Answer at once, or wait?** A duplicate that finds the row in progress has two choices: wait for
+the first attempt to finish, or answer at once. The draft standard for this header says answer at
+once with `409 Conflict`, and the client retries later with the same key. That draft comes from the
+IETF, the body that writes internet standards such as HTTP; it is not final yet, at version 08 as of
+November 2026
 ([draft-ietf-httpapi-idempotency-key-header-08](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)).
-The payment companies Stripe and Adyen, and Powertools for AWS Lambda (a library for code running
-on Amazon's on-demand function service), all do the same, with their own error names.
+The payment companies Stripe and Adyen, and Powertools for AWS Lambda (a library for code running on
+Amazon's on-demand function service), all do the same, with their own error names. Waiting looks
+friendlier, but each waiting duplicate holds a connection and a worker, and duplicates come in
+bursts exactly when the server is slow, because slowness is what makes clients time out and retry.
 
-Waiting looks friendlier, but each waiting duplicate holds a connection and a worker. And
-duplicates come in bursts exactly when the server is slow, because slowness is what makes clients
-time out and retry.
-
-How often does a duplicate arrive mid-way? More often than tests suggest. Two words first. The
+**How often does a duplicate arrive mid-way?** More often than tests suggest. Two words first. The
 **median** server time is the time half of the requests beat. The **p99** (99th percentile) is the
-time 99 of every 100 requests beat; the slowest 1 in 100 take longer.
+time 99 of every 100 requests beat; the slowest 1 in 100 take longer (the
+[percentiles page](/foundations/percentiles-and-tail-latency/) explains them).
 
-Now an illustrative payment service. Half its payments finish within 0.8 s (the median), and slow
+This question is about many payments, not Meera's one, so the single 300 ms bank call of our setup
+is not enough: real server times spread out. And the client's timeout is the setting we vary here,
+instead of the setup's 1 s. Take an illustrative payment service. Half its payments finish within 0.8 s (the median), and slow
 ones stretch out: about 3 in every 100 take longer than 2.5 s, and about 23 in every 100 take
-longer than 1.25 s. (These come from a standard model of server times with a long slow tail, a
-lognormal distribution; the simulation further down uses the same one.)
+longer than 1.25 s. (These come from a standard model of server times with a long slow tail; the
+simulation further down uses the same one.) Run the same service
+against two client settings, each waiting 0.5 s after a timeout before it retries:
 
-- A client with a 2 s timeout that waits 0.5 s before retrying sends its retry 2 + 0.5 = 2.5 s
-  after the first try. The first try is still running whenever it takes longer than 2.5 s: about
-  3 payments in 100.
-- Lower the timeout to 0.75 s, and the retry arrives 0.75 + 0.5 = 1.25 s after the first try. The
-  first try is still running in about 23 payments in 100: more than one in five.
+| | Client timeout 2 s | Client timeout 0.75 s |
+|---|---|---|
+| When the retry arrives, after try 1 was sent | 2 + 0.5 = 2.5 s | 0.75 + 0.5 = 1.25 s |
+| Try 1 is still running if it takes longer than | 2.5 s | 1.25 s |
+| How often that happens | about 3 payments in 100 | about 23 in 100, more than one in five |
 
-So any client whose timeout is shorter than your p99 sends you duplicates of running requests every
-day, and a claim that is not atomic charges each of them twice.
+What to notice: the server did not change; only the client's timeout did, and duplicates of running
+requests went from rare to common. Any client whose timeout is shorter than your p99 sends you such
+duplicates every day, and design 1 charges each of them twice.
 
-A `409` is a safe answer only if the client treats it as "retry the same key later", never as
-"failed". Stripe's docs make the point bluntly: generating a new key at that moment can start a
-second operation (as of November 2026).
+:::caution[409 means "wait", not "failed"]
+A `409` here is a safe answer only if the client treats it as "retry the same key later". A client
+that treats it as a failure and makes a new key can start a second payment; Stripe's docs make the
+same point (as of November 2026).
+:::
 
-### When the owner dies: leases and fencing
+**The case that breaks design 3.** Try 1 claims the key at 0 s, calls the bank, and its process
+crashes at 1.2 s. The bank may or may not have charged by then; the row cannot say. It says "in
+progress", and nothing will ever change that. The crash drops the connection, so the client
+retries; its tries arrive at
+1.2 + 0.5 = 1.7 s, then 1.7 + 1 = 2.7 s, then 2.7 + 2 = 4.7 s, then 4.7 + 4 = 8.7 s, and every one
+gets `409`. Then the client gives up. The payment, which may or may not have reached the bank, is
+stuck for good. A mechanic has walked out of the workshop with their card still on the hook.
 
-Now the first attempt crashes after claiming the key. Its row says "in progress", and nothing will
-ever change that. Every retry gets `409` until the client gives up, and the payment, which may or
-may not have reached the bank, is stuck.
+### Design 4: a lock with a lease, and a fence
 
-The lease from Part 1 fixes this. The claim stores `locked_until`, a time after which the owner is
-presumed dead. A later attempt that finds the row in progress past its lease takes it over: it
-writes its own `owner` and a new `locked_until`, in one `UPDATE`. Powertools for AWS Lambda sets
-this time from the function's remaining running time (each Lambda run has a time limit), so a run
-that timed out mid-call frees its record exactly when it can no longer be running.
+**The fix, in the picture.** The card says "back by 11:30". In the row, that is the column
+`locked_until`, written by the claim: the time after which the owner is presumed dead. A later
+attempt that finds the row in progress past its lease takes it over: it writes its own `owner` and
+a new `locked_until`, in one `UPDATE`. Powertools for AWS Lambda sets this time from the function's
+remaining running time (each Lambda run has a time limit), so a run that timed out mid-call frees
+its record exactly when it can no longer be running.
 
-The lease length has to sit between two numbers:
+**Choosing the length: same input, three leases.** The lease has to be long enough not to take over
+a live attempt, and short enough to free a dead one while the client is still retrying. Run two
+inputs through three lease lengths. Input A is design 3's crash: try 1 crashes at 1.2 s, and retries
+arrive at 1.7, 2.7, 4.7 and 8.7 s. Input B is a live but slow try 1: it takes 2.4 s. The client
+hears nothing for its 1 s timeout, waits 0.5 s, and sends its first retry at 1 + 0.5 = 1.5 s; its
+next one comes 1 s later, at 2.5 s.
 
-- **Longer than the slowest live attempt.** Otherwise a retry takes over from an owner that is
-  still working, and both run.
-- **Shorter than the client's retry window.** Take a client that retries after waits of 0.5, 1, 2
-  and 4 s, and gets an immediate `409` each time. It keeps trying for 0.5 + 1 + 2 + 4 = 7.5 s after
-  the crash, then gives up. A 10 s lease outlasts every retry, and the payment is stuck again.
+| | Lease 1 s | Lease 5 s | Lease 10 s |
+|---|---|---|---|
+| A: try 1 crashed at 1.2 s | the retry at 1.7 s takes over and finishes | retries at 1.7, 2.7, 4.7 s get `409`; the one at 8.7 s takes over | all four retries get `409`; the client gives up at 8.7 s; stuck |
+| B: try 1 alive, done at 2.4 s | the retry at 1.5 s takes over **a live attempt**: both run | the retry at 1.5 s gets `409`; try 1 finishes at 2.4 s; the retry at 2.5 s gets the stored answer | the same as 5 s |
 
-A lease can still be wrong about who is alive. Some languages pause the whole program now and then
-to free unused memory; this is **garbage collection**, and a long pause can last seconds. A process
-paused for longer than its lease wakes up believing it still owns the row, while a retry has taken
-over.
+What to notice: 1 s is too short (row B), 10 s is too long for this client (row A), and 5 s gets
+both right. So the lease must sit between two numbers:
 
-That is why the final update is **fenced**: it commits only `WHERE owner = <me>`. A fence is a
-condition on the write that only the current owner can satisfy. An owner that lost its lease
-updates 0 rows and knows to stop. The fence stops the double *write*; it cannot stop a double
-*call* to the bank that already happened, which is the next section's job.
+- **Longer than the slowest live attempt.** Try 1 in row B runs until 2.4 s; a 1 s lease ends at
+  1 s, while it is still working, so the retry at 1.5 s takes over a live owner (row B, 1 s).
+- **Ending before the client's last try.** On one clock from 0 s: the lease starts at the claim, at
+  0 s, and this client's last try arrives at 8.7 s. A 5 s lease ends at 5 s, before 8.7 s, so the
+  last try can take over. A 10 s lease ends at 10 s, after 8.7 s, so every try finds it still
+  running (row A, 10 s).
 
-The figure shows both cases on timelines. The top one uses a 5 s lease to fit the picture: try 1
-crashes at 1.2 s, and its retries arrive 0.5, 1, 2 and 4 s apart, at 1.7, 2.7, 4.7 and 8.7 s.
+The figure draws the 5 s column of row A and the 1 s column of row B as timelines.
 
 <Figure caption="Top: retries get 409 while a dead attempt's lease runs, then one takes the row over and finishes it. Bottom: a lease shorter than the work lets a retry take over a live attempt; the fence makes the original's final UPDATE match no rows, so only one outcome is written.">
   <Lease />
 </Figure>
 
 In the top timeline, the three retries before 5 s get `409`, and the one at 8.7 s takes over. In
-the bottom one, the lease is 1 s but try 1 runs until 2.4 s; try 2 takes over at 1.5 s, and try 1's
-late update matches no rows.
+the bottom one, try 2 takes over at 1.5 s while try 1 is still running, and try 1's late update at
+2.4 s matches no rows. That last part is the fence.
+
+**Why a lease is not enough: the fence.** A lease can be wrong about who is alive, even when you
+choose its length well. Some languages pause the whole program now and then to free unused memory;
+this is **garbage collection**, and a long pause can last seconds. A process paused for longer than
+its lease wakes up believing it still owns the row, while a retry has taken over. This is where the
+workshop picture breaks: the late mechanic knows they are late, the paused program does not.
+
+So the final update is **fenced**. A fence is a condition on the write that only the current owner
+can meet: the update ends with `WHERE owner = <me>`. An owner that lost its lease updates 0 rows and
+knows to stop, as the mechanic's name on the card means only they may close it.
+
+:::caution[What the fence does not stop]
+The fence stops a double **write** to your database. It cannot stop a double **call** to the bank
+that already happened. In row B with a 1 s lease, both try 1 and try 2 called the bank. Design 4
+still charges twice there, and after every takeover from a crash that happened after the bank call.
+:::
+
+**The case that breaks design 4.** Back to input A with a 5 s lease, in the case where the bank
+had already charged `ch_1` before try 1 crashed. The retry at 8.7 s takes over and, knowing nothing about how far try 1 got, runs
+the whole payment again, bank call included. Two charges. Design 4 rescued the key and repeated the
+money.
 
 The distributed locks page (coming soon) covers leases and fencing in general; an idempotency key
-is a distributed lock whose name the client chose.
+is a lock whose name the client chose.
 
-### Doing the work: one transaction, or recovery points
+:::note[One sentence to remember]
+A lease frees a dead owner's key; a fence makes sure an owner that only looked dead cannot write
+over the one that took over.
+:::
 
-If every side effect is local, the rule is short: the key row and every write it protects commit
-in **one transaction**. AWS states it as a requirement: recording the key and all the changes must
-be atomic, or you can end up with the key and no changes, or the changes and no key. A crash
-anywhere rolls everything back, and the next attempt starts clean. The
-[IRCTC case study](/case-studies/irctc-tatkal-booking/) does this with a unique request ID on the
-bookings table.
+### Design 5: recovery points and a key for the bank
 
-A remote side effect cannot join your transaction, so the operation is split into **phases**. A
-phase is a piece of the work that is either one local transaction or one call that is safe to
-repeat. After each phase, the key row records the name of the last phase that finished: its
-**recovery point**. For Meera's payment:
+**Two things design 4 is missing**, both from the workshop. The tick boxes tell whoever takes over
+which stages are done. And the booking number on the parts order means a second order gets "already
+sent". In the server:
+
+**Phases and recovery points.** A **phase** is a piece of the work that is either one local
+transaction or one call that is safe to repeat. After each phase, the key row records the name of
+the last phase that finished: its **recovery point**. For Meera's payment:
 
 1. **Local**: claim the key and insert the `pending` payment row `pay_7`, in one transaction.
    Recovery point `created`.
@@ -564,19 +684,34 @@ repeat. After each phase, the key row records the name of the last phase that fi
 3. **Local**: store the bank's answer on the payment, store the response on the key row, mark it
    `finished` and release the lease, in one fenced transaction.
 
-Phase 2 is the one that can run twice: once by an owner that crashed after it, once by the attempt
-that takes over. It is safe only because the bank recognises its own key and returns the first
-charge. That is the rule for every remote step: <mark>each call you make must be idempotent on the
-far side</mark>, because you cannot know whether your previous attempt's call landed. Shopify
-describes its payment service the same way: the key looks up which steps an attempt completed, and
-recovery makes sure only one request reaches its financial partners
+**A key for the bank.** Phase 2 is the one that can run twice: once by an owner that crashed after
+it, once by the attempt that takes over. It is safe only because the bank recognises its own key,
+`pay_7`, and returns the first charge instead of making a new one. That is the rule for every remote
+step: <mark>each call you make must be idempotent on the far side</mark>, because you cannot know
+whether your previous attempt's call landed. Shopify describes its payment service the same way:
+the key looks up which steps an attempt completed, and recovery makes sure only one request reaches
+its financial partners
 ([Shopify, 2022](https://shopify.engineering/building-resilient-payment-systems)).
 
-Step through a crash after the bank call:
+Run design 4's breaking case, a crash after the bank said yes, through designs 3, 4 and 5 side by
+side, all with a 5 s lease:
+
+| Time | Design 3: lock, no lease | Design 4: lease, rerun on takeover | Design 5: lease + key for the bank |
+|---|---|---|---|
+| 0 s | claims `7f3a`, calls the bank | the same | the same, sending `pay_7` to the bank |
+| 1.2 s | bank said `ch_1`; process dies | the same | the same |
+| 1.7, 2.7, 4.7 s | retries get `409` | retries get `409` | retries get `409` |
+| 8.7 s | `409`; the client gives up | takes over; calls the bank with no key: `ch_2` | takes over; sees `created`, skips phase 1; calls the bank with `pay_7`: gets `ch_1` back |
+| End | stuck, 1 charge, the user saw only errors | finished, **2 charges** | finished, 1 charge, the user sees `201` |
+
+What to notice: designs 4 and 5 differ in one detail, the key on the bank call, and that detail is
+the difference between one charge and two.
+
+Step through the same crash, message by message:
 
 <StepThrough
   title="A crash after the bank call, and the retry that finishes it"
-  description="The client sends a payment with key K. The API claims K and creates a pending payment in one transaction, calls the bank with the payment id as the bank's key, and dies before recording the answer. The retry takes over the expired lease, calls the bank again with the same reference, gets the first charge back, and finishes in a fenced transaction."
+  description="The client sends a payment with key 7f3a. The API claims 7f3a and creates a pending payment in one transaction, calls the bank with the payment id as the bank's key, and dies before recording the answer. The retry takes over the expired lease, calls the bank again with the same reference, gets the first charge back, and finishes in a fenced transaction."
   actors={[
     { id: 'client', label: 'Client', kind: 'client' },
     { id: 'api', label: 'API', kind: 'server' },
@@ -584,41 +719,43 @@ Step through a crash after the bank call:
     { id: 'bank', label: 'Bank', kind: 'server' },
   ]}
   steps={[
-    { from: 'client', to: 'api', label: 'POST, key K', text: 'The client generated K when the user confirmed, and stored it before sending. Every attempt of this payment carries it.' },
-    { from: 'api', to: 'db', label: 'claim + pay_7', text: 'One transaction inserts the key row (in progress, owner A, lease 30 s, recovery point created) and the pending payment pay_7, then commits. A racing duplicate would lose here.' },
+    { from: 'client', to: 'api', label: 'POST, key 7f3a', text: 'The client generated 7f3a when the user confirmed, and stored it before sending. Every attempt of this payment carries it.' },
+    { from: 'api', to: 'db', label: 'claim + pay_7', text: 'One transaction inserts the key row (in progress, owner try 1, lease, recovery point created) and the pending payment pay_7, then commits. A racing duplicate would lose here.' },
     { from: 'api', to: 'bank', label: 'charge pay_7', text: 'The bank call happens outside any transaction. pay_7 travels as the bank’s idempotency key.' },
     { from: 'bank', to: 'api', label: 'ch_1', text: 'The bank charges the card and answers with charge ch_1.', tone: 'ok', dashed: true },
     { from: 'api', to: 'api', label: 'process dies', text: 'The process is killed before the last transaction. The money moved; the key row still says in progress; the payment still says pending.', tone: 'bad' },
-    { from: 'client', to: 'api', label: 'retry, key K', text: 'The connection dropped, so the client retries with the same key. Inside the lease it gets 409; this attempt arrives after the lease.', tone: 'warn' },
-    { from: 'api', to: 'db', label: 'take over K', text: 'The row is past its lease, so this attempt writes itself as owner with a new lease. The recovery point says pay_7 exists: phase 1 is skipped.' },
+    { from: 'client', to: 'api', label: 'retry, 7f3a', text: 'The connection dropped, so the client retries with the same key. Inside the lease it gets 409; this attempt arrives after the lease.', tone: 'warn' },
+    { from: 'api', to: 'db', label: 'take over 7f3a', text: 'The row is past its lease, so this attempt writes itself as owner with a new lease. The recovery point says pay_7 exists: phase 1 is skipped.' },
     { from: 'api', to: 'bank', label: 'charge pay_7', text: 'Same reference, so the bank returns ch_1 instead of charging again. This repeat is why phase 2 needs a key of its own.' },
     { from: 'api', to: 'db', label: 'finish, fenced', text: 'One transaction marks pay_7 paid, stores the 201 response and releases the lease, WHERE owner is this attempt.', tone: 'ok' },
-    { from: 'api', to: 'client', label: '201', text: 'The client gets the result. Every later repeat of K gets the same response from the key row.', tone: 'ok', dashed: true },
+    { from: 'api', to: 'client', label: '201', text: 'The client gets the result. Every later repeat of 7f3a gets the same response from the key row.', tone: 'ok', dashed: true },
   ]}
   summary="Three phases, two local transactions and one remote call that is idempotent on the bank's side. A crash at any point leaves a row that says how far the work got, and whoever holds the lease next can finish it without a second charge."
 />
 
-What if the remote service accepts no idempotency key? Then phase 2 needs a lookup before the
-call: ask the bank for a charge carrying your reference, and call only if none exists. If the
-service supports neither, a crash during phase 2 leaves the outcome unknown. Mark it so, and
-**reconcile** it: compare your records with the service's records later, in a separate job or by
-hand. That is what Stripe tells its own users to do with a `500`: fetch the object, read the
-**webhooks** (the messages Stripe sends to your server when something changes), then decide.
+**What if the remote service accepts no key?** Then phase 2 needs a lookup before the call: ask the
+bank for a charge carrying your reference, and call only if none exists. If the service supports
+neither, a crash during phase 2 leaves the outcome unknown. Mark it so, and **reconcile** it:
+compare your records with the service's records later, in a separate job or by hand. That is what
+Stripe tells its own users to do with a `500`: fetch the object, read the **webhooks** (the messages
+Stripe sends to your server when something changes), then decide.
 
-Do not make finishing depend on the client coming back. A user who closes the app after a crash
-never retries. A **sweeper**, a background job that runs every few seconds, picks up rows in
-progress past their lease and runs them through the same handler. It finishes those payments too,
-and gives every stuck row a deadline.
+**What if the client never comes back?** A user who closes the app after a crash never retries, and
+in row A with a 10 s lease the client had given up anyway. Do not make finishing depend on the
+client. A **sweeper**, a background job that runs every few seconds, picks up rows in progress past
+their lease and runs them through the same handler. It finishes those payments too, and gives every
+stuck row a deadline.
 
-The simulation below runs four key stores against the same stream of payments, the same server
-times and the same crashes, one lane each:
+### Watch four designs race
 
-- **Check the key, then charge**: the naive handler above.
-- **Lock the key, no lease**: insert first, `409` while unfinished, but a crashed owner holds the
-  key for ever.
-- **Lease, rerun everything on takeover**: a retry takes over an expired lease and runs the whole
-  payment again, bank call included, without a key for the bank.
-- **Lease + downstream key to the bank**: the full design from this section.
+The simulation runs four of the designs against the same stream of payments, the same server times
+and the same crashes, one lane each (design 2 is left out because it needs every effect to be
+local):
+
+- **Check the key, then charge**: design 1.
+- **Lock the key, no lease**: design 3.
+- **Lease, rerun everything on takeover**: design 4.
+- **Lease + downstream key to the bank** ("downstream" is the sim's word for the key for the bank): design 5.
 
 Change the client timeout and the lease, and watch which designs charge twice and which leave
 payments stuck.
@@ -627,33 +764,41 @@ payments stuck.
 
 ### What a repeat gets back
 
-Once the row is finished, a repeat gets the first outcome. There are three views of what "the
-first outcome" means, and real APIs use all three. The table says, for each, what a repeat
-receives and who works that way:
+Once the row is finished, a repeat gets "the first outcome", the invoice clipped to the card. Real
+APIs disagree on what that means, in three ways:
 
 | Approach | A repeat gets | Who does it |
 |---|---|---|
 | Exact replay | the stored status code and body, byte for byte, errors included | Stripe API v1 (including `500`s once execution began), most homegrown designs |
-| Same meaning, current state | a response that means the same, built from the resource as it is now | AWS EC2 (`pending`, later `running`, later `terminated`); Google AIP-155 allows it |
+| Same meaning, current state | a response that means the same, built from the resource as it is now | AWS EC2; Google AIP-155 allows it |
 | Re-run failures | success is not repeated, but failed or partly failed work is retried to completion | Stripe API v2 |
 
-Exact replay is the simplest and the most predictable. "Same meaning, current state" (AWS calls it
-**semantic equivalence**) avoids storing large bodies and stays correct after the resource changes:
-AWS returns a virtual machine as it is now, even if it has since been shut down. Google's API
-design guide, AIP-155, allows the same. Re-running failures suits operations with many steps, and
-is the most work to build.
+To see what the second row changes, send the same repeat to two settings. EC2 is Amazon's service
+for renting virtual machines. A client starts a machine, loses the answer, and its retry arrives a
+day later, after someone has shut the machine down (an illustration of the two approaches):
 
-Whichever you pick, store an outcome only when it is **final**. Two cases decide it:
+| | Exact replay | Same meaning, current state |
+|---|---|---|
+| The first answer | machine `i-01`, `pending` | machine `i-01`, `pending` |
+| The repeat a day later gets | machine `i-01`, `pending` | machine `i-01`, `terminated` |
+| What the server must keep | the full response body | enough to find `i-01` again |
+
+What to notice: both tell the client "this is the machine you asked for, not a new one". Exact
+replay is the simplest to build and the most predictable; the second, which AWS calls **semantic
+equivalence**, stores less and stays true after the resource changes. Re-running failures suits
+operations with many steps, and is the most work to build.
+
+Whichever you pick, store an outcome only when it is **final**:
 
 - **Failures before the work began**, such as a validation error, an invalid credential, a rate
   limit, or a `409` for a duplicate in progress: store nothing, so the corrected or later retry can
   run. Stripe does not save results when "no API endpoint initiates the execution".
 - **Temporary failures during the work**, where nothing irreversible happened or the remote step
   is idempotent: release the lease (set `locked_until` to now) instead of storing the error, so the
-  next attempt resumes. Powertools deletes the record when the function raises an error.
-
-A business outcome that will not change on retry, such as a declined card (`402`), is final: store
-it and replay it, or the client will retry a decline into an approval it did not intend.
+  next attempt resumes from the recovery point. Powertools deletes the record when the function
+  raises an error.
+- **A business outcome that will not change on retry**, such as a declined card (`402 Payment Required`), is final:
+  store it and replay it, or the client will retry a decline into an approval it did not intend.
 
 :::caution[Replaying a 500 for ever]
 Storing your own `500` makes the error permanent for that key: every retry for the next day gets
@@ -667,27 +812,25 @@ services should release the key instead and let the retry resume from the recove
 when the user confirms the payment, stored with the cart, so a double tap, a refresh or an app
 restart reuses it. Stripe adds that a key generated inside its SDK's retry loop does not survive a
 process restart: if your application can retry across restarts, generate and save the key
-yourself.
+yourself. The draft and Stripe recommend a random UUID, and Stripe suggests deriving the key from a
+business object, such as a cart ID, as the other option.
 
-A random UUIDv4 is the usual choice. The draft and Stripe recommend a UUID or a similar random
-value, and Stripe suggests deriving the key from a business object, such as a cart ID, as the other
-option.
-
-Shopify uses **ULIDs** instead. A ULID is an ID whose first part is the time it was made and whose
-rest is random, so IDs made later sort after IDs made earlier. That matters for the index. Most
-database indexes are **B-trees**, sorted structures stored on disk in fixed-size blocks called pages. Random UUIDs land on
-pages all over the index, so each insert may have to load a different page; time-ordered IDs all
-land near the end, on a page that is already in memory. One of Shopify's high-throughput systems
-saw its `INSERT` time fall by half after switching from UUIDv4 (2022). The
+**A key that sorts by time.** Shopify uses **ULIDs** instead of random UUIDs. A ULID is an ID whose
+first part is the time it was made and whose rest is random, so IDs made later sort after IDs made
+earlier. That matters for the index. Most database indexes are **B-trees**, sorted structures stored
+on disk in fixed-size blocks called pages. Random UUIDs land on pages all over the index, so each
+insert may have to load a different page; time-ordered IDs all land near the end, on a page that is
+already in memory. One of Shopify's high-throughput systems saw its `INSERT` time fall by half after
+switching from random UUIDs (version 4, the random kind) (2022). The
 [database indexing page](/databases/database-indexing/#heap-tables-and-clustered-indexes) explains
 why random keys scatter inserts.
 
-**Keep the key at least as long as anything might resend the request.** That is the longest of:
-the client's retry window, a mobile app's offline queue (requests saved on the phone until it is
-back online), a message queue's redelivery, and a **dead-letter queue** replayed after an incident.
-A dead-letter queue is where a message queue parks messages that failed too many times, so a
-person can look at them and send them through again later, sometimes days later. A repeat that
-arrives after the key is deleted is treated as a new request.
+**Keep the key at least as long as anything might resend the request.** That is the longest of: the
+client's retry window, a mobile app's offline queue (requests saved on the phone until it is back
+online), a message queue's redelivery, and a **dead-letter queue** replayed after an incident. A
+dead-letter queue is where a message queue parks messages that failed too many times, so a person
+can look at them and send them through again later, sometimes days later. A repeat that arrives
+after the key is deleted is treated as a new request: a second charge.
 
 The figure compares how long real systems remember a key. Its axis is a log scale: each step along
 it is ten times longer than the one before, so 10 seconds and 30 days fit on one line.
@@ -711,24 +854,31 @@ Dropping a partition is one quick command, while a `DELETE` of 86 million rows f
 competes with live traffic for hours.
 
 AWS adds a limit in the other direction: keeping keys for ever is impractical, and a key reused
-years later would collide with the original. For EC2 virtual machines it keeps the key for the life
-of the machine plus an interval after which a late retry would have arrived or stopped mattering.
+years later would collide with the original. For EC2 machines it keeps the key for the life of the
+machine plus an interval after which a late retry would have arrived or stopped mattering.
 
 ### The same idea for message consumers
 
-A queue consumer has the same problem with the roles swapped. The queue delivers at least once
-(Part 1), so the consumer is the one that must recognise repeats, and the **message ID**, a unique
-ID the queue or the sender gives each message, is the key. The pattern, often called an **inbox
-table**, is the claim from earlier with the effect inside the same transaction. The figure follows
-four deliveries, one of them a repeat of message `m-81`:
+A queue consumer has the same problem with the roles swapped: the queue delivers at least once, so
+the consumer must recognise repeats. The [message queues page](/messaging/message-queues/#duplicates-and-the-idempotent-consumer)
+introduces the answer, an **inbox table** of handled message IDs, inserted in the same transaction
+as the effect. Seen from this page, the inbox is design 2: the event's ID is the idempotency key
+(use the sender's own ID for the event, which is the same on every copy), and the insert into the
+inbox is the claim. The figure follows four deliveries, one of them a repeat of message `m-81`:
 
 <Figure caption="The message ID is the idempotency key. Inserting it into a processed-messages table in the same transaction as the effect decides whether to apply the effect; acknowledging only after the commit means a crash can cause a redelivery, which the table absorbs, but never a lost message.">
   <Inbox />
 </Figure>
 
-The order matters. Acknowledge before committing, and a crash in between loses the message.
-Commit before acknowledging, and a crash in between redelivers it, which the table absorbs. If the
-effect is remote, the phases and the downstream key from above apply unchanged.
+The order of the last two steps matters, and it is worth seeing both orders with the same crash:
+
+| | Acknowledge, then commit | Commit, then acknowledge |
+|---|---|---|
+| The crash falls between the two steps | the queue thinks the message is done; the effect was never committed | the effect is committed; the queue thinks the message is not done |
+| What happens next | the message is lost | the queue redelivers it; the inbox insert gets 0 rows; the effect is skipped |
+
+If the effect is remote, such as an email or a bank call, the consumer needs designs 3 to 5 exactly
+as above: a claim, a lease, phases and a key on the outside call.
 
 Queues offer deduplication of their own, and it is narrower than it sounds:
 
@@ -740,33 +890,103 @@ Queues offer deduplication of their own, and it is narrower than it sounds:
   producer numbers its messages 0, 1, 2 and so on, and the broker drops any resend whose number it
   has already stored.
 
-Both stop the *producer's* retries from writing the message twice. Neither stops your consumer
+Both stop the **producer's** retries from writing the message twice. Neither stops your consumer
 from processing one message twice; that is the inbox's job. The delivery semantics page (coming
 soon) covers the guarantees in full.
 
+### The neighbours, and how to tell them apart
+
+With the designs understood, here are the ideas people mix them up with, and the two fixes people
+propose instead of a key.
+
+**"Store the key in Redis with `SET NX` first."** Redis is an in-memory key-value store that many
+teams already run, and `SET NX` means "set this key only if it does not exist yet", so only one of
+two racing tries succeeds. That is design 2's claim, in a different store. But now the key lives in
+one store and the payment in another, and no transaction spans both. Crash after the Redis write
+and before the database commit, and the key says "taken" for a payment that does not exist. Give
+the Redis key an expiry so it can recover, and you have design 4's lease without its fence: a slow
+attempt can lose the key while still running.
+
+**"Hash the request body instead of asking for a key."** AWS considered this and rejected it for
+its own APIs. Two identical calls to `RunInstances`, the call that starts virtual machines on EC2, a
+second apart may mean "start two identical machines", and a hash cannot tell a retry from a second
+intent
+([AWS Builders' Library, 2021](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-apis/)).
+The hash is useful as the fingerprint, next to a key, not instead of one.
+
+**Idempotent by design.** An operation like `PUT` with the full resource, or
+`UPDATE orders SET status = 'shipped'`, is already idempotent (Part 1) and needs no key. Prefer it
+when you can.
+
+**Optimistic concurrency.** The server gives each version of a resource a version tag (an `ETag`);
+a client sends it back in an `If-Match` header, and the write fails if someone else changed the
+resource in between (the REST API design page covers it). That stops **different** writers from
+overwriting each other; a key stops the **same** writer from repeating.
+
+**Exactly-once delivery.** It does not exist over a network. What you can build is at-least-once
+delivery plus a receiver that recognises repeats, which is what this page does.
+
+| Idea | One line to remember it |
+|---|---|
+| Idempotency key | the same writer, sending the same intent again, gets the first answer |
+| Redis `SET NX` claim | a claim in a store that cannot share your transaction |
+| Body hash | a guess at intent; use it as a fingerprint beside the key |
+| Idempotent by design | an operation that is harmless to repeat, so needs no key |
+| Optimistic concurrency (`If-Match`) | two different writers must not overwrite each other |
+| Exactly-once | not a delivery promise; at-least-once plus a key gets you its effect |
+
 ## Choosing between them
 
-The table lines up the designs from this page against the three moments that cause double charges.
-Read down the "crash after it" column: only the last design both finishes the payment and charges
-once.
+The table puts the five designs against the three moments that cause double charges. Read down the
+"crash after it" column: only the last design both finishes the payment and charges once.
 
 | Design | Duplicate in progress | Crash before the remote call | Crash after it | Cost |
 |---|---|---|---|---|
-| Check-then-act | charges twice | retry runs again (fine) | charges twice | nothing extra |
-| Unique key row, one transaction (local effects only) | `409` or waits | rolls back; retry runs | not applicable | one row per request |
-| Key row as a lock, no lease | `409` | stuck for ever | stuck for ever, money moved | one row |
-| Lock + lease, rerun on takeover | `409` | a retry reruns it after the lease | charges twice | one row, one update |
-| Lock + lease + recovery points + downstream key | `409` | resumes | resumes, bank returns the first charge | phases in code, a sweeper |
+| 1. Check-then-act | charges twice | retry runs again (fine) | charges twice | nothing extra |
+| 2. Claim in one transaction (local effects only) | `409` or waits | rolls back; retry runs | not applicable | one row per request |
+| 3. Claim as a lock, no lease | `409` | stuck for ever | stuck for ever, money moved | one row |
+| 4. Lock + lease, fenced, rerun on takeover | `409` | a retry reruns it after the lease | charges twice | one row, one update |
+| 5. Lease + recovery points + key for the bank | `409` | resumes | resumes; the bank returns the first charge | phases in code, a sweeper |
 
-If every side effect is in your database, the second row is all you need: insert the key in the
-same transaction as the work and let the index decide. The moment one step leaves your database,
-go straight to the last row. The middle rows are what teams build on the way there, usually after
-an incident.
+If every side effect is in your database, design 2 is all you need: insert the key in the same
+transaction as the work and let the index decide. The moment one step leaves your database, go
+straight to design 5. Designs 3 and 4 are what teams build on the way there, usually after an
+incident.
 
 ## Build it yourself
 
-The full example claims, charges and finishes against SQLite (a small database stored in one file)
-and a fake bank, and runs three scenarios against both handlers. The claim is phase 1:
+The full example builds designs 1 and 5 against SQLite (a small database stored in one file) and a
+fake bank that honours its own key, and runs three scenarios against both. First the key table,
+which is the job card written as SQL. Each column is one part of the picture:
+
+```sql
+CREATE TABLE idempotency_keys (
+  account_id     TEXT NOT NULL,
+  key            TEXT NOT NULL,
+  fingerprint    TEXT NOT NULL,       -- hash of the request body, to catch a reused key
+  recovery_point TEXT NOT NULL,       -- 'created' -> 'finished'
+  owner          TEXT,                -- the attempt holding the lease (for fencing)
+  locked_until   REAL,                -- the lease; NULL once finished
+  payment_id     TEXT NOT NULL,
+  status         INTEGER,             -- the stored response, replayed to every retry
+  body           TEXT,
+  created_at     REAL NOT NULL,
+  PRIMARY KEY (account_id, key)       -- scope keys per account
+);
+```
+
+| Column | In the workshop | Which design needs it |
+|---|---|---|
+| `PRIMARY KEY (account_id, key)` | one hook per booking number | 2 |
+| `fingerprint` | the booking details, to spot a wrong card | 2 |
+| `owner` | the mechanic's name | 4 (the fence) |
+| `locked_until` | "back by 11:30" | 4 (the lease) |
+| `recovery_point` | the stage tick boxes | 5 |
+| `payment_id` | the booking number on the parts order, sent to the bank | 5 |
+| `status`, `body` | the invoice clipped to the card | every design |
+| `created_at` | when the card went up, so old ones can be cleared | retention |
+
+The claim is phase 1:
 
 <Tabs syncKey="lang">
   <TabItem label="Python">
@@ -840,7 +1060,7 @@ holds under a live lease gets `409`; and a row whose lease has run out is taken 
 this attempt as `owner`. `me` is a random ID made fresh for each attempt, and `LEASE_S` is the
 lease length (1 second in the demo, because its fake bank answers in 0.3 seconds).
 
-Phases 2 and 3 are the remote call with a downstream key and the fenced finish:
+Phases 2 and 3 are the remote call with the bank's key and the fenced finish:
 
 <Tabs syncKey="lang">
   <TabItem label="Python">
@@ -897,10 +1117,18 @@ async function payKeyed(db, bank, account, key, amount, { crashAfterCharge = fal
   </TabItem>
 </Tabs>
 
-Both languages print the same table. The three scenarios are: a duplicate that arrives while the
-first attempt is still charging, a process that dies after the bank said yes, and a key reused for
-a different amount. Each cell is how many times money moved, then `attempt:status` in the order
-the attempts finished (`1:201` means attempt 1 got a `201`):
+Both languages print the same table. Each scenario sends the same key several times:
+
+- **Duplicate while the first runs**: attempt 2 starts 0.1 s into attempt 1's 0.3 s bank call.
+  Attempt 3 is a later retry, sent after both have finished, to show what a repeat gets in the end.
+- **Crash after the bank said yes**: attempt 1 dies after the bank charged. Attempt 2 is sent at
+  once, while the dead attempt's 1 s lease is still running, so the keyed handler answers `409`.
+  Attempt 3 is sent 1 s later, after the lease ran out: it takes over, calls the bank with the same
+  payment ID, gets the first charge back and answers `201`.
+- **Same key, different amount**: attempt 2 reuses attempt 1's key for ₹25 instead of ₹11.99.
+
+Each cell is how many times money moved, then `attempt:status` in the order the attempts finished
+(`1:201` means attempt 1 got a `201`):
 
 ```text
 scenario                        naive                           keyed
@@ -910,18 +1138,17 @@ same key, different amount      1 charge   1:201 2:201          1 charge   1:201
 ```
 
 The naive row for the reused key is the quiet one: one charge, two `201`s, and the client believes
-it paid ₹25 when it paid ₹11.99 (the code keeps amounts in paise, so 1199 is ₹11.99 and 2500 is
-₹25). SQLite lets only one transaction write at a time, and the example's `BEGIN IMMEDIATE` takes
-that right at the start, so the claims run one after another even more strictly than PostgreSQL
-would; the logic is the same on both. The example has no sweeper; a production version adds one.
-Full code and run instructions:
+it paid ₹25 when it paid ₹11.99 (1199 and 2500 paise). SQLite lets only one transaction write at a time, and the example's
+`BEGIN IMMEDIATE` takes that right at the start, so the claims run one after another even more
+strictly than PostgreSQL would; the logic is the same on both. The example has no sweeper; a
+production version adds one. Full code and run instructions:
 [`examples/idempotency-keys/`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/idempotency-keys).
 
 ## How real systems do it
 
 As of November 2026, four real APIs compare like this. Look at two rows: how long each keeps a key
-(from 24 hours to the life of the resource) and what a repeat gets back (the three approaches from
-"What a repeat gets back" all appear).
+(from 24 hours to the life of the resource) and what a repeat gets back (all three approaches from
+"What a repeat gets back" appear).
 
 | | Stripe v1 | Stripe v2 | Adyen | AWS EC2 |
 |---|---|---|---|---|
@@ -946,12 +1173,12 @@ the header `Idempotent-Replayed: true`, which is worth logging.
 operations that support one and reuse it on every retry, so automatic retries are safe without the
 caller doing anything. Powertools for AWS Lambda offers the same key store as a library. It claims
 the record with a conditional write to DynamoDB (Amazon's key-value database), a write that
-succeeds only if no record with that key exists yet: the same claim as our unique insert. The
+succeeds only if no record with that key exists yet: design 2's claim in another database. The
 record is `INPROGRESS` until the function returns, expires after 1 hour by default, and a duplicate
 in progress raises `IdempotencyAlreadyInProgressError`. Its default key is a hash of the whole
-event, which suits events that carry their own unique ID and fails the AWS test above for anything
-that does not. Point it at a real ID with the `event_key_jmespath` setting, which names the field
-of the event to use as the key.
+event, which suits events that carry their own unique ID and fails the AWS `RunInstances` test for
+anything that does not. Point it at a real ID with the `event_key_jmespath` setting, which names the
+field of the event to use as the key.
 
 **Adyen**, a payment company, also keys per company account, and does not check keys across
 regions when you call several of its regional endpoints. That makes a failover to another region a
@@ -968,7 +1195,8 @@ with their own header or field names.
 :::note[From the trenches]
 The first question to ask of any payment integration is "which of our calls to them carries a
 key?". Teams that check usually find that their own API accepts keys and their call to the
-provider sends none, so the one step that moves money is the one step a retry can repeat.
+provider sends none, so the one step that moves money is the one step a retry can repeat: design 4
+dressed as design 5.
 :::
 
 ## Gotchas and war stories
@@ -1002,8 +1230,8 @@ database as the data they protect, which is also the only place they can share a
 
 :::caution[Retries inside the handler]
 A handler that retries the bank call three times on its own, while the client also retries, is
-fine only if every bank call carries the same downstream key. Otherwise the inner loop is the naive
-design again, one level down.
+fine only if every bank call carries the same key for the bank. Otherwise the inner loop is design
+1 again, one level down.
 :::
 
 ## Trade-offs and when not to use it
@@ -1025,8 +1253,7 @@ Skip it when:
 
 - **The operation is idempotent by design.** A `PUT` of the full resource, an upsert (insert, or
   update if the row exists) on a natural key (a value already unique in the real world, such as
-  an invoice number), `SET status = 'shipped'`. Make writes like this
-  whenever the domain allows.
+  an invoice number), `SET status = 'shipped'`. Make writes like this whenever the domain allows.
 - **A natural unique constraint already exists.** One booking per request ID, one payout per
   invoice: a unique index on that column is the idempotency key.
 - **Duplicates are harmless or counted later.** Analytics events, a cache warm-up, a metric.
@@ -1035,11 +1262,8 @@ Skip it when:
 ## Interview corner
 
 Idempotency keys come up in every payment, booking and wallet design, usually as "what happens if
-the client retries?". A strong answer names the store and its states, not only the header: the
-client's key per intent, scoped per account; a claim with a unique insert; `409` while in progress;
-a lease and a fenced finish for crashes; phases with a downstream key for remote calls; replay of
-final outcomes only; retention sized to the longest retry path; and the same table on the consumer
-side.
+the client retries?". A strong answer goes past the header to the key table and its states,
+and walks the five designs in order, naming the case that breaks each.
 
 Typical questions:
 
@@ -1047,8 +1271,8 @@ Typical questions:
   unique index makes one wait for the other's commit, so one wins and the other gets 0 rows and
   answers `409`. No check-then-act in application code.
 - *"The server charged the card and crashed before saving. What does the retry do?"* It finds the
-  row in progress, waits out the lease, takes over, and repeats the bank call with the same
-  downstream key, so the bank returns the first charge.
+  row in progress, waits out the lease, takes over, and repeats the bank call with the same key for
+  the bank, so the bank returns the first charge.
 - *"Why not deduplicate on a hash of the body?"* Because identical bodies can be two intents. The
   client knows whether it is retrying; the server can only guess.
 - *"How long do you keep keys?"* Longer than the longest path by which a repeat can arrive: client
@@ -1068,21 +1292,22 @@ two charges. With insert-first, the retry's insert conflicts with the in-progres
 </details>
 
 <details>
-<summary>2. An attempt dies holding the key. The lease is 30 s; the client retries after waits of 0.5, 1, 2 and 4 s. What does the user see, and what fixes it?</summary>
+<summary>2. An attempt claims the key at 0 s and dies at 1.2 s. The lease is 30 s; the client retries after waits of 0.5, 1, 2 and 4 s. What does the user see, and what fixes it?</summary>
 
-Four `409`s over 0.5 + 1 + 2 + 4 = 7.5 s, then an error, while the payment may or may not have
-been charged. The lease ends at 30 s, long after the client gave up. Either make the lease shorter
+The tries arrive at 1.7, 2.7, 4.7 and 8.7 s, and all four get `409`, because the lease runs until
+30 s. Then the user sees an error, while the payment may or may not have been charged. Either make the lease shorter
 than the retry window (but longer than the slowest live attempt), retry for longer, or add a
 sweeper that finishes rows past their lease without waiting for a client.
 
 </details>
 
 <details>
-<summary>3. Your key row is updated in a fenced transaction. Why do you still need a downstream key on the bank call?</summary>
+<summary>3. Your key row is updated in a fenced transaction. Why do you still need a key on the bank call?</summary>
 
 The fence stops a stale owner from writing its outcome; it cannot undo a call the stale owner
 already made. After a crash or a takeover the bank call can run twice, and only the bank
-recognising its own key turns the second call into a lookup.
+recognising its own key turns the second call into a lookup. That is the step from design 4 to
+design 5.
 
 </details>
 
@@ -1106,7 +1331,7 @@ one transaction, commit, then acknowledge.
 ## Recap
 
 - A key row is a lock (a unique insert decides the owner) and a log (recovery point and stored
-  response).
+  response): the job card on its hook.
 - Claim before working; check-then-act loses to any duplicate that arrives while the first try
   runs.
 - `409` for a duplicate in progress; the client retries the same key, never a new one.
@@ -1114,6 +1339,12 @@ one transaction, commit, then acknowledge.
 - Local effects: one transaction. Remote effects: phases, and every remote call idempotent on the
   far side.
 - Store only final outcomes; keep keys longer than any path that can resend; scope them per caller.
+
+:::note[One sentence to remember]
+The key row is the job card: hung before the work by an insert only one try can win, with a
+"back by" time and the owner's name, ticked as each step finishes, and the answer clipped to it for
+every repeat, while every call to the outside carries a key of its own.
+:::
 
 ## Where to go next
 
