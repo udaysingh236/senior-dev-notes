@@ -58,3 +58,13 @@ and p99 are defined in a sentence before the table that uses them, since the rea
 the parent's Part 1 only; Supavisor's database described as 64 virtual CPUs, as the source says.
 
 Open items: none.
+
+## Reviewer fixes (2026-12-07)
+
+Plain wording for transaction-scoped forms; driver-created prepared statements glossed before use;
+why the CPU-only query gained nothing through the pooler (no locks, cores already full); Figma's
+~100 connections tied to its much larger machines (core count not published in the source); ORM,
+wire protocol, LISTEN/NOTIFY and `max_db_connections` explained in the body; neighbours (app pool,
+TCP load balancer) moved to the end of "How it works"; "a pooler does not make the database faster"
+kept twice; 512-vs-8 numbers removed from Part 1, the "If you stop here" tip and trade-offs.
+Open items: none.

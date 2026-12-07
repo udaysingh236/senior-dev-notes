@@ -116,7 +116,11 @@ it needs them and never closes them. Requests 1 to 8 arrive together:
 No request pays the 10 ms any more. Each connection now serves a request every 1 ms, which is
 1,000 ms ÷ 1 ms = 1,000 requests a second, so the 8 together can serve up to 8 × 1,000 = 8,000.
 Our example measured 5,408 requests a second: almost eight times scenario 1 (5,408 ÷ 695 = 7.8),
-and it opened 8 connections in total instead of 400.
+and it opened 8 connections in total instead of 400. Why not the full 8,000? Because a request takes
+a little more than its 1 ms query. 8 connections finishing 5,408 requests a second means each request
+held its connection for 8 ÷ 5,408 = 0.0015 s, about 1.5 ms. The extra half millisecond is the
+program itself: the operating system wakes a waiting thread slightly late, and handing a connection
+from one thread to the next takes time too.
 
 **Scenario 3: the edge. Ten requests arrive at once.** Only 8 connections exist:
 
@@ -163,6 +167,10 @@ We measured this with a standard test that writes data, running the same test tw
 What to notice: 512 connections finished about a third as many (2,370 ÷ 6,598 = 0.36), and the slow
 requests became about 460 times slower (1,667 ÷ 3.6 = 463). The extra connections did not add work;
 they added waiting, inside the database, where waiting is expensive.
+
+Why 8, and not 4 or 16? We did not guess it: we ran the same test with 1, 2, 4, 8, 16 and more
+connections, up to 512, and 8, twice the 4 cores, finished the most. Part 2's tables show every run
+and explain why the best number sits a little above the core count.
 
 Here is the whole idea as one picture:
 
@@ -260,8 +268,11 @@ count its cores. Every query beyond that number takes turns.
 
 **Example.** Our test database has 4 cores, and one of our test queries needs 2 ms of processor time.
 Four such queries at once each get a core and each finish in 2 ms. Eight at once means each core
-switches between two queries, so each query finishes in about 2 × 2 = 4 ms. The total work done per
-second is the same; every query only waits longer.
+switches between two queries, so each query finishes in about 2 × 2 = 4 ms. In this ideal picture the
+total work done per second stays the same and every query only waits longer. Scenario 5 was worse
+than that: 512 connections did less work, not the same. Two costs the ideal picture leaves out cause
+it, and the precise version names them: switching itself takes time, and queries that change the same
+rows wait for each other's locks.
 
 **The precise version.** The operating system shares cores between processes by switching between
 them many times a second, and every switch costs a little time. A few more busy connections than
@@ -403,26 +414,7 @@ copy is often called a **pod**, the name the Kubernetes platform uses, and each 
 Ten pods with a pool of 50 each can open 10 × 50 = 500 connections, against the 97 slots
 applications get. Connection number 98 fails with `FATAL: sorry, too many clients already`. Raise
 `max_connections` to 1,000 and the connections fit, but now they all try to run at once, which is
-scenario 5. The waiting has not gone away. It has moved inside the database, where it costs
-processor time and holds locks.
-
-Three neighbours get confused with a connection pool. Now that the pool is clear, here is how each
-differs:
-
-- A **thread** is one line of work inside a program; a program can run several threads at once,
-  each handling one request. A **thread pool** limits how many requests your app works on at once.
-  A connection pool limits how many it sends to the database at once. The two are sized
-  separately, and the connection pool is usually the smaller.
-- **HTTP keep-alive** reuses connections to other web services for the same reason: opening one is
-  slow. But HTTP/2 can carry many requests on one connection at the same time, while a database
-  connection carries one transaction at a time.
-- An **external pooler** such as PgBouncer is a separate program that pools connections for many
-  apps at once. It has [its own page](/databases/connection-pooling-external-poolers/); the summary
-  is near the end of this one.
-
-One line to remember each: a thread pool limits work in your app; a connection pool limits work in
-the database; keep-alive saves the setup cost for web calls; an external pooler shares connections
-between many apps.
+scenario 5.
 
 ## How it works, piece by piece
 
@@ -562,8 +554,9 @@ opening the 4 connections. The second row sits exactly on the pool's limit.
 The database has a guard as well: `idle_in_transaction_session_timeout` ends any session that sits
 in an open transaction longer than you allow.
 
-The simulation below puts a pool in front of a database with 4 cores. Every request needs 10 ms of
-processor time, split over two queries, so the 4 cores can finish at most 4 ÷ 0.010 s = 400 requests
+The simulation below puts a pool in front of a database with 4 cores. Its requests are heavier than
+Part 1's 1 ms query, so that you can watch each one move: every request needs 10 ms of processor
+time, split over two queries, so the 4 cores can finish at most 4 ÷ 0.010 s = 400 requests
 a second. You choose the pool size, how many requests arrive per second, how long each request holds
 its connection while doing something outside the database, and the acquire timeout.
 
@@ -678,9 +671,10 @@ cheap queue honest.
 **The acquire timeout must be shorter than the request's deadline.** A **deadline** is the total
 time a request is allowed before its caller gives up. If an HTTP request has 2 seconds and the pool
 will wait 30, the caller has gone long before the pool gives up, and the app may still run the
-query for nobody. With an acquire timeout of 300 ms, the request fails fast. The error says "pool
-exhausted" instead of "timeout", which tells the load balancer in front of your servers, and any
-code that retries, what happened.
+query for nobody. With an acquire timeout of 300 ms, the request fails fast, and the app can answer
+at once with HTTP 503, "service unavailable", instead of hanging until the caller's own timeout. A
+load balancer that sees a 503 can send the request to another server that has free connections, and
+a client that sees one knows to retry later.
 
 **A bounded queue.** psycopg can also cap the number of waiting requests (`max_waiting`) and reject
 new ones beyond it. That is **load shedding** at the pool's door: refusing some work on purpose so
@@ -733,6 +727,27 @@ reach the next client, and every query takes an extra hop.
 That is the map. How poolers decide when to take a connection back, what they break, how to read a
 PgBouncer configuration, and what they measured on our database are on their own page:
 [External Connection Poolers](/databases/connection-pooling-external-poolers/).
+
+### Neighbours: what a connection pool is not
+
+Three neighbours get confused with a connection pool. Now that every part of the pool is clear,
+here is how each differs:
+
+- A **thread** is one line of work inside a program; a program can run several threads at once,
+  each handling one request. A **thread pool** limits how many requests your app works on at once.
+  A connection pool limits how many it sends to the database at once. The two are sized
+  separately, and the connection pool is usually the smaller.
+- **HTTP keep-alive** reuses connections to other web services for the same reason: opening one is
+  slow. But **HTTP/2**, the newer version of HTTP that most browsers and services use, can send many
+  requests on one connection at the same time, their pieces mixed together; a database connection
+  carries one transaction at a time.
+- An **external pooler** such as PgBouncer is a separate program that pools connections for many
+  apps at once. It has [its own page](/databases/connection-pooling-external-poolers/); the section
+  above is the summary.
+
+One line to remember each: a thread pool limits work in your app; a connection pool limits work in
+the database; keep-alive saves the setup cost for web calls; an external pooler shares connections
+between many apps.
 
 ## Choosing between them
 
@@ -904,8 +919,7 @@ which starts a throwaway database and runs them all in about 9 minutes.
 
 ## How real systems do it
 
-**PostgreSQL** still runs one process per connection, as of version 18 (2025). Version 14 removed
-the worst cost of idle connections, the slowdown Freund measured. Version 16 added
+**PostgreSQL** still runs one process per connection, as of version 18 (2025). Version 16 added
 `reserved_connections`, which keeps a few slots for roles (database user accounts) granted
 `pg_use_reserved_connections`, so an operator can still log in when the apps have taken every other
 slot. The number to plan with is still the count of busy connections, and every managed PostgreSQL
@@ -998,8 +1012,7 @@ database. A strong answer gives numbers and talks about the budget, not only "us
   Connections are held while not querying: a slow external call or a long computation inside a
   transaction, or a leak. Check for `idle in transaction` sessions and the pool's hold-time metric.
 - **"Why not set the pool to 500 so nobody waits?"** More busy connections than cores means taking
-  turns on the cores and waiting on each other's locks; throughput falls and p99 explodes. The
-  waiting moves into the database, where it is expensive.
+  turns on the cores and waiting on each other's locks; throughput falls and p99 explodes.
 - **"What settings would you check first on a new service's pool?"** The maximum, the acquire
   timeout against the request deadline, and the maximum lifetime; then whether every acquire is
   released on error paths.
@@ -1045,7 +1058,8 @@ least set an acquire timeout so one request fails and frees its connection.
 Go's default has no maximum and no acquire timeout: when more requests run at once than there are
 idle connections, it opens another. Doubling traffic doubles the connections this one service
 opens, until the database's `max_connections` is full and every other service is refused too. Set
-`SetMaxOpenConns` from the budget, and a context deadline on each query so waiting is bounded.
+`SetMaxOpenConns` from the budget. Go then waits for a free connection with no time limit of its
+own, so also pass each query a deadline (in Go, a `context` created with `context.WithTimeout`).
 
 </details>
 

@@ -224,3 +224,11 @@ settings); the third budget row's label did not say it was still the deploy; Lit
 before the reader knew where it comes from (now points to the latency page in the same sentence).
 
 Open items: none.
+
+## Reviewer fixes (2026-12-07)
+
+Part 1 now says 1 to 512 connections were tried and 8 was best; scenario 2 explains 5,408 against
+8,000 (8 ÷ 5,408 = 1.5 ms per request); the cores block says why 512 did less than the ideal
+picture; "pool exhausted" became a concrete 503; HTTP/2 and Go's `context.WithTimeout` explained;
+the sim's 10 ms explained; neighbours moved to the end of "How it works"; "waiting moves into the
+database" kept twice and the PostgreSQL 14 fix once. Open items: none.
