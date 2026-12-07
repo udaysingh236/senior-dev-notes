@@ -167,3 +167,14 @@ after the neighbours list moved to the end (defined where it is used); 1.2 s vs 
 1.277 s (now "about 1.3 s").
 
 Open list: empty.
+
+Reviewer round, 2026-12-07: added a queue of 40 to the setup (why pages are refused); worked the
+slow-call 701 vs 608 counts from the bucket boundaries (checked against breaker_prod.py: calls
+start every 5 ms, fast end +40 ms, slow end +2.5 s, window = buckets 7-16 at 16.000 s); named the
+binomial distribution for the window-noise chances; explained the sim's ~4 s vs Part 1's 1.3 s
+recovery delay (trial timing); defined target success rate before the throttling worked example
+and added a down-and-back scenario; moved the retry-budget comparison to Neighbours; replaced the
+`breaker.call` snippet with prose using allow/record; cut repeated "partial becomes total" and
+"force it open" lines; rewrote the interview corner.
+
+Open list: empty.
