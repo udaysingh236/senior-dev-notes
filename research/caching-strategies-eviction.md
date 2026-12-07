@@ -108,3 +108,10 @@ and 32.4 ÷ 25.8 ≈ 1.26 as the same pair; worked out the count-min sketch's 8 
 its table to the cache's maximum size); fixed the sim caption (S3-FIFO is not frequency-aware);
 expanded the name Window TinyLFU; moved the neighbours to the end; cut repeats of "eviction is not
 expiry" and "26% more". List empty after re-read.
+
+## Count-min sketch size, checked against source (2026-12-07)
+
+https://github.com/ben-manes/caffeine/blob/master/caffeine/src/main/java/com/github/benmanes/caffeine/cache/FrequencySketch.java (master, checked 2026-12-07): "16 counters per slot" in a `long[]` whose length equals the
+cache's maximum size rounded up to a power of two (`new long[Caffeine.ceilingPowerOfTwo(maximum)]`),
+depth four, counters capped at 15, sample size 10 × maximum. So one 8-byte word per entry (up to 16
+bytes per entry just under a power of two). The page's example now uses 1,024 words = 8,192 bytes.
