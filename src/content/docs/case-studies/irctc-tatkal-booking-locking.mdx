@@ -72,8 +72,10 @@ Here is what each way costs on the running example, in plain words:
    retries.
 3. **`SKIP LOCKED`.** The first 8 requests each grab a different berth at once; the other 4 are told
    "sold out" at once, even if one of the 8 later fails and gives its berth back.
-4. **One writer.** The twelve requests are decided one after another in a few microseconds, then
-   saved to disk together, so all twelve get an answer within about 2 ms.
+4. **One writer.** The booking servers do the 15 ms of work for all twelve at the same time, before
+   the requests join the writer's queue at 15 to 19 ms. The writer then decides them one after
+   another in a few microseconds and saves them to disk together, which adds at most 2 ms, so all
+   twelve get an answer by about 21 ms, with no waiting on locks and no retries.
 
 One thing beginners often confuse: **"lock" in this page always means something the database (or
 one writer) does for milliseconds while deciding.** It is never the 15-minute hold that keeps a
@@ -404,8 +406,7 @@ lock or the conditional update, request 9 would have waited or retried and got b
 holding, not the berth that fits the journey best. On the main page,
 [choosing which berth](/case-studies/irctc-tatkal-booking/#choosing-which-berth) shows why this
 matters: spreading short journeys over whichever berth is free leaves fewer berths free for the
-whole route. In a 500-run test there, spreading left room for 1.4 of 8 end-to-end passengers on
-average, against 3.9 with best-fit.
+whole route, measured there over 500 runs.
 
 One thing beginners often confuse: **`SKIP LOCKED` does not skip sold berths; the `WHERE` clause
 does that.** It skips berths that another transaction is deciding on *right now*. This is why job
@@ -431,13 +432,17 @@ clerk is the only person who ever touches that chart.
 | The clerk's notebook of every sale, kept in a safe | A **log** of decisions on disk |
 | A second clerk who copies the notebook and can take over | A standby server replaying the same log |
 
-**What it runs.** For each request in the queue: scan the masks for the best-fitting berth, set the
-bits, add the decision to the log, and once the log is safe on disk, reply. No locks, because no
+**What it runs.** The slow work (fare, passenger details) does not happen inside the writer: the
+booking servers do it first, in parallel, and only then put the request in the queue. For each
+request in the queue, the writer scans the masks for the best-fitting berth (**best-fit**, from the
+main page: the berth where the journey leaves the fewest free segments around it), sets the bits,
+adds the decision to the log, and once the log is safe on disk, replies. No locks, because no
 other thread can read or write these masks.
 
 **Scenario 1, how fast is deciding?** Deciding one booking is a scan of a few hundred integers,
 about 1 to 2 µs (a microsecond, µs, is a millionth of a second). The 12 requests in the running
-example are all decided in 12 × 2 µs = 24 µs. A second has 1,000,000 µs, so even at 2 µs one thread
+example reach the queue at 15 to 19 ms, after their work, and are all decided in 12 × 2 µs =
+24 µs. A second has 1,000,000 µs, so even at 2 µs one thread
 could decide 1,000,000 ÷ 2 = 500,000 bookings a second, while the whole train has about 1,300 berths.
 
 **Scenario 2, the disk.** Memory is lost in a crash, so the thread must not reply "booked" until
@@ -506,7 +511,7 @@ update.**
 
 Here are the four ways (and the naive one) racing on the same burst, one lane each. The sliders
 change the number of requests and the work inside each transaction. The single writer is not
-drawn: its lane would finish everything in the first couple of milliseconds.
+drawn: its lane would finish everything about 2 ms after the work ends, with no waits and no retries.
 
 <LockRaceSim />
 
@@ -518,7 +523,7 @@ And the running example worked through above, side by side: 12 requests, 8 berth
 | 1. Lock the coach | 0 | about 120 ms | 0 | no | best, if you score candidates |
 | 2. Conditional update | 0 | about 20 ms | 11 | no | best, if you score candidates |
 | 3. `SKIP LOCKED` | 0 | about 19 ms | 0 | **yes**, if a holder rolls back | first unlocked, not best |
-| 4. One writer | 0 | about 2 ms | 0 | no | best, for free |
+| 4. One writer | 0 | about 21 ms (15 to 19 ms of work before the queue, then at most 2 ms to save) | 0 | no | best, for free |
 
 What to notice: every correct way sells 8 berths and turns 4 people away; only the bill differs.
 The coach lock pays in waiting, the conditional update in retries, `SKIP LOCKED` in allocation
@@ -735,12 +740,13 @@ return zero rows instead.
 </details>
 
 <details>
-<summary>2. You switch from a coach-level FOR UPDATE to FOR UPDATE SKIP LOCKED with ORDER BY berth_no. Latency drops. A week later, more end-to-end passengers are turned away on long routes. Why?</summary>
+<summary>2. A team uses FOR UPDATE SKIP LOCKED to hand out coupon codes from a table, and copies the same query to hand out berths. Why is it a good fit for one and a poor fit for the other?</summary>
 
-`SKIP LOCKED` gives each request the first unlocked berth that fits, not the tightest fit. Short
-journeys get spread over many berths, cutting free runs into short pieces, so fewer berths stay free
-for the whole route. Fix it with best-fit ordering inside a single writer, or score candidates by fit
-and use the conditional update.
+Any unused coupon code is as good as any other, so "the first row nobody else is holding" is exactly
+the right answer, and nobody waits. Berths are not interchangeable: which berth a short journey
+takes decides whether a long journey can still be sold later, and `SKIP LOCKED` ignores that. The
+main page shows the cost in
+[choosing which berth](/case-studies/irctc-tatkal-booking/#choosing-which-berth).
 
 </details>
 
