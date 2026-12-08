@@ -64,7 +64,7 @@ function show(piece) {
 
 const merges = train(CORPUS, 5);
 console.log(`vocabulary size: 256 + ${merges.length} = ${256 + merges.length}`);
-for (const word of ['reading', 'bread', 'ready', 'thread', 'पढ़ना']) {
+for (const word of ['read', 'reading', 'red', 'bread', 'ready', 'thread', 'पढ़ना']) {
   const pieces = encode(word, merges);
   console.log(`'${word}': ${enc.encode(word).length} bytes -> ${pieces.length} tokens [${pieces.map((p) => `'${show(p)}'`).join(', ')}]`);
   if (dec.decode(new Uint8Array(pieces.flat())) !== word) throw new Error('not lossless'); // decoding gives the word back
