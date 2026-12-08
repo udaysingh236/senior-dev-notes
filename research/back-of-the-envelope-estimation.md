@@ -30,6 +30,14 @@ Slug: `back-of-the-envelope-estimation` · Track: foundations · Researched Nove
 - Decimal vs binary prefixes (IEC 80000-13, in force): KB = 1,000 B, KiB = 1,024 B. Disk makers
   and network speeds use decimal; operating systems often show binary. Gap ~10% at TB/TiB.
 - Network speeds are in bits per second; file and disk sizes in bytes. 1 byte = 8 bits.
+- AWS m7i.2xlarge (as of December 2026): 8 vCPU, 32 GiB memory, network "up to 12.5" Gbps;
+  baseline 3.125 Gbps, burst 12.5 Gbps. https://aws.amazon.com/ec2/instance-types/m7i/ and
+  https://docs.aws.amazon.com/ec2/latest/instancetypes/gp.html
+- AWS CPU options (as of December 2026): with simultaneous multithreading each thread is a vCPU;
+  e.g. m5.xlarge = 2 cores × 2 threads = 4 vCPUs.
+  https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-optimize-cpu.html
+- Waiting time rule S ÷ (1 − u) (single-server queue, random arrivals) is taught and sourced on the
+  latency-vs-throughput page; used here only as a 4-row table with S = 5 ms.
 
 ## Real numbers used on the page
 
@@ -98,3 +106,29 @@ Done in the publishing session, November 2026. Items found and fixed:
 List now empty. Part 1 alone lets a reader say: break the question into guesses, turn per day into
 per second, size for the peak, and use the result to decide (50 servers; data will not fit one machine).
 
+
+## Reframe, December 2026 (standing feedback 17-19)
+
+Changes: Part 1 opens with the wedding-catering picture and a mapping table; "same day, two fleets"
+table for average vs peak; a busy-% vs waiting table for the 60% rule; confusions named (an
+estimate is not a prediction; 1 Gbit/s is not 1 GB/s; peak factor is not more users; 1,000 req/s
+is not 1 ms each; a spec is not a capacity; latency vs throughput; "users moves it least");
+a map of the six estimates closes Part 1 and Part 2 teaches them in that order; decoded a real
+`m7i.2xlarge` spec line; scenario table for errors cancelling vs adding; year-by-year storage
+table; messages vs photos side by side for network; memory-read-as-1-second picture for the
+latency numbers; same zone vs other region for 30 queries; mixing-desk picture for sensitivity;
+neighbours (capacity planning, load test) moved to the end; one sentence to remember per estimate
+and for the page. No split: about 9,900 words, under 75 minutes.
+
+Fresher read (December 2026), items found and fixed:
+
+- "can this page answer in 100 ms?" referred to no page → "can one request finish in 100 ms?".
+- Average-vs-peak table used 1,600 per server before it was derived → sentence points to the next
+  block, which derives it.
+- "vCPU" and "baseline" used in the spec decode → each defined in the table where it appears.
+- 560 GB cache "about 9 servers" had no working → 560 ÷ 64 = 8.75.
+- Stretched latency times had no working → one line of working per row.
+- Network card "around 3 GB a second" read as true for every server → tied to napkin-math's larger
+  machines, with the decoded server's 0.39 GB/s shown next to it.
+
+List now empty.
