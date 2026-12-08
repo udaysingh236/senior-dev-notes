@@ -13,11 +13,13 @@ BOUNDS_MS = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000, math.inf]
 
 
 class Histogram:
-    def __init__(self) -> None:
-        self.counts = [0] * len(BOUNDS_MS)
+    def __init__(self, bounds_ms: list[float] = BOUNDS_MS) -> None:
+        self.bounds = bounds_ms  # upper edge of each bucket, fixed for the histogram's life
+        self.counts = [0] * len(bounds_ms)
 
     def record(self, ms: float) -> None:
-        self.counts[bisect.bisect_left(BOUNDS_MS, ms)] += 1
+        # The first bucket whose upper edge is >= ms gets one more.
+        self.counts[bisect.bisect_left(self.bounds, ms)] += 1
 
     def merge(self, other: "Histogram") -> None:
         # Merging is adding counts bucket by bucket. This is why histograms
@@ -30,8 +32,8 @@ class Histogram:
         seen = 0
         for i, count in enumerate(self.counts):
             if seen + count >= target and count > 0:
-                lower = BOUNDS_MS[i - 1] if i > 0 else 0
-                upper = BOUNDS_MS[i]
+                lower = self.bounds[i - 1] if i > 0 else 0
+                upper = self.bounds[i]
                 if math.isinf(upper):
                     return lower  # cannot guess inside an open-ended bucket
                 return lower + (upper - lower) * (target - seen) / count
@@ -44,6 +46,23 @@ def exact_percentile(values: list[float], p: float) -> float:
     return ordered[max(math.ceil(p / 100 * len(ordered)), 1) - 1]
 
 
+# ---- 1. The ten requests from the page, in two bucket layouts ----------------------------
+ten_ms = [45, 52, 40, 2000, 48, 55, 42, 60, 50, 45]
+layouts = {
+    "edges 25, 50, 100, 2500": [25, 50, 100, 2500, math.inf],
+    "edges 25, 50, 60, 100, 2500": [25, 50, 60, 100, 2500, math.inf],
+}
+for label, bounds in layouts.items():
+    h = Histogram(bounds)
+    for v in ten_ms:
+        h.record(v)
+    print(f"{label:28} counts {h.counts}")
+    for p in (50, 90, 99):
+        print(f"    p{p}: estimate {h.percentile(p):6.1f} ms   exact {exact_percentile(ten_ms, p):6.0f} ms")
+print()
+
+
+# ---- 2. Two servers: averaging p99s against merging histograms ---------------------------
 def mulberry32(seed: int):  # same generator as percentiles.py, so JS prints the same numbers
     state = seed & 0xFFFFFFFF
 
@@ -75,10 +94,10 @@ for name, values in servers.items():
         h.record(v)
     fleet.merge(h)
     all_values += values
-    per_server_p99.append(h.percentile(99))
-    print(f"server {name}: {len(values):5} requests   p99 about {h.percentile(99):6.0f} ms")
+    per_server_p99.append(exact_percentile(values, 99))
+    print(f"server {name}: {len(values):5} requests   exact p99 {exact_percentile(values, 99):6.0f} ms")
 
 print(f"\naverage of the two p99s      {sum(per_server_p99) / 2:6.0f} ms   <- wrong: no request took this")
-print(f"p99 of the merged histogram  {fleet.percentile(99):6.0f} ms   <- estimate from bucket counts")
 print(f"exact p99 of all requests    {exact_percentile(all_values, 99):6.0f} ms   <- needs every value")
+print(f"p99 of the merged histogram  {fleet.percentile(99):6.0f} ms   <- estimate from bucket counts")
 print(f"\nbucket counts kept: {len(BOUNDS_MS)} numbers per server instead of {len(all_values):,} values")

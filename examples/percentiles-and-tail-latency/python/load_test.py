@@ -57,3 +57,10 @@ for name, lat in (("waits for each answer", closed_loop()), ("sends on schedule"
     slow = sum(1 for x in lat if x > 100)
     print(f"{name:22} {len(lat):4} requests   p50 {p(lat, 50):5.0f} ms   "
           f"p99 {p(lat, 99):5.0f} ms   max {max(lat):5.0f} ms   over 100 ms: {slow}")
+
+# The small run from the page: the same two testers, a 100 ms freeze, 400 ms in all.
+FREEZE_START, FREEZE_END, RUN_MS = 100, 200, 400
+print("\nsmall run: freeze from 100 to 200 ms, 400 ms in all")
+for name, lat in (("waits for each answer", closed_loop()), ("sends on schedule", open_loop())):
+    print(f"{name:22} {len(lat):3} requests   p90 {p(lat, 90):5.0f} ms   "
+          f"latencies: {' '.join(f'{x:.0f}' for x in lat)}")
