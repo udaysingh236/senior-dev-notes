@@ -1,12 +1,12 @@
 ---
 title: Message Queues
-description: How a message queue lets a service hand slow work to background workers and reply at once, explained from zero with one shop and one order-confirmation email, then in depth. Producers, consumers and brokers, acknowledgements, leases (visibility timeouts), why at-least-once delivery means a message can arrive twice and how idempotent consumers handle it, ordering and message groups, retries and dead-letter queues, poison messages, long polling and prefetch, backlogs and drain time, a Postgres table as a queue with SKIP LOCKED, and the defaults of Amazon SQS, RabbitMQ, Celery, BullMQ and Kafka share groups.
+description: How a message queue lets a service hand slow work to background workers and reply at once, explained from zero with a restaurant's order rail and one order-confirmation email, then in depth. Producers, consumers and brokers, acknowledgements, leases (visibility timeouts), why at-least-once delivery means a message can arrive twice and how idempotent consumers handle it, long polling and prefetch, ordering and message groups, retries and dead-letter queues, backlogs and drain time, a Postgres table as a queue with SKIP LOCKED, and the defaults of Amazon SQS, RabbitMQ, Celery, BullMQ and Kafka share groups.
 tagline: How to hand slow work to a queue so your service can reply at once, what happens when a worker crashes halfway, and why the same work can run twice.
 difficulty: intermediate
 track: messaging
 prerequisites: [retries-and-backoff, idempotency-keys]
 next: [delivery-semantics, dead-letter-queues, backpressure, pub-sub, transactional-outbox, log-based-messaging, replication]
-lastReviewed: 2026-11-20
+lastReviewed: 2026-12-01
 sidebar:
   order: 1
 ---
@@ -39,72 +39,178 @@ to handle that.
 
 ## The idea in plain words
 
-Follow one order through one shop. The **Checkout** service handles "place order" requests. For
-every order it must save the order in the database and get a confirmation email sent through an
-**email provider**, an outside company whose service sends email for you.
+### A picture: the order rail in a restaurant kitchen
 
-1. **The setup.** Saving the order takes Checkout 50 ms. Asking the email provider to send one
-   email takes about 500 ms, because the provider is far away and does its own work. On a normal
-   day, 40 orders arrive every second.
-2. **Calling the provider directly.** If Checkout sends the email itself, the customer waits for
-   both steps: 50 + 500 = 550 ms. Most of that wait is for an email the customer does not need
-   this very second.
-3. **When the provider is down.** If the provider stops answering for a minute, Checkout has two
-   bad choices. It can fail the order, losing a sale because of an email. Or it can save the
-   order and skip the email, and the customer never hears from you.
-4. **The idea: write a note instead.** After saving the order, Checkout puts a small note into a
-   queue: `send confirmation for order 1042`. Handing a note to the queue takes about 10 ms. The
-   customer gets "order placed" after 50 + 10 = 60 ms instead of 550 ms.
-5. **Workers take the notes.** A group of 50 email workers runs separately from Checkout. Each
-   worker takes the note at the front of the queue, sends the email, which takes 0.5 s, and takes
-   the next note. One worker sends 1 ÷ 0.5 = 2 emails a second, so 50 workers send
-   50 × 2 = 100 emails a second. Orders arrive at 40 a second, so the workers keep up with room to spare and
-   the queue stays nearly empty.
-6. **Taking a note does not delete it.** When a worker takes note 1042, the queue hides it from
-   the other workers for 30 seconds but keeps it. When the email has gone out, the worker tells
-   the queue "done with 1042", and only then does the queue delete the note.
-7. **A worker crashes halfway.** Suppose the worker's server dies after taking note 1042 and
-   before sending the email. No "done" ever arrives. After 30 seconds the queue shows the note
-   again, another worker takes it, and the email goes out about 30 seconds late. Nothing is lost.
-8. **The price: sometimes twice.** Now suppose the worker crashes *after* sending the email but
-   *before* saying "done". The queue cannot tell this apart from the first crash, so after 30
-   seconds another worker sends the email again. The customer gets two copies. To avoid that, the
-   worker first checks a record of orders already emailed and skips any order it finds there.
-9. **A note that always fails.** Suppose note 1043 has a broken email address that makes the
-   worker crash every time. Without a limit, it would come back every 30 seconds forever. So the
-   queue counts how many times each note was taken; after 5 tries it moves the note to a separate
-   **dead-letter queue**, where a person can look at it later.
-10. **The provider goes down for a minute.** Every send fails, so no worker says "done", and the
-    notes pile up instead of being lost: 40 orders a second × 60 seconds = 2,400 notes waiting.
-    Not one order failed, and customers got "order placed" in 60 ms as usual. When the provider is
-    back, the workers send 100 emails a second while 40 new orders a second keep arriving, so the
-    pile shrinks by 100 − 40 = 60 notes a second. 2,400 notes ÷ 60 per second = 40 seconds to
-    clear it.
+Picture a busy restaurant. The waiter does not stand in the kitchen while your food cooks. They
+write your order on a paper slip, clip it to a rail above the kitchen counter, and go back to the
+tables. Slips wait on the rail in the order they arrived.
+
+A cook takes the slip at the front of the rail, writes the time on it, and pins it on the
+"cooking" spike next to the stove. When the dish goes out to the table, the cook throws the slip in
+the bin. Only then is that order finished.
+
+The head chef has one rule for the spike. Every few minutes they look at it, and any slip that has
+been there more than 30 minutes with no dish sent out goes back on the rail, for the next free cook.
+The chef does not know why the slip is stuck (the cook may have burned the dish, or gone home ill)
+and does not need to know. Each time a slip goes back, the chef adds a tally mark. A slip with five
+marks is not put back on the rail: it is pinned to the manager's board instead.
+
+Every part of that kitchen is a part of a message queue:
+
+| In the kitchen | In the shop's system |
+|---|---|
+| the waiter, who writes slips and goes back to the tables | Checkout, the service that takes orders and writes notes |
+| an order slip | a note (a **message**): `send confirmation for order 1042` |
+| the rail of slips | the queue |
+| a cook | a worker that sends emails |
+| taking a slip and pinning it on the spike with the time | a worker takes the note, and the queue hides it from other workers for 30 seconds |
+| the dish goes out and the slip goes in the bin | the worker tells the queue "done", and the queue deletes the note |
+| a slip on the spike too long goes back on the rail | no "done" within 30 seconds: the queue shows the note to the other workers again |
+| tally marks; five marks and the slip goes to the manager's board | the queue counts how often a note was taken; after 5 tries it moves the note to a separate queue for a person to look at |
+
+The picture breaks in one place, and it is the most important thing on this page. The head chef can
+walk over and see whether a cook served the dish before walking out. A queue cannot see inside a
+worker. If a worker sent the email and then crashed before saying "done", the queue puts the note
+back anyway, and the email goes out twice.
+
+### The setup
+
+Follow one shop. The **Checkout** service handles "place order" requests. For every order it must
+save the order in the database and get a confirmation email sent through an **email provider**, an
+outside company whose service sends email for you. These numbers stay fixed for the rest of Part 1:
+
+- Saving the order takes 50 ms.
+- Asking the provider to send one email takes 0.5 s (500 ms), because the provider is far away and
+  does its own work.
+- Handing a note to the queue takes 10 ms.
+- On a normal day, 40 orders arrive every second.
+- 50 email workers run separately from Checkout. One worker sends one email every 0.5 s, which is
+  1 ÷ 0.5 = 2 emails a second. So 50 workers send 50 × 2 = 100 emails a second.
+- A worker that takes a note has 30 seconds to say "done" before the queue gives it to someone else.
+
+**Without a queue**, Checkout sends the email itself, inside the customer's request. **With a
+queue**, Checkout saves the order, writes the note, and replies. Here is the same shop both ways:
+
+| | Without a queue | With a queue |
+|---|---|---|
+| The customer waits | 50 ms + 500 ms = 550 ms | 50 ms + 10 ms = 60 ms |
+| The provider is down for one minute | every order in that minute either fails, or is saved with no email ever sent | every order succeeds in 60 ms; the emails wait in the queue and go out late |
+| Who has to be running for an order to succeed | Checkout, the database and the email provider | Checkout, the database and the queue |
+
+Notice the last row: with a queue, the email provider is no longer something an order depends on.
+Now we run the queue through five scenarios. Each changes one thing from the one before.
+
+### Scenario 1: a normal order
+
+Order 1042 arrives. The table follows the note for order 1042. Times are counted from the moment
+Checkout puts the note in the queue, which is 50 ms after the order arrived; the customer sees
+"order placed" 10 ms later.
+
+| Time | What happens | The note for order 1042 | Times taken | Emails sent |
+|---|---|---|---|---|
+| 0 s | Checkout puts the note in the queue | waiting | 0 | 0 |
+| 0 s | Worker A takes it | hidden until 30 s | 1 | 0 |
+| 0.5 s | Worker A sends the email | hidden until 30 s | 1 | 1 |
+| 0.5 s | Worker A tells the queue "done" | deleted | 1 | 1 |
+
+Nothing surprising: one note, one email, half a second after the order.
+
+### Scenario 2: a worker crashes before sending
+
+Now worker A's server dies 0.2 s after it took the note, before it sends anything.
+
+| Time | What happens | The note for order 1042 | Times taken | Emails sent |
+|---|---|---|---|---|
+| 0 s | Worker A takes the note | hidden until 30 s | 1 | 0 |
+| 0.2 s | Worker A's server dies. The queue hears nothing | hidden until 30 s | 1 | 0 |
+| 30 s | 30 seconds passed with no "done": the queue shows the note again | waiting | 1 | 0 |
+| 30 s | Worker B takes it | hidden until 60 s | 2 | 0 |
+| 30.5 s | Worker B sends the email and says "done" | deleted | 2 | 1 |
+
+The email went out 30 seconds late, and nothing was lost. This is why taking a note only hides it:
+if the queue had deleted the note when worker A took it, the crash would have lost the email for
+good.
+
+### Scenario 3: a worker crashes after sending
+
+Move the crash a little later: worker A sends the email, then dies before it can say "done".
+
+| Time | What happens | The note for order 1042 | Times taken | Emails sent |
+|---|---|---|---|---|
+| 0 s | Worker A takes the note | hidden until 30 s | 1 | 0 |
+| 0.5 s | Worker A sends the email | hidden until 30 s | 1 | 1 |
+| 0.6 s | Worker A's server dies before saying "done" | hidden until 30 s | 1 | 1 |
+| 30 s | No "done": the note is shown again, and worker B takes it | hidden until 60 s | 2 | 1 |
+| 30.5 s | Worker B sends the email and says "done" | deleted | 2 | **2** |
+
+The customer got two copies. From the queue's side, scenarios 2 and 3 look the same: a worker took
+the note and went silent. The queue cannot tell "crashed before the work" from "crashed after it",
+so it must give the note out again in both, or risk losing it in scenario 2.
+
+The fix is in the worker. Right after sending, a worker writes "order 1042 emailed" into a small
+table in the database. Before sending, it looks there first. In the run above, worker B at 30 s
+finds order 1042 in the table, sends nothing, and says "done". One email. (A crash in the few
+milliseconds between sending and writing to the table would still send two; Part 2 shows how to
+shrink that gap.)
+
+### Scenario 4: a note that always fails
+
+Now a different note, for order 1043, has a broken email address that makes the worker crash every
+time it tries. Each crash means no "done", so the note comes back after 30 s.
+
+| Time | What happens | The note for order 1043 | Times taken |
+|---|---|---|---|
+| 0 s | A worker takes it and crashes | hidden until 30 s | 1 |
+| 30 s | Shown again; a worker takes it and crashes | hidden until 60 s | 2 |
+| 60 s | The same | hidden until 90 s | 3 |
+| 90 s | The same | hidden until 120 s | 4 |
+| 120 s | The same | hidden until 150 s | 5 |
+| 150 s | It has been taken 5 times, the limit: the queue moves it aside | in the dead-letter queue | 5 |
+
+Without the limit, this note would crash a worker every 30 seconds for ever. The separate queue it
+lands in is called a **dead-letter queue**, the manager's board from the kitchen. A person is
+alerted, looks at it, and fixes the address.
+
+### Scenario 5: the provider is down for a minute
+
+Last, go back to normal notes, but the email provider stops answering from 0 s to 60 s. Every
+send fails, so no worker says "done", and every note comes back. Notes pile up instead of being
+lost. The table counts the notes not yet done.
+
+| Time | Provider | What changes each second | Notes not yet done |
+|---|---|---|---|
+| 0 s | down | 40 arrive, 0 are done: +40 a second | 0 |
+| 30 s | down | the same | 40 × 30 = 1,200 |
+| 60 s | back | 40 arrive, 100 are done: 100 − 40 = 60 fewer a second | 40 × 60 = 2,400 |
+| 80 s | up | the same | 2,400 − 60 × 20 = 1,200 |
+| 100 s | up | the same | 2,400 − 60 × 40 = 0 |
+
+Read it row by row. While the provider is down, the pile grows by 40 notes a second, so after
+60 seconds it holds 2,400. When the provider is back, 100 notes are done each second while 40 new
+ones arrive, so the pile shrinks by 60 a second. Clearing 2,400 notes at 60 a second takes
+2,400 ÷ 60 = 40 seconds. Not one order failed, and every customer got "order placed" in 60 ms.
+The emails were late, the first ones by about a minute.
 
 <Figure caption="Checkout saves the order, puts a note in the queue and replies in 60 ms. Email workers take notes from the front, send the email, and say 'done' so the queue deletes the note. A note that fails 5 times moves to a dead-letter queue for a person to inspect.">
   <MentalModel />
 </Figure>
 
-The picture shows the trade. Checkout no longer waits for the email, and no longer cares whether
-the provider is up. The queue holds the work safely until a worker finishes it. In return, the
-email arrives a moment later than it would have, and very occasionally twice.
+The picture puts the five scenarios in one place. Checkout no longer waits for the email, and no
+longer cares whether the provider is up. The queue holds the work until a worker finishes it. In
+return, the email arrives a moment later than it would have, and very occasionally twice.
 
-There is one thing a queue cannot do. It does not make the workers any faster. If orders arrive
-faster than the workers can send emails, hour after hour, the pile grows without end, and emails
-arrive later and later. A queue absorbs short bursts; it does not add capacity. Part 2 works out
-exactly how long a pile takes to clear.
-
-An everyday picture: a busy restaurant. The waiter does not stand in the kitchen while your food
-cooks. They write your order on a slip, pin it to the rail above the kitchen counter and go back
-to the tables. Cooks take slips from the rail in order. The picture breaks in two places. If a
-cook drops a slip and walks out, nobody puts it back on the rail; a queue puts the note back by
-itself when the 30 seconds run out. And a restaurant would never cook your order twice, while a
-queue sometimes delivers a note twice, by design.
+:::caution[One thing beginners often confuse]
+A queue does not make the workers faster. In scenario 5 the pile cleared because the workers can do
+100 a second and only 40 arrive. If orders arrived at 150 a second all day, the pile would grow by
+150 − 100 = 50 notes every second, hour after hour, and emails would arrive later and later. A
+queue absorbs short bursts and outages; it does not add capacity.
+:::
 
 ## The building blocks
 
-Eight ideas carry the rest of the page. Each gets a plain sentence, the reason it exists, a small
-example, and then its precise version.
+The scenarios used eight ideas in plain words. Each gets its proper name here: a plain sentence,
+the reason it exists, an example, and then its precise version. The examples point back to the
+scenarios rather than repeating them.
 
 ### Doing work now or later
 
@@ -117,8 +223,8 @@ caller fail whenever that other service fails.
 
 **Example.** Saving order 1042 is synchronous: the customer must know the order was saved before
 seeing "order placed". Sending the confirmation email can be asynchronous: the customer is happy
-if it arrives a few seconds later. Moving the email out of the request cuts the customer's wait
-from 550 ms to 60 ms.
+if it arrives a few seconds later. That move is what cut the wait from 550 ms to 60 ms in the
+setup.
 
 **The technical version.** An asynchronous request usually answers with "accepted" rather than
 the final result. Over HTTP that can be `202 Accepted` with an ID the caller can check later; in a
@@ -127,8 +233,7 @@ another process, and a queue is the usual way to get it there.
 
 ### A message
 
-**What it is.** A **message** is a small piece of data that describes one unit of work, such as
-"send the confirmation for order 1042".
+**What it is.** A **message** is a small piece of data that describes one unit of work: the note.
 
 **Why it exists.** Checkout and the email workers are separate programs, often on separate
 servers. They need a way to pass work from one to the other that does not need both to be running
@@ -147,9 +252,9 @@ message carries only its location.
 
 ### Producer, consumer and broker
 
-**What it is.** The **producer** is the program that puts messages into a queue. The **consumer**
-is the program that takes them out and does the work. The **broker** is the server that holds the
-queue in between.
+**What it is.** The **producer** is the program that puts messages into a queue (the waiter). The
+**consumer** is the program that takes them out and does the work (a cook). The **broker** is the
+server that holds the queue in between (the rail, and the head chef who watches the spike).
 
 **Why it exists.** Separating the three lets each one fail, restart or grow on its own. Checkout
 can keep accepting orders while every email worker is being restarted, because the broker keeps
@@ -168,35 +273,34 @@ separation is called **decoupling**.
 
 ### An acknowledgement
 
-**What it is.** An **acknowledgement**, or **ack**, is the consumer telling the broker "I have
-finished this message; you can delete it".
+**What it is.** An **acknowledgement**, or **ack**, is the consumer's "done": "I have finished
+this message; you can delete it". In the kitchen, it is the slip going in the bin.
 
 **Why it exists.** The broker cannot see inside a worker. Without an ack, it would have to delete
 a message the moment it hands it out, and a worker that crashed halfway would take the message
-with it.
+with it, as scenario 2 would have shown.
 
-**Example.** A worker takes message 1042, sends the email, and then acks. The broker deletes
-message 1042. If the worker had crashed before the ack, the broker would still have the message,
-and could give it to another worker.
+**Example.** In scenario 1, worker A acked at 0.5 s and the note was deleted. In scenario 2,
+no ack ever came from worker A, so the broker still had the note for worker B.
 
 **The technical version.** In Amazon SQS, the ack is a `DeleteMessage` call. In RabbitMQ it is
 `basic.ack`. A consumer can also give a **negative acknowledgement** (a **nack**), "I could not
 do this", which asks the broker to put the message back or move it aside. *When* the consumer
-acks is the most important decision on this page: before the work or after it.
+acks, before the work or after it, is the most important decision on this page; Part 2 runs both.
 
 ### A lease (visibility timeout)
 
 **What it is.** A **lease** is a time limit on how long one worker may hold a message before the
-queue gives it to someone else.
+queue gives it to someone else: the 30 minutes on the cooking spike.
 
 **Why it exists.** A worker that crashed sends no ack, but it sends no "I crashed" either. The
-broker needs a rule for deciding when a message has been abandoned. The rule is: no ack within the
-lease means the worker is gone.
+broker needs a rule for deciding when a message has been abandoned. Deleting on hand-out loses
+messages; waiting for ever leaves them stuck. The rule in between: no ack within the lease means the
+worker is gone.
 
-**Example.** The `order-emails` queue has a 30-second lease. At 10:00:00 a worker takes message
-1042. The message is now **in flight**: taken but not yet acked. It is hidden from the other
-workers until 10:00:30. If the ack arrives before then, the message is deleted. If not, at
-10:00:30 it becomes visible again and the next worker that asks gets it.
+**Example.** In scenario 2, worker A took the note at 0 s. From then until it is acked or the lease
+runs out, the message is **in flight**: taken but not yet acked, and hidden from other workers.
+The lease ran out at 30 s, the message became visible again, and worker B took it.
 
 **The technical version.** Amazon SQS calls the lease the **visibility timeout**: 30 s by
 default, at most 12 hours, as of November 2026. Google Cloud Pub/Sub calls it the **ack
@@ -214,10 +318,8 @@ Giving the message out again is the only way never to lose it, and that means a 
 work was in fact done gets done again. Since duplicates cannot be prevented, the consumer has to
 make them harmless.
 
-**Example.** A worker sends the email for order 1042 at 10:00:01 and crashes before acking. At
-10:00:31 the message reappears and another worker takes it. If the second worker sends the
-email, the customer gets two. If it first checks a table of orders already emailed, finds 1042
-there, and acks without sending, the customer gets one.
+**Example.** Scenario 3: the queue delivered the note for order 1042 twice. The worker that checks
+its table of orders already emailed is idempotent: two deliveries, one email.
 
 **The technical version.** The other option, **at-most-once delivery**, acks first and works
 after: a crash loses the message, but it never runs twice. Queues advertise "exactly-once" only
@@ -231,17 +333,15 @@ making an operation safe to repeat in depth.
 many times, so a person can look at them.
 
 **Why it exists.** Some messages will never succeed: a broken email address, a bug that crashes
-on one kind of order. Without a limit, such a message, a **poison message**, comes back forever,
+on one kind of order. Without a limit, such a message, a **poison message**, comes back for ever,
 wasting a worker each time and hiding the real problem.
 
-**Example.** The `order-emails` queue moves a message to `order-emails-dead` after 5 receives.
-Message 1043 crashes the worker every time. With a 30-second lease it is tried at 0, 30, 60, 90
-and 120 seconds, and the next time a worker asks for it, at 150 seconds, the queue moves it to the
-dead-letter queue instead. An alarm tells the team there is one message there.
+**Example.** Scenario 4: the `order-emails` queue moves a message to `order-emails-dead` after 5
+receives. Message 1043 was tried at 0, 30, 60, 90 and 120 s and moved at 150 s. An alarm tells the
+team there is one message there.
 
 **The technical version.** In Amazon SQS this is a **redrive policy** with a `maxReceiveCount`.
-RabbitMQ calls it a **delivery limit**, 20 by default for its replicated "quorum" queues since
-version 4.0. Once the bug is fixed, the messages can be moved back to the main queue, which is
+RabbitMQ calls it a **delivery limit**; its default is under "How real systems do it". Once the bug is fixed, the messages can be moved back to the main queue, which is
 called a **redrive**.
 
 ### Arrival rate, processing rate and backlog
@@ -254,9 +354,8 @@ are waiting.
 rate stays below the processing rate, the backlog stays near zero. When it stays above, the
 backlog grows every second, and so does the wait.
 
-**Example.** On a normal day 40 messages arrive per second and the 50 workers can finish 100 per
-second, so the backlog stays near zero. During the one-minute provider outage the workers finish
-nothing, so the backlog grows by 40 a second. After 60 seconds it is 40 × 60 = 2,400 messages.
+**Example.** Scenario 5: arrival rate 40 a second, processing rate 100 a second normally and 0
+during the outage. The backlog reached 2,400 and took 40 s to clear.
 
 **The technical version.** The backlog changes by (arrival rate − processing rate) every second
 and never drops below zero. Once the workers are back, the time to clear a backlog is the backlog
@@ -275,6 +374,11 @@ processing rate is not above the arrival rate, the backlog never clears.
   finish it for long, the wait grows without end.
 :::
 
+:::note[One sentence to remember]
+A queue is an order rail with a timer: taking a slip only hides it, binning it after the work is
+what finishes it, and a slip that comes back may be cooked twice.
+:::
+
 ## Going deeper
 
 Your queue stores every message on several machines and never loses one. So why do customers
@@ -282,27 +386,26 @@ still get two confirmation emails, or none, or one that arrives twenty minutes l
 guarantees of a queue end, and where does your code take over?
 
 The answer is that a broker's guarantees are about *storing* messages. Everything that decides
-what the customer sees happens at the edges: the moment the producer hands a message over, the
-handshake between the broker and a worker, and the arithmetic of rates. The rest of this page
-walks those edges in order.
+what the customer sees happens at the edges. Here is the map of those edges; Part 2 walks them in
+the order a message meets them.
 
-- **Handing a message over.** Checkout saves the order, then sends the message. If it crashes in
-  between, the order exists and the email never will.
-- **Taking and acking.** Ack too early and a crash loses the email. Ack late and a crash sends it
-  twice. Choose the lease badly and the email is sent twice with no crash at all.
-- **Ordering.** Two messages about the same order can be handled in the wrong order by two
-  workers, even on a queue that keeps them in order.
-- **Retries.** A message that fails can poison a worker, or, during a long outage, perfectly good
-  messages can be thrown into the dead-letter queue.
-- **Rates.** A 10-minute sale can leave a pile of 120,000 messages that is not cleared until 43
-  minutes after the sale began.
+| Edge | What can go wrong | Section |
+|---|---|---|
+| Handing a message over | Checkout saves the order, then crashes before sending: the order exists and the email never will | Sending |
+| Getting messages to workers | idle workers flood the broker with empty requests, or one worker hoards hundreds of messages | Handing out |
+| Taking and acking | ack too early and a crash loses the email; ack late and a crash sends it twice; choose the lease badly and it is sent twice with no crash at all | Leases and acks |
+| The second copy | duplicates arrive from four directions, and only the consumer can make them harmless | Duplicates |
+| Ordering | two messages about the same order are handled in the wrong order by two workers | Ordering |
+| Retries | a poison message wastes workers, or a long outage throws healthy messages into the dead-letter queue | Retries |
+| Rates | a 10-minute sale leaves a pile of 120,000 messages that is not cleared until 43 minutes after the sale began | Backlogs |
 
 Each of these has a precise mechanism and a precise fix, and the runnable examples on this page
-reproduce every one of them.
+reproduce them.
 
 ## The obvious fix, and why it breaks
 
-The first queue most teams build is not a queue service at all. It is one of two shortcuts.
+Before any of that: why use a queue service at all? The first queue most teams build is not one.
+It is one of two shortcuts.
 
 **Shortcut 1: a list inside the web server.** Checkout appends the email job to a list in memory,
 and a background thread (a second line of work running inside the same program) sends the emails.
@@ -335,42 +438,18 @@ This survives restarts, because the rows are in the database. But two workers th
 **lock** on the row, a mark that makes every other worker wait until the first one is finished
 with it. That fixes the double send, but now every worker waits in line for the same first row.
 And when a worker crashes after reading row 42, the row stays `pending` but nobody knows it was
-abandoned, or, if the worker had set it to `in_progress`, it stays that way forever. Every problem
-on this page appears here in miniature. A table can be a perfectly good queue, but only once it
-has leases, acks and a way for workers to skip each other's rows, which is the Postgres version in
-"Build it yourself".
+abandoned, or, if the worker had set it to `in_progress`, it stays that way for ever.
 
-### Its neighbours: queue, publish/subscribe and log
-
-Three kinds of messaging systems are often confused, because all three have producers, consumers
-and a broker. They differ in who gets each message and how long it stays.
-
-- **A queue** gives each message to **one** consumer. Fifty workers share one queue, and each
-  message is handled once (or occasionally twice). The message is deleted after its ack.
-- **Publish/subscribe** (pub/sub) gives a **copy** of each message to every subscriber. When an
-  order is placed, the email service, the warehouse and the analytics team may each need to know.
-  Each subscriber usually reads through a queue of its own.
-- **A log**, such as Apache Kafka, keeps messages in order for a set time whether or not they
-  were read. Each reader remembers its position and can go back and re-read. Messages are not
-  deleted by an ack.
-
-<Figure caption="Three ways to deliver order 1042's message. A queue gives it to exactly one of the workers and deletes it after the ack. Publish/subscribe gives a copy to each subscriber: email, stock (the warehouse) and stats (analytics). A log keeps every message in order; each reader keeps its own position and can re-read.">
-  <Neighbours />
-</Figure>
-
-Notice that the three differ in who receives the message, not in how it is sent. This page is
-about the first kind, the work queue; pub/sub and log-based messaging get their own pages
-(coming soon). A **task queue
-library**, such as Celery (Python) or BullMQ (Node.js), is not a fourth kind: it is code that
-runs your functions as jobs on top of a broker such as RabbitMQ or Redis (an in-memory data
-store often used as a simple broker), with the same acks,
-leases and retries underneath.
+In kitchen terms, the table has a rail but no spike with a clock and no tally marks. A table can
+be a perfectly good queue, but only once it has leases, acks and a way for workers to skip each
+other's rows, which is the Postgres version in "Build it yourself".
 
 ## How it works, piece by piece
 
 ### Sending: when is a message safe?
 
-A message is safe once the broker has stored it and said so. The producer must wait for that
+The first edge is the waiter clipping the slip to the rail. When can Checkout stop worrying about
+the email? Once the broker has stored the message and said so. The producer must wait for that
 confirmation before it treats the work as handed over.
 
 Here is what happens when Checkout sends message 1042:
@@ -390,15 +469,17 @@ covers this one case, a retried send, and nothing that happens later at the work
 A harder gap sits one step earlier. Checkout does two things: save the order in its database, and
 send a message to the broker. A database **transaction** groups several changes so they are saved
 together or not at all, but it only covers one database. The broker is a different system, so no
-transaction covers both steps.
+transaction covers both steps. Here are both orders, with the same crash between the two steps:
 
-- Save, then send: a crash between the two leaves an order with no email, silently.
-- Send, then save: a crash between the two sends an email for an order that does not exist.
+| | Save, then send | Send, then save |
+|---|---|---|
+| Crash between the two steps | the order exists, the email never goes out, and nothing reports it | an email goes out for an order that does not exist |
 
 This is called the **dual-write problem**. The standard fix is the **transactional outbox**:
 Checkout writes the message into an `outbox` table in the same database transaction as the order,
 so both happen or neither does. A separate process reads the outbox and sends to the broker,
-retrying until the broker confirms. The transactional outbox page (coming soon) covers it; for this page, the point is that "save, then send" is a bug waiting for a crash.
+retrying until the broker confirms. The transactional outbox page (coming soon) covers it; for
+this page, the point is that "save, then send" is a bug waiting for a crash.
 
 Two habits make messages easier to live with. Send IDs, not data: a message that says "order
 1042" stays small and makes the worker read the current state, so a message that waited 20
@@ -406,41 +487,68 @@ minutes does not email an old address. And put a **type** and a **version** in e
 such as `"type": "order_confirmation", "v": 2`, so old and new workers can tell what they are
 reading while you deploy a change.
 
+:::note[One sentence to remember]
+A message is handed over only when the broker says "stored", and it should be written in the same
+transaction as the change that caused it.
+:::
+
 ### Handing out: pull, long polling and prefetch
 
-A worker gets messages in one of two ways. It can **pull**, by asking the broker "anything for
-me?" in a loop. Or the broker can **push**, by sending messages down a connection the worker keeps
-open. Amazon SQS is pull; RabbitMQ usually pushes.
+The message is stored. How does it reach a worker? There are two ways, and each has one setting
+that matters:
 
-**Pulling without waiting is wasteful.** Suppose the 50 workers each ask once a second, and at
-night the queue is empty. That is 50 requests a second, and a day has 24 × 60 × 60 = 86,400
-seconds, so 50 × 86,400 = 4,320,000 requests a day that return nothing. Hosted queues charge per
-request, and each empty answer still costs network and CPU.
+| Way | Who starts it | Example | The setting that matters |
+|---|---|---|---|
+| **Pull** | the worker asks the broker "anything for me?" in a loop | Amazon SQS | how long each request waits for a message (long polling) |
+| **Push** | the broker sends messages down a connection the worker keeps open | RabbitMQ, usually | how many unacked messages one worker may hold (prefetch) |
 
-**Long polling** fixes this: the worker asks "anything for me? I will wait up to 20 seconds". The
-broker answers as soon as a message arrives, or after 20 seconds with nothing. When the queue is
-empty, each worker now makes one request per 20 s, so the 50 workers make 50 ÷ 20 = 2.5 requests a
-second, and 2.5 × 86,400 = 216,000 a day: 20 times fewer. Messages are not delayed by it; a
-message that arrives during the wait is returned at once. In Amazon SQS this is `WaitTimeSeconds`,
-at most 20 s, and one request returns at most 10 messages, as of November 2026.
+We take pull first, because it is the loop you would write yourself.
 
-**Prefetch** is the push version of "how many at a time". It is the number of messages the broker
-may send to a worker before that worker has acked any of them. With a prefetch of 1, a worker gets
-a new message only after acking the last one. Higher values avoid a pause between messages, but
-the messages a worker holds are messages no other worker can take.
+**Pulling, without waiting and with waiting.** Suppose the 50 workers each ask once a second, and
+at night the queue is empty. Every request comes back with nothing, and hosted queues charge per
+request. **Long polling** changes one thing: the worker asks "anything for me? I will wait up to
+20 seconds". The broker answers as soon as a message arrives, or after 20 seconds with nothing.
+Here is the same empty night under both settings (a day has 24 × 60 × 60 = 86,400 seconds):
 
-A worked example of prefetch going wrong: each email takes 0.5 s, and a worker has a prefetch of
-300. It receives 300 messages at once, which is 300 × 0.5 = 150 s of work for that one worker,
-while the worker next to it may have none. If it crashes, all 300 wait until the broker notices
-the dropped connection before they are given to anyone else. RabbitMQ's documentation notes that
-very high prefetch values bring little extra speed: its replicated queues cap prefetch at 2,000,
-and it says 2,000 is not meaningfully faster than 300. For slow work like sending email, a
-prefetch of a few messages per worker is plenty; for tiny, fast messages, tens or hundreds help.
+| | Ask once a second, no waiting | Long polling, wait up to 20 s |
+|---|---|---|
+| Requests per worker | 1 a second | 1 every 20 s |
+| Requests from 50 workers | 50 a second | 50 ÷ 20 = 2.5 a second |
+| Empty requests in a day | 50 × 86,400 = 4,320,000 | 2.5 × 86,400 = 216,000, which is 20 times fewer |
+| Delay for a message that arrives | up to 1 s, until the next ask | none: the waiting request returns it at once |
+
+Long polling is cheaper and faster at the same time. In Amazon SQS it is `WaitTimeSeconds`, at
+most 20 s, and one request returns at most 10 messages, as of November 2026.
+
+**Push and prefetch.** With push, the question is not "how often" but "how many at once".
+**Prefetch** is the number of messages the broker may send to a worker before that worker has
+acked any of them. With a prefetch of 1, a worker gets a new message only after acking the last
+one. Higher values avoid a pause between messages, but the messages a worker holds are messages no
+other worker can take.
+
+Run the same input through two settings. 300 email messages are already waiting. Worker 1 connects
+at 0 s; worker 2 connects 1 s later. Each email takes 0.5 s.
+
+| | Prefetch 1 | Prefetch 300 |
+|---|---|---|
+| At 0 s, worker 1 receives | 1 message | all 300 |
+| At 1 s, worker 2 finds | 297 waiting (worker 1 has sent 2 and holds 1) | an empty queue |
+| All emails sent after | about 75.5 s | 300 × 0.5 = 150 s |
+| Worker 1 crashes at 10 s: messages stuck until the broker notices the dropped connection | 1 | by 10 s it has sent 10 s ÷ 0.5 s per email = 20 emails, so 300 − 20 = 280 |
+
+Where the 75.5 s comes from: by 1 s worker 1 has sent 1 ÷ 0.5 = 2 emails, leaving 300 − 2 = 298.
+Two workers share those, 298 ÷ 2 = 149 each, and 149 × 0.5 s = 74.5 s. So everything is sent about
+1 + 74.5 = 75.5 s after the start, half the time of the hoarding worker.
+
+RabbitMQ's documentation notes that very high prefetch values bring little extra speed: its
+replicated queues cap prefetch at 2,000, and it says 2,000 is not meaningfully faster than 300.
+For slow work like sending email, a prefetch of a few messages per worker is plenty; for tiny,
+fast messages, tens or hundreds help.
 
 ### Leases and acks: the handshake that decides everything
 
-Every message moves through a few states. Watching one message move through them answers most
-questions about duplicates and losses.
+A worker now holds message 1042. This is where Part 1's scenarios 2 and 3 came from, and where
+most duplicates and losses are decided. Every message moves through a few states.
 
 <Figure caption="One message's life. It waits until a worker receives it; then it is in flight and hidden for the lease. An ack deletes it. If the lease runs out, or the worker gives a nack, it goes back to waiting. Each receive adds one to its count; once the count reaches the limit, the next receive moves it to the dead-letter queue instead.">
   <Lifecycle />
@@ -449,17 +557,23 @@ questions about duplicates and losses.
 The diagram has only two exits: the ack, and the dead-letter queue. Everything else returns the
 message to waiting, which is why a queue does not lose messages, and also why it repeats them.
 
-**When to ack.** A worker can ack at two moments, and each gives a different promise.
+**When to ack.** A worker can ack at two moments. Run the same two crashes through both. In the
+first crash, the worker dies before sending the email; in the second, after sending and before
+the next step.
 
-- **Ack first, then work.** If the worker crashes after the ack, the message is gone and the work
-  was never done: at-most-once. The runnable example shows it: "emails sent: 0, left in queue: 0".
-  Use this only for work you would not miss, such as a metric that a newer one replaces.
-- **Work first, then ack.** If the worker crashes after the work and before the ack, the message
-  comes back and the work is done again: at-least-once. This is the right default for anything
-  that matters.
+| | Ack first, then send | Send first, then ack |
+|---|---|---|
+| Crash before sending | the message is already deleted: **email lost** | the message comes back after the lease: sent once, 30 s late |
+| Crash after sending | the message was already deleted: sent once | the message comes back after the lease: **sent twice** |
+| The promise | at most once | at least once |
 
-Watch the second case end to end. The email for order 1042 goes out twice, and nothing was wrong
-with the queue.
+Each column has one bad cell, and you choose which one you can live with. The runnable example
+shows the first column's: "emails sent: 0, left in queue: 0". Ack-first suits only work you would
+not miss, such as a metric that a newer one replaces. For anything that matters, send first, ack
+after, and make the second copy harmless (the next section).
+
+Watch the second column's bad cell end to end. The email for order 1042 goes out twice, and
+nothing was wrong with the queue.
 
 <StepThrough
   title="A crash between the email and the ack"
@@ -471,21 +585,38 @@ with the queue.
   ]}
   steps={[
     { from: 'queue', to: 'a', label: '1042, lease 30 s', text: 'At t = 0 s, worker A receives message 1042. The queue hides it until t = 30 s and counts this as receive number 1.' },
-    { from: 'a', to: 'mail', label: 'send email', text: 'At t = 1 s, worker A sends the confirmation email for order 1042. The customer receives it.' },
+    { from: 'a', to: 'mail', label: 'send email', text: 'At t = 0.5 s, worker A sends the confirmation email for order 1042. The customer receives it.' },
     { from: 'a', to: 'a', label: 'crash', tone: 'bad', text: 'Before worker A can ack, its server dies. The queue hears nothing: no ack, and no message saying it crashed.' },
     { from: 'queue', to: 'queue', label: 'lease over', tone: 'warn', text: 'At t = 30 s the lease runs out. As far as the queue knows, the work was never done, so message 1042 is waiting again.' },
-    { from: 'queue', to: 'b', label: '1042 again', text: 'At t = 31 s, worker B asks for work and receives message 1042, receive number 2.' },
+    { from: 'queue', to: 'b', label: '1042 again', text: 'At t = 30 s, worker B asks for work and receives message 1042, receive number 2.' },
     { from: 'b', to: 'mail', label: 'send email', tone: 'warn', text: 'Worker B sends the email again. The customer now has two identical confirmations.' },
     { from: 'b', to: 'queue', label: 'ack', tone: 'ok', dashed: true, text: 'Worker B acks, and the queue deletes message 1042 for good.' },
   ]}
   summary="The queue did exactly what it promised: it never lost message 1042. The duplicate came from the gap between doing the work and acking it, and only the consumer can close that gap, by checking whether the order was already emailed."
 />
 
-**Choosing the lease.** The lease must be longer than the slowest normal handling of a message.
-If it is not, the queue gives the message to a second worker while the first is still working,
-and the work runs twice with no crash at all. The runnable example shows it: the email takes 45 s,
-the lease is 30 s, worker B takes the message at 30 s, and both workers send it, at 40 s and 45 s.
-Worker A's late ack is refused, because its lease is over.
+**Choosing the lease.** So far the lease only mattered after a crash. The next question: what if
+nothing crashes, but the work is slow? Take one message and a slow provider: worker A's send takes
+45 s, longer than the 30 s lease. Here is the same slow send under two settings: a plain 30 s lease,
+and the same lease with a **heartbeat**, where the worker tells the queue "still on it" every 10 s
+and the lease restarts from that moment.
+
+| Time | 30 s lease, no heartbeat | 30 s lease, heartbeat every 10 s |
+|---|---|---|
+| 0 s | worker A takes the message; hidden until 30 s | worker A takes the message; hidden until 30 s |
+| 10 s, 20 s | A still sending | A: "still on it"; hidden until 40 s, then until 50 s |
+| 30 s | lease over: worker B takes the message; hidden until 60 s | A: "still on it"; hidden until 60 s |
+| 40 s | B's send goes out (email 1); B acks. It took 10 s, not 45 s: a slow provider is uneven, and B's call happened to get a faster answer | A: "still on it"; hidden until 70 s |
+| 45 s | A's send goes out (**email 2**); A's ack is refused | A's send goes out (email 1); A's ack is accepted |
+
+The left column sent the email twice with no crash at all; the right column sent it once. Both
+are runs of the runnable example.
+
+:::caution[One thing beginners often confuse]
+The lease is not a time limit on the work. Nothing stopped worker A at 30 s: it kept going and sent
+its email at 45 s. The lease only decides when the queue gives the message to **someone else**. A
+lease that is too short does not cut slow work off; it doubles it.
+:::
 
 This failure is worse than it looks, because it arrives with load. On a bad day the email
 provider slows down for everyone. Sends that took 0.5 s now take 40 s, every lease runs out, every
@@ -494,28 +625,29 @@ message is sent twice, and the provider, already struggling, now gets twice the 
 The other direction costs something too. The lease is also how long a crashed worker's message
 waits before anyone retries it. A 12-hour lease never causes a duplicate from slowness, but a
 crash delays that email by 12 hours. A practical rule: set the lease to several times the slowest
-handling time you see on a normal day (if the slowest send takes 2 s, a 30 s lease is 15 times
-that), and for work whose length varies a lot, have the worker extend its lease while it works.
+handling time you see on a normal day (if the slowest send takes 2 s, a 30 s lease is
+30 ÷ 2 = 15 times that), and for work whose length varies a lot, add the heartbeat. In Amazon SQS
+the heartbeat call is `ChangeMessageVisibility`; Google Cloud Pub/Sub's client libraries extend the
+deadline automatically, up to an hour by default. The heartbeat must stop if the work is stuck, or a
+hung worker holds the message for ever: give the work itself a timeout too.
 
-**Extending the lease (a heartbeat).** A worker doing long work tells the queue "still on it" every
-so often, and the lease restarts from that moment. In the runnable example the worker extends
-every 10 s during the 45-second send, and the email goes out once. In Amazon SQS the call is
-`ChangeMessageVisibility`; Google Cloud Pub/Sub's client libraries extend the deadline
-automatically, up to an hour by default. The heartbeat must stop if the work is stuck, or a hung
-worker holds the message forever: give the work itself a timeout too.
-
-**The late ack.** In the slow-send case, worker A finished at 45 s and acked, but by then worker B
-held the message. If A's ack had deleted the message, it would have deleted B's job out from
-under it. So each receive gets its own **receipt** (SQS calls it a receipt handle; in the Postgres
+**The late ack.** Look again at the left column at 45 s: worker A acked, but by then worker B
+held the message. If A's ack had deleted the message, it could have deleted B's job out from under
+it. So each receive gets its own **receipt** (SQS calls it a receipt handle; in the Postgres
 version below it is the receive count), and an ack only counts if it carries the receipt of the
 current lease. This idea, a number that goes up with every new holder so a stale holder's actions
 can be refused, is called a **fencing token**.
 
 **RabbitMQ is different.** It has no per-message lease. It notices a dead worker by its dropped
 network connection, and puts every unacked message from that connection back in the queue, marked
-as redelivered. As a backstop against a worker that stays connected but never acks, it cuts that worker off
-and takes its messages back after a **consumer timeout**: 30 minutes by default, as of November
-2026.
+as redelivered. As a backstop against a worker that stays connected but never acks, it cuts that
+worker off and takes its messages back after a **consumer timeout**: 30 minutes by default, as of
+November 2026.
+
+:::note[One sentence to remember]
+Ack after the work, make the lease longer than a bad day's slowest send, and refuse an ack from a
+lease that has already run out.
+:::
 
 ### Duplicates and the idempotent consumer
 
@@ -555,8 +687,9 @@ the broker's message ID, which differs between two separate sends of the same ev
 share a transaction with your table. If the provider accepts an **idempotency key** (a unique ID
 you send with the request, such as `order-confirmation-1042`, so it ignores a second request with
 the same key), use it: the provider then deduplicates for you. If it does not, check your table
-before sending and record after sending. A crash in the gap between "sent" and "recorded" still
-sends a second email, but that gap is a few milliseconds instead of a 30-second lease.
+before sending and record after sending, as in Part 1's scenario 3. A crash in the gap between
+"sent" and "recorded" still sends a second email, but that gap is a few milliseconds instead of a
+30-second lease.
 
 So what is **exactly-once**? A broker cannot make your worker's side effects happen exactly once,
 because it cannot see them. When a product says "exactly-once", read what it covers: SQS FIFO's
@@ -565,44 +698,71 @@ after a successful ack. Either is useful, and neither covers an email sent a mom
 What you can build is **effectively once**: at-least-once delivery plus an idempotent consumer.
 The delivery semantics page (coming soon) compares the three promises in depth.
 
+:::note[One sentence to remember]
+The queue decides how often a message arrives; only the consumer decides how often its effect
+happens.
+:::
+
 ### Ordering: why a queue does not keep your order
 
-Most queues hand messages out roughly in the order they arrived. That is not the same as the
-messages being *handled* in that order, as soon as there is more than one worker.
+Duplicates are one surprise of many workers. Here is the other. Most queues hand messages out
+roughly in the order they arrived. That is not the same as the messages being *handled* in that
+order, as soon as there is more than one worker.
 
 A worked example: the customer pays for order 1042 and cancels it a second later. Two messages
-enter the queue, `paid` and then `cancelled`, in that order. Worker 1 takes `paid` at 10:00:00.000
-and needs 800 ms, because it calls the payment service. Worker 2 takes `cancelled` at
-10:00:00.010 and needs 200 ms, so it finishes at 10:00:00.210 and sets the order to cancelled.
-Worker 1 finishes at 10:00:00.800 and sets it to paid. The queue kept the order; the workers did
-not. The customer cancelled, and the system says paid.
+enter the queue, `paid` and then `cancelled`, in that order. The `paid` handler calls the payment
+service and needs 800 ms; the `cancelled` handler needs 200 ms. Times are in seconds after 10:00:00.
 
+| Time | Worker 1 | Worker 2 | Order 1042 in the database |
+|---|---|---|---|
+| 0.000 s | takes `paid`, calls the payment service | idle | placed |
+| 0.010 s | still working | takes `cancelled` | placed |
+| 0.210 s | still working | sets the order to cancelled, acks | cancelled |
+| 0.800 s | sets the order to paid, acks | idle | **paid** |
+
+The queue kept the order; the workers did not. The customer cancelled, and the system says paid.
 Retries make it worse: if `paid` had crashed and come back 30 s later, it would run after
 everything that came behind it.
 
+:::caution[One thing beginners often confuse]
+A "FIFO" or "ordered" queue promises the order in which messages are **handed out**, not the order
+in which they **finish**. With two workers, the second message can finish first. Order of
+handling only holds when one worker at a time handles the messages that must stay in order.
+:::
+
 There are two fixes.
 
-- **Process one key at a time.** Amazon SQS FIFO queues take a **message group ID**, here the order
-  ID. Messages in one group are handed out one at a time, in order: `cancelled` is not given to
-  anyone until `paid` is acked. Different orders still run in parallel. The cost is speed: a
+- **Process one key at a time.** Amazon SQS FIFO queues take a **message group ID**, here the
+  order ID. Messages in one group are handed out one at a time, in order: `cancelled` is not given
+  to anyone until `paid` is acked. Different orders still run in parallel. The cost is speed: a
   stuck message blocks its whole group, and FIFO queues allow 300 send, receive or delete calls a
   second without the high-throughput mode, or 3,000 messages a second in batches of 10, as of
-  November 2026. Kafka gets the same effect by sending all messages with one key to the same
-  **partition**, one ordered slice of its log, which a single reader handles in order.
+  November 2026. Kafka, a **log** (a store that keeps messages in order even after they are read,
+  compared with queues near the end of this page), gets the same effect by sending all messages
+  with one key to the same **partition**, one ordered slice of its log, which a single reader handles in order.
 - **Make the handler tolerate order.** Put the order's version number, or the time of the change,
   in each message, and have the handler ignore a message older than what the database already
-  has. Now `paid` (version 1) arriving after `cancelled` (version 2) is ignored. This keeps the
-  queue fast and is usually the better design.
+  has. In the table above, `paid` carries version 1 and `cancelled` version 2. At 0.800 s worker 1
+  sees the database already at version 2, ignores `paid`, and acks: the order stays cancelled.
+  This keeps the queue fast and is usually the better design.
 
 Ask whether you need order at all. "Send a confirmation email" does not care what came before it.
 Many systems need order only per key (per order, per customer), and almost none need one global
 order across all messages.
 
+:::note[One sentence to remember]
+A queue hands out in order; only one worker per key, or a version check, makes the handling happen
+in order.
+:::
+
 ### Retries and dead-letter queues
 
-When handling fails, the message comes back and is tried again. The lease sets the spacing: with
-a 30-second lease and no nack, the attempts are 30 s apart. The runnable example's poison message
-is tried at 0, 30, 60, 90 and 120 s, and moved to the dead-letter queue at 150 s.
+Part 1's scenario 4 showed the limit catching a poison message. The next question is what that
+same limit does to healthy messages during an outage.
+
+The lease sets the spacing of retries: with a 30-second lease and no nack, the attempts are 30 s
+apart. The runnable example's poison message is tried at 0, 30, 60, 90 and 120 s, and moved to the
+dead-letter queue at 150 s.
 
 **Not every failure deserves a retry.** Sort failures into two kinds before you code the handler.
 
@@ -615,14 +775,21 @@ is tried at 0, 30, 60, 90 and 120 s, and moved to the dead-letter queue at 150 s
   failure and ack it, instead of burning four more attempts.
 
 **Setting the limit.** The receive limit and the lease together decide how long a message
-survives an outage. With 5 receives 30 s apart, a message's last attempt comes 4 × 30 = 120 s
-after its first, and it is moved at 150 s. Now say the email provider is down for 3 minutes, which
-is 180 s. Any message that arrived more than 120 s before the provider came back fails all 5
-attempts: that is every message from the first 180 − 120 = 60 s of the outage, about
-40 × 60 = 2,400 messages, and nothing is wrong with any of them. Those messages need a redrive
-after the outage. Set the count and backoff so that their total covers the longest outage you
-expect from that dependency.
-AWS's documentation says the same: set `maxReceiveCount` high enough for sufficient retries.
+survives an outage. Run the same 3-minute provider outage (180 s), with 40 messages arriving a
+second and a 30-second lease, under two limits:
+
+| | Limit of 5 receives | Limit of 10 receives |
+|---|---|---|
+| Last attempt comes after the first by | 4 gaps × 30 s = 120 s | 9 gaps × 30 s = 270 s |
+| A message that arrives as the outage starts | last tried at 120 s, still inside the outage: dead-lettered | tried again at 180 s, when the provider is back: sent |
+| Healthy messages dead-lettered | a message arriving at time t gets its last try at t + 120 s, which is inside the outage when t + 120 is under 180, so when t is under 180 − 120 = 60 s: 40 × 60 = 2,400 messages | none, because 270 s is longer than the 180 s outage |
+| A real poison message ties up workers for | 150 s, moved at the 6th receive | 10 × 30 = 300 s, moved at the 11th receive |
+
+The higher limit rode out the outage, at the price of a poison message taking twice as long to
+leave. Choose the count and backoff so that their total covers the longest outage you expect from
+that dependency; AWS's documentation says the same, to set `maxReceiveCount` high enough for
+sufficient retries. With the limit of 5, those 2,400 messages, with nothing wrong with any of
+them, need a redrive after the outage, and someone has to notice that.
 
 **A dead-letter queue is a to-do list, not a bin.** Three rules make it useful:
 
@@ -630,7 +797,7 @@ AWS's documentation says the same: set `maxReceiveCount` high enough for suffici
   Alert when its depth goes above zero.
 - **Keep messages long enough to fix the bug.** In SQS standard queues a message's expiry counts
   from when it was first sent, not from when it reached the dead-letter queue. With the default
-  4-day retention on both, a message that spent 1 day failing has only 3 days left after it
+  4-day retention on both, a message that spent 1 day failing has 4 − 1 = 3 days left after it
   arrives. Give the dead-letter queue the maximum, 14 days, as of November 2026.
 - **Plan the redrive.** After fixing the bug, move the messages back to the main queue. Because
   the consumer is idempotent, a message that partly succeeded before failing is safe to run again.
@@ -639,10 +806,16 @@ On a FIFO queue, moving one message aside lets the next message in its group go 
 breaks that group's order. AWS's documentation warns against dead-letter queues where the order
 of operations matters.
 
+:::note[One sentence to remember]
+Retry temporary failures long enough to outlast a real outage, send permanent ones aside at once,
+and treat the dead-letter queue as work someone is alerted to do.
+:::
+
 ### Backlogs: the arithmetic of a sale
 
-A queue holds the difference between how fast work arrives and how fast it is done. For short
-bursts that is its whole value. For long ones it becomes the problem.
+Scenario 5 was a one-minute outage that cleared in 40 seconds. What happens when the extra load
+lasts longer? A queue holds the difference between how fast work arrives and how fast it is done.
+For short bursts that is its whole value. For long ones it becomes the problem.
 
 Work through a 10-minute festival sale. Orders jump from 40 a second to 300 a second for 600
 seconds. The 50 workers still send 100 emails a second.
@@ -669,9 +842,10 @@ no backlog, and a slow mode that a system falls into quickly and leaves slowly (
 kept as history).
 
 **Watch the age, not only the count.** "120,000 messages waiting" means nothing without the rate:
-it is a 20-minute wait at 100 a second, and a 2-minute wait at 1,000 a second. The number that
-matches what customers feel is the **age of the oldest message**, how long the message at the
-front has waited. Alert on that. In SQS it is the `ApproximateAgeOfOldestMessage` metric.
+it is a 120,000 ÷ 100 = 1,200 s (20-minute) wait at 100 a second, and a 120,000 ÷ 1,000 = 120 s
+(2-minute) wait at 1,000 a second. The number that matches what customers feel is the **age of
+the oldest message**, how long the message at the front has waited. Alert on that. In SQS it is
+the `ApproximateAgeOfOldestMessage` metric.
 
 **Scale workers on the backlog.** To keep up during the sale, the workers must send 300 emails a
 second, which at 2 per worker means 300 ÷ 2 = 150 workers. A common rule for autoscaling (adding
@@ -688,42 +862,16 @@ worker skip and ack any message older than it. And put work with different urgen
 queues (login codes in one, order emails in another, marketing newsletters in a third), each with
 its own workers, so a newsletter backlog never delays a login code.
 
+:::note[One sentence to remember]
+Drain time is backlog ÷ (processing rate − arrival rate), and the spare capacity after a burst, not
+the size of the burst, decides how long customers wait.
+:::
+
 The sim below puts all of this in one place: an order stream, a queue, ten workers, the email
 provider and a dead-letter queue. Change the inputs and watch the backlog, the age of the oldest
 message, duplicates and dead letters.
 
 <QueueSim />
-
-## Choosing between them
-
-Most teams choose from five kinds of queue. All of them give at-least-once delivery with acks;
-they differ in how they hand out messages, how they keep order, and who runs them. Values are as
-of November 2026.
-
-| | Amazon SQS standard | Amazon SQS FIFO | RabbitMQ quorum queue | Postgres table | Kafka share group |
-|---|---|---|---|---|---|
-| Who runs it | AWS | AWS | You | You (your database) | You or a provider |
-| How a dead worker is noticed | Lease (30 s default) | Lease, per group | Dropped connection; 30 min consumer timeout | Lease column you write | Lock with a time limit |
-| Order | Best effort | Strict within a message group | Roughly in order; retries reorder | Whatever `ORDER BY` you write | Not kept |
-| Duplicates | Can happen even without failures | Sends deduplicated for 5 min | On crash or requeue | On crash or late ack | On crash or timeout |
-| Dead letters | Redrive policy | Redrive policy (breaks group order) | Delivery limit, 20 by default | A table you move rows to | Delivery attempt limit |
-| Best for | Most background jobs on AWS | Per-key order on AWS | Push delivery, routing, self-hosted | Jobs that must commit with your data | Teams already running Kafka |
-
-The table's point: the differences are in the edges, not the core. Every option needs an
-idempotent consumer, a dead-letter plan and an age alarm.
-
-How I would choose:
-
-- **Already on AWS, ordinary background work:** SQS standard. Nothing to run, and the defaults are
-  sensible.
-- **Need per-key order on AWS:** SQS FIFO with the key as the message group ID, after checking
-  that version numbers in the messages would not do the job.
-- **Low volume, and the job must be created in the same transaction as your data:** a Postgres
-  table with `SKIP LOCKED`. One fewer system, and no dual-write problem. Watch the table's size and
-  keep it small.
-- **Running your own servers, or you need flexible routing of messages to many queues:**
-  RabbitMQ with quorum queues.
-- **Already running Kafka** and want queue-style workers on it: Kafka share groups.
 
 ## Build it yourself
 
@@ -883,18 +1031,18 @@ The six runs, with the crash placed exactly between the email and the ack:
 1. Ack on receive, worker crashes before sending
     emails sent: 0, left in queue: 0, dead letters: 0
 2. Ack after sending, worker A crashes between send and ack
-    t=    1s confirmation for order 1042
-    t=   32s confirmation for order 1042
+    t=  0.5s confirmation for order 1042
+    t= 30.5s confirmation for order 1042
     emails sent: 2, left in queue: 0, dead letters: 0
 3. Same crash, idempotent consumer
-    t=    1s confirmation for order 1042
+    t=  0.5s confirmation for order 1042
     emails sent: 1, left in queue: 0, dead letters: 0
 4. Work takes 45 s, lease is 30 s (worker A's ack accepted: False)
-    t=   40s confirmation for order 1042
-    t=   45s confirmation for order 1042
+    t= 40.0s confirmation for order 1042
+    t= 45.0s confirmation for order 1042
     emails sent: 2, left in queue: 0, dead letters: 0
    Same slow send, worker extends its lease every 10 s
-    t=   45s confirmation for order 1042
+    t= 45.0s confirmation for order 1042
     emails sent: 1, left in queue: 0, dead letters: 0
 5. Poison message, lease 30 s, max 5 receives
     t=   0s attempt 1: handler crashes, no ack
@@ -958,18 +1106,21 @@ keep the table small (delete acked jobs, do not mark them done) and keep an eye 
 hundreds of jobs a second this works well; at many thousands a second, a dedicated broker is the
 easier choice.
 
+
 ## How real systems do it
 
-All values below are as of November 2026, from each project's documentation.
+All values below are as of November 2026, from each project's documentation. Read each one looking
+for the same three things: the lease, the ack and the limit on attempts.
 
 **Amazon SQS.** Standard queues: at-least-once, best-effort order, a 30-second visibility
 timeout by default (0 s to 12 h, and the 12 hours count from the first receive), up to 10 messages
 per receive, long polling up to 20 s, messages up to 1 MiB, kept 4 days by default and at most 14.
 About 120,000 messages may be in flight at once; past that, receiving returns nothing new until
 some are deleted. FIFO queues add message groups and 5-minute send deduplication. A dead-letter
-queue is a normal queue named in the source queue's redrive policy. On a standard queue whose
-`maxReceiveCount` is above 3, a message received 3 or more times without being deleted is moved to
-the back of the queue, so a failing message does not hold up the ones behind it. A typical setup in AWS's infrastructure language:
+queue is a normal queue named in the source queue's redrive policy.
+
+Most teams meet SQS through a configuration file rather than code. Here is the `order-emails`
+queue and its dead-letter queue in CloudFormation, AWS's language for describing resources:
 
 ```yaml title="CloudFormation (excerpt)"
 OrderEmails:
@@ -986,21 +1137,37 @@ OrderEmailsDead:
     MessageRetentionPeriod: 1209600   # 14 days, the maximum
 ```
 
+Line by line, every setting is an idea from this page:
+
+| Line | What it means | Where this page explains it |
+|---|---|---|
+| `Type: AWS::SQS::Queue` | create a standard SQS queue | Choosing between them, below |
+| `VisibilityTimeout: 30` | the lease: a received message is hidden for 30 s | Leases and acks |
+| `ReceiveMessageWaitTimeSeconds: 20` | every receive long-polls for up to 20 s, unless the worker asks for less | Handing out |
+| `deadLetterTargetArn: !GetAtt OrderEmailsDead.Arn` | where failed messages go: the address (ARN, Amazon Resource Name) of the second queue below | Retries and dead-letter queues |
+| `maxReceiveCount: 5` | the limit: on the next receive after 5, the message moves to the dead-letter queue | Retries and dead-letter queues |
+| `MessageRetentionPeriod: 1209600` | keep dead letters 1,209,600 s, which is 14 × 24 × 60 × 60 s = 14 days | Retries and dead-letter queues |
+
+With the limit of 5 and a 30-second lease, this queue gives up on a message 150 s after its first
+try, so a provider outage longer than about 2 minutes sends healthy messages to the dead-letter
+queue. That is the trade the retries section measured.
+
 **RabbitMQ.** The broker pushes messages to consumers over a long-lived connection. Its
 documentation calls automatic acknowledgement (ack on delivery) unsafe; manual acks are the norm.
 Unacked messages are put back when a consumer's connection, or the channel (one stream of
 messages) inside it, closes, and are flagged as redelivered. Prefetch is set per channel with
 `basic.qos`. **Quorum queues**, its replicated
 queue type, cap prefetch at 2,000 and, since version 4.0 in 2024, drop or dead-letter a message
-after 20 deliveries by default (before 4.0 there was no limit). The consumer timeout is 30 minutes.
+after 20 deliveries by default (before 4.0 there was no limit). A message that crashes its worker
+on every attempt now quietly disappears after the 20th unless a dead-letter target is configured,
+so after any broker upgrade, read the release notes for new defaults. The consumer timeout is 30
+minutes.
 
-**Celery and BullMQ**, the most common task-queue libraries for Python and Node.js. Celery acks a
-task's message *before* running it unless `task_acks_late` is turned on, so by default a worker
-that crashes mid-task loses the task. Its documentation also warns that with RabbitMQ 4.0 or
-later, a task that keeps crashing its worker can disappear after 20 redeliveries without a log
-line. BullMQ keeps jobs in Redis and gives each running job a lock that the worker renews; if a
-worker is so busy computing that it fails to renew it in time, the job is marked **stalled** and handed to another
-worker, or failed after too many stalls. That is the lease and its heartbeat under different names.
+**Celery and BullMQ**, the most common task-queue libraries for Python and Node.js. When Celery acks is the
+first gotcha below. BullMQ keeps jobs in Redis and gives each running job a
+lock that the worker renews; if a worker is so busy computing that it fails to renew it in time,
+the job is marked **stalled** and handed to another worker, or failed after too many stalls. That
+is the lease and its heartbeat under different names.
 
 **Kafka share groups.** Kafka is a log, where each partition is read by one consumer in order. Its
 **share groups**, added through the proposal KIP-932, let many consumers read the same
@@ -1008,43 +1175,29 @@ partition with a time-limited lock on each record and a limit on delivery attemp
 behaviour on top of a log. They were early access in Kafka 4.0 (March 2025) and became generally
 available in Kafka 4.2 (2026).
 
-Notice how the same three ideas appear under different names everywhere: a lease (visibility
-timeout, ack deadline, lock, consumer timeout), an ack (delete, `basic.ack`, job completion), and a
-limit on attempts (redrive policy, delivery limit, max stalls). Learn the ideas once, then read
-each product's defaults.
+The same three ideas appear under different names everywhere:
+
+| Product | The lease | The ack | The limit on attempts |
+|---|---|---|---|
+| Amazon SQS | visibility timeout | `DeleteMessage` | redrive policy, `maxReceiveCount` |
+| Google Cloud Pub/Sub | ack deadline | ack | dead-letter policy |
+| RabbitMQ | the connection, plus a consumer timeout | `basic.ack` | delivery limit |
+| BullMQ | job lock | job completion | max stalls |
+| Kafka share groups | record lock with a time limit | acknowledge | delivery attempt limit |
+
+Learn the ideas once, then read each product's defaults.
 
 ## Gotchas and war stories
 
-:::danger[Acking before the work is done]
+The sections above already cover the lease that is shorter than a bad day, the outage that fills
+the dead-letter queue, and the dead-letter queue nobody reads. Two more traps catch teams that
+know all of those.
+
+:::danger[Acking before the work is done, without knowing it]
 Ack on receive is at-most-once: every crash, deploy or out-of-memory kill loses the messages being
 worked on, with no error anywhere. Celery does this by default. Check when your library acks, and
 for anything that matters, make it ack after the work.
 :::
-
-**The lease shorter than a bad day.** A 30-second lease is fine while sends take 0.5 s. When the
-provider slows to 40 s per send, every message is handed to a second worker before the first
-finishes, so the provider gets twice the calls exactly when it can least take them. Set the lease
-from the slowest handling you would still call normal, add heartbeats for long work, and give the
-work itself a timeout shorter than the lease.
-
-**The outage that fills the dead-letter queue.** With 5 receives and a 30-second lease, a message
-gives up after 150 s, because its fifth attempt comes 120 s after its first. A 10-minute provider
-outage (600 s) therefore dead-letters every message that arrived in its first 600 − 120 = 480 s,
-which is 8 of the 10 minutes, healthy messages included. After the outage, someone must notice
-and redrive them. Size retries to the outages you expect, and back off between attempts
-so the same number of attempts covers more time.
-
-:::caution[A delivery limit you did not know you had]
-RabbitMQ 4.0 made quorum queues stop after 20 deliveries by default, where 3.x retried forever.
-A message that crashes its worker on every attempt now quietly disappears after the 20th unless a
-dead-letter target is configured. After any broker upgrade, read the release notes for new
-defaults, and always configure a dead-letter target.
-:::
-
-**The dead-letter queue nobody reads.** Messages land there, nobody is alerted, and after the
-retention period they are deleted for good, often sooner than expected, because in SQS standard
-queues the clock started when the message was first sent. Alarm on depth above zero and give the
-dead-letter queue the longest retention.
 
 **A real incident: not knowing what was sent.** Buttondown, a newsletter service, published a
 postmortem in March 2025. On one of its own email-sending servers, too many worker threads opened
@@ -1055,6 +1208,70 @@ duplicates. The team reduced the number of workers, isolated the server, drained
 resent only the emails they were certain had not gone out. The lessons match this page: too many
 workers can overload what they depend on, and the state of each in-flight message (taken, done,
 acked) must be stored somewhere you can still trust when things break.
+
+## The neighbours: queue, publish/subscribe and log
+
+You now know the work queue in depth. Three kinds of messaging systems are often confused with it,
+because all of them have producers, consumers and a broker. They differ in who gets each message
+and how long it stays.
+
+- **A queue** gives each message to **one** consumer. Fifty workers share one queue, and each
+  message is handled once (or occasionally twice). The message is deleted after its ack.
+- **Publish/subscribe** (pub/sub) gives a **copy** of each message to every subscriber. When an
+  order is placed, the email service, the warehouse and the analytics team may each need to know.
+  Each subscriber usually reads through a queue of its own.
+- **A log**, such as Apache Kafka, keeps messages in order for a set time whether or not they
+  were read. Each reader remembers its position and can go back and re-read. Messages are not
+  deleted by an ack.
+
+<Figure caption="Three ways to deliver order 1042's message. A queue gives it to exactly one of the workers and deletes it after the ack. Publish/subscribe gives a copy to each subscriber: email, stock (the warehouse) and stats (analytics). A log keeps every message in order; each reader keeps its own position and can re-read.">
+  <Neighbours />
+</Figure>
+
+Notice that the three differ in who receives the message, not in how it is sent. Pub/sub and
+log-based messaging get their own pages (coming soon). One more name sits close by:
+
+- A **task queue library**, such as Celery (Python) or BullMQ (Node.js), is not another kind. It is
+  code that runs your functions as jobs on top of a broker such as RabbitMQ or Redis (an in-memory
+  data store often used as a simple broker), with the same acks, leases and retries underneath.
+
+| Kind | One line to remember it |
+|---|---|
+| Queue | one message, one worker, deleted after the ack |
+| Publish/subscribe | one message, a copy for every subscriber |
+| Log (Kafka) | messages stay; each reader keeps its own place and can re-read |
+| Task queue library (Celery, BullMQ) | your functions run as jobs on top of a queue |
+
+## Choosing between them
+
+Most teams choose from five kinds of queue. All of them give at-least-once delivery with acks;
+they differ in how they hand out messages, how they keep order, and who runs them. Values are as
+of November 2026.
+
+| | Amazon SQS standard | Amazon SQS FIFO | RabbitMQ quorum queue | Postgres table | Kafka share group |
+|---|---|---|---|---|---|
+| Who runs it | AWS | AWS | You | You (your database) | You or a provider |
+| How a dead worker is noticed | Lease (30 s default) | Lease, per group | Dropped connection; 30 min consumer timeout | Lease column you write | Lock with a time limit |
+| Order | Best effort | Strict within a message group | Roughly in order; retries reorder | Whatever `ORDER BY` you write | Not kept |
+| Duplicates | Can happen even without failures | Sends deduplicated for 5 min | On crash or requeue | On crash or late ack | On crash or timeout |
+| Dead letters | Redrive policy | Redrive policy (breaks group order) | Delivery limit | A table you move rows to | Delivery attempt limit |
+| Best for | Most background jobs on AWS | Per-key order on AWS | Push delivery, routing, self-hosted | Jobs that must commit with your data | Teams already running Kafka |
+
+The table's point: the differences are in the edges, not the core. Every option needs an
+idempotent consumer, a dead-letter plan and an age alarm.
+
+How I would choose:
+
+- **Already on AWS, ordinary background work:** SQS standard. Nothing to run, and the defaults are
+  sensible.
+- **Need per-key order on AWS:** SQS FIFO with the key as the message group ID, after checking
+  that version numbers in the messages would not do the job.
+- **Low volume, and the job must be created in the same transaction as your data:** a Postgres
+  table with `SKIP LOCKED`, as built above. One fewer system, and no dual-write problem. Watch the table's size and
+  keep it small.
+- **Running your own servers, or you need flexible routing of messages to many queues:**
+  RabbitMQ with quorum queues.
+- **Already running Kafka** and want queue-style workers on it: Kafka share groups.
 
 ## Trade-offs and when not to use it
 
@@ -1182,6 +1399,11 @@ Longer gaps between attempts, or more attempts, would have covered the outage.
 - Retries need a limit, a dead-letter queue that someone is alerted about, and enough total time
   to outlast a real outage. Drain time is backlog ÷ (processing rate − arrival rate); alert on the
   age of the oldest message.
+
+:::note[One sentence to remember]
+A queue never loses a message because taking one only hides it, so the same message can come back,
+and your worker, not the queue, makes the second copy harmless.
+:::
 
 ## Where to go next
 

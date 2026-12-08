@@ -26,18 +26,18 @@ may create tables in; it drops and recreates `jobs`, `dead_jobs` and `claimed`.
 1. Ack on receive, worker crashes before sending
     emails sent: 0, left in queue: 0, dead letters: 0
 2. Ack after sending, worker A crashes between send and ack
-    t=    1s confirmation for order 1042
-    t=   32s confirmation for order 1042
+    t=  0.5s confirmation for order 1042
+    t= 30.5s confirmation for order 1042
     emails sent: 2, left in queue: 0, dead letters: 0
 3. Same crash, idempotent consumer
-    t=    1s confirmation for order 1042
+    t=  0.5s confirmation for order 1042
     emails sent: 1, left in queue: 0, dead letters: 0
 4. Work takes 45 s, lease is 30 s (worker A's ack accepted: False)
-    t=   40s confirmation for order 1042
-    t=   45s confirmation for order 1042
+    t= 40.0s confirmation for order 1042
+    t= 45.0s confirmation for order 1042
     emails sent: 2, left in queue: 0, dead letters: 0
    Same slow send, worker extends its lease every 10 s
-    t=   45s confirmation for order 1042
+    t= 45.0s confirmation for order 1042
     emails sent: 1, left in queue: 0, dead letters: 0
 5. Poison message, lease 30 s, max 5 receives
     t=   0s attempt 1: handler crashes, no ack
@@ -63,4 +63,4 @@ may create tables in; it drops and recreates `jobs`, `dead_jobs` and `claimed`.
    jobs left: 0, dead jobs: 1 (order 10x42)
 ```
 
-Tested on 2026-11-20 with Python 3.13, Node 22.22 and PostgreSQL 16.15 on Linux.
+Tested on 2026-12-08 (runs 2-4), 2026-11-20 (the rest) with Python 3.13, Node 22.22 and PostgreSQL 16.15 on Linux.
