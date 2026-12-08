@@ -1,12 +1,12 @@
 ---
 title: Replication
-description: How a database keeps live copies of its data on other machines, explained from zero with one shop's orders and measured on a real PostgreSQL leader and follower. The leader's numbered log, replication lag and stale reads, synchronous and asynchronous commits and what each loses when the leader crashes, read-your-writes, failover and split brain, multi-leader conflicts, leaderless quorums, and how PostgreSQL, MySQL, Aurora, DynamoDB and Cassandra do it.
+description: How a database keeps live copies of its data on other machines, why the copies are always a little behind, and how you decide whether that gap costs you stale reads, slower saves or lost orders when the main machine dies.
 tagline: How a database keeps live copies of your data on other machines, why the copies are always a little behind, and what that costs you when the main machine dies.
 difficulty: intermediate
 track: databases
 prerequisites: [write-ahead-log, latency-vs-throughput]
 next: [read-replicas, failover, quorums, consensus-raft, cap-and-pacelc, backups-and-disaster-recovery]
-lastReviewed: 2026-11-20
+lastReviewed: 2026-12-01
 sidebar:
   order: 9
 ---
@@ -37,88 +37,180 @@ and the orders written in that moment are the ones you can lose.
 
 ## The idea in plain words
 
-We will follow one shop the whole way. Its database holds orders and customer addresses. At busy
-times it takes 100 new orders a second. It runs on three machines:
+### The picture: a ledger and its copies
 
-- **The leader**, in a data centre in Chennai. Every write goes here.
-- **Follower A**, in the same building. A message from the leader reaches it in under 1 ms.
-- **Follower B**, in another city, for when the whole building fails. A message takes 40 ms to
-  get there.
+Picture an old trading office. A head clerk keeps the office's ledger, a big book with one
+numbered line per sale. Customers come to the head clerk, who writes the sale on the next line,
+stamps the customer's receipt "noted", and sends them away.
 
-Here is what happens when a customer changes their delivery address from Pune to Mumbai.
+Losing that book would be a disaster, so the office pays two copy clerks to keep copies of it. One
+sits at the next desk. The other works in a branch in another city and receives each new line by
+phone. Each copy clerk copies the lines in number order into their own book. Customers who only
+want to *check* something, such as "what did I order last week?", can ask a copy clerk, which keeps
+the head clerk free for new sales.
 
-1. The app sends the change to the leader: "set the address of customer 42 to Mumbai".
-2. The leader records the change as the next line of its log, line 2001, and then makes it. A log
-   is a numbered list of every change, in the order they happened.
-3. The leader tells the app "saved", and the app tells the customer.
-4. At the same time, the leader sends line 2001 to both followers.
-5. Follower A gets it in under 1 ms and makes the same change. It now has the new address.
-6. Follower B gets it 40 ms later and makes the same change. Now all three machines agree.
-7. Because the lines are numbered and applied in order, the followers never miss a change and
-   never apply two changes in the wrong order. Each one can say exactly how far it has got:
-   "I have everything up to line 2001."
+Two things can go wrong. A customer who asks the far copy clerk about a sale made a moment ago may
+hear "I have no such line yet", because the phone call has not arrived. And if the head office
+burns down, the office carries on from the best surviving copy, which may be missing the last few
+lines the head clerk had already stamped "noted".
 
-<Figure caption="Every write goes to the leader, which records it as the next numbered entry in its log and sends the entries, in order, to each follower. A follower is always somewhere behind the leader: here A has everything, and B, 40 ms away, is two entries behind.">
+That office is a replicated database. Every part of the picture has a twin:
+
+| In the office | In the database |
+|---|---|
+| The head clerk | The **leader**: the one machine that accepts writes |
+| A copy clerk | A **follower**: a machine that keeps a copy and copies the leader's changes |
+| The ledger, one numbered line per sale | The **log**: the leader's numbered list of changes |
+| The line number a copy clerk has reached | The follower's **position** in the log |
+| Stamping the receipt "noted" | The **commit**: the database telling the app "saved" |
+| A copy clerk still waiting for the latest lines | **Replication lag** |
+| Asking a copy clerk instead of the head clerk | Sending a **read** to a follower |
+| Making the best copy clerk the new head clerk | **Failover** |
+| Waiting for a copy clerk's "copied" before stamping | **Synchronous** replication |
+| Stamping at once and phoning the copies afterwards | **Asynchronous** replication |
+
+The picture stops working in two places. A human clerk can skip a line or copy two lines in the
+wrong order; a follower never does, because it asks for lines by number and applies them strictly
+in order. And a database writes thousands of lines a second, each in a fraction of a millisecond.
+
+:::caution[One thing beginners often confuse: "saved" is not "saved everywhere"]
+When the database says "saved", it does not mean every copy has the change. By default it means
+the change is safe on the leader's own disk, and the copies will get it a moment later. Whether
+"saved" also covers a follower is a setting you choose, and choosing it is most of this page.
+:::
+
+### One small setup
+
+Fix the numbers once. Every scenario below uses them and changes one thing.
+
+- The shop takes **100 orders a second** at busy times. 1,000 ms ÷ 100 = one order every **10 ms**.
+- **The leader** is in a data centre in Chennai. Writing a change to its own disk takes well under
+  a millisecond, so we count it as 0 ms.
+- **Follower A** is in the same building. A message from the leader reaches it in **1 ms**.
+- **Follower B** is in another city, for when the whole building fails. A message takes **40 ms**
+  to get there, and a reply takes another 40 ms to come back.
+- The newest line in the leader's log before we start is line **2000**, and every copy has it.
+
+### Scenario 1: one change reaches every copy
+
+A customer changes their delivery address from Pune to Mumbai. The leader writes it as line 2001
+at 0 ms, tells the app "saved" at once, and sends line 2001 to both followers.
+
+| Time | Leader has up to | A has up to | B has up to | What the customer sees |
+|---|---|---|---|---|
+| 0 ms | 2001 | 2000 | 2000 | "Address saved" |
+| 1 ms | 2001 | 2001 | 2000 | |
+| 40 ms | 2001 | 2001 | 2001 | |
+
+What to notice: the customer was told "saved" when only the leader had the change. A caught up
+1 ms later, B 40 ms later, and from then on all three agree.
+
+<Figure caption="Every write goes to the leader, which records it as the next numbered entry in its log and sends the entries, in order, to each follower. A follower is always somewhere behind the leader: in this snapshot A has everything, and B, 40 ms away, has not yet received the two newest entries.">
   <MentalModel />
 </Figure>
 
-In the picture, follower B is two lines behind. That gap is called **replication lag**, and it
-never goes away completely. At 100 orders a second, 40 ms of travel means about 4 orders are
-always on their way to B. Here is the working: 40 ms is 0.04 seconds, and 100 orders a second
-× 0.04 seconds = 4 orders.
+### Scenario 2: a busy stretch, and why B is always behind
 
-The copies are useful in two ways. First, **reads**: the app can send questions such as "show
-this customer's orders" to a follower, so the leader has more time for writes. Second, **survival**:
-if the leader dies, a follower already has (almost) everything, so you promote it to be the new
-leader, point the app at it, and the shop is back within a minute or so. That switch is called
-**failover**.
+Now orders keep coming, one every 10 ms: line 2001 at 0 ms, 2002 at 10 ms, 2003 at 20 ms, and so
+on. Each line reaches A 1 ms after it is written and B 40 ms after.
 
-Two problems come with the lag, and the rest of this page is about both.
+| Time | Leader has up to | A has up to | B has up to | B is behind by |
+|---|---|---|---|---|
+| 0 ms | 2001 | 2000 | 2000 | 1 line |
+| 10 ms | 2002 | 2001 | 2000 | 2 lines |
+| 20 ms | 2003 | 2002 | 2000 | 3 lines |
+| 30 ms | 2004 | 2003 | 2000 | 4 lines |
+| 40 ms | 2005 | 2004 | 2001 | 4 lines |
+| 50 ms | 2006 | 2005 | 2002 | 4 lines |
 
-- **Reading your own change.** The customer saves Mumbai, the page reloads, and the reload asks
-  follower B, 5 ms after the save. B has not received line 2001 yet, so the page shows Pune. The
-  customer thinks the save failed. We measured this on a real PostgreSQL leader and follower
-  running on one laptop, where the network takes almost no time at all: <mark>of 1,000 reads made
-  right after a save, 988 did not see the change yet.</mark>
-- **Losing saved orders.** In step 3, the leader said "saved" before any follower had the change.
-  If the leader's machine dies right after step 3, the change exists only on its dead disk. You
-  promote follower B, and B has never heard of it. The customer was told "saved", and the order is
-  gone.
+What to notice: once orders flow, B settles at 4 lines behind and stays there. The reason: a line
+takes 40 ms to reach B, and in 40 ms the leader writes 40 ÷ 10 = 4 more lines. That gap is the
+**replication lag**. A is at most 1 line behind, and only for 1 ms after each write.
 
-The fix for the second problem is to change the order of steps 3 and 4: the leader waits until a
-follower confirms "I have line 2001" before it says "saved". Then no saved order can be lost,
-because one of the followers always has it. The price is time: if the confirming follower is B,
-every save now waits for the trip to B and back, 40 ms + 40 ms = 80 ms. Not waiting is called
-**asynchronous** replication; waiting is called **synchronous** replication. Choosing between
-them, and where to put the followers, is most of the design.
+### Scenario 3: reading your own change
 
-An everyday picture: a teacher writes the day's notes on the board, line by line, and students
-copy them into their notebooks. The board is the leader, each notebook a follower. A student who
-looks up late is a few lines behind, which is lag. If someone wipes the board, the class keeps
-the notes from the best notebook. The picture breaks in one important place: students sometimes
-copy lines in the wrong order or skip one, and databases never do, because every line is numbered
-and the follower asks for the next number.
+Back to the single address change at 0 ms. The customer's page reloads 5 ms later, and the app
+sends the read to a follower to spare the leader.
+
+| The reload asks | At 5 ms it has up to | It shows |
+|---|---|---|
+| Follower A | 2001 | Mumbai |
+| Follower B | 2000 | **Pune** |
+| Follower B, if the reload came at 45 ms | 2001 | Mumbai |
+
+What to notice: the change was saved, yet a reload from B shows the old address, and the customer
+thinks the save failed. This is the first cost of lag: a read from a follower can return old data,
+called a **stale read**, even to the person who made the change. It is not rare. We measured it on
+a real PostgreSQL leader and follower running on one laptop, where the network takes almost no
+time: <mark>of 1,000 reads made right after a save, 988 did not see the change yet.</mark>
+
+### Scenario 4: the building loses power
+
+Orders flow as in scenario 2. At 35 ms a power cut takes down the whole Chennai building: the
+leader, follower A and the building's network. By then the leader has written lines 2001 to 2004
+and told four customers "saved". To keep the numbers round, assume nothing still on its way
+reaches B after the cut.
+
+| Machine | Has up to | Orders 2001 to 2004 |
+|---|---|---|
+| Leader | 2004 | dead with the building |
+| Follower A | 2004 | dead with the building |
+| Follower B | 2000 | never received any of them |
+
+The shop promotes B to be the new leader, and it carries on. Four customers hold an "order saved"
+message for orders that no longer exist anywhere. That is the second cost of lag: when the leader
+dies, whatever the promoted follower had not received is gone. The leader never waited to check,
+so it could not know.
+
+### Scenario 5: the same power cut, when the leader waits
+
+Same orders, same power cut at 35 ms. One change: the leader now tells the app "saved" only after
+B replies "I have this line". Line 2001, written at 0 ms, reaches B at 40 ms, and B's reply is back
+at 40 + 40 = 80 ms. Only then is the customer told "saved". Orders 2002 to 2004 wait the same way;
+the leader keeps working on new orders while older ones wait for their reply.
+
+| Order | Written at | Would be "saved" at | At the cut, 35 ms |
+|---|---|---|---|
+| 2001 | 0 ms | 80 ms | still waiting: the app gets an error |
+| 2002 | 10 ms | 90 ms | still waiting: the app gets an error |
+| 2003 | 20 ms | 100 ms | still waiting: the app gets an error |
+| 2004 | 30 ms | 110 ms | still waiting: the app gets an error |
+
+No customer was told "saved" for an order B lacks. Four customers see an error instead and can try
+again. Here are the two settings side by side, on the same orders and the same power cut, plus a
+third choice: waiting for A, the follower in the same building.
+
+| Same orders, same crash | Do not wait | Wait for A | Wait for B |
+|---|---|---|---|
+| Extra wait on every order | 0 ms | 1 + 1 = 2 ms | 40 + 40 = 80 ms |
+| Only the leader's machine dies: "saved" orders lost | at most 1 (A is 1 ms behind) | 0 | 0 |
+| The whole building dies: "saved" orders lost | 4 | 4: A died too | 0 |
+
+What to notice: waiting protects you only against failures that the follower you wait for
+survives. Not waiting is called **asynchronous** replication; waiting is called **synchronous**
+replication. Choosing between them, and which followers to wait for, is the core design decision
+of this page.
 
 ## The building blocks
 
-Six ideas carry the rest of the page. Each gets a plain sentence, the reason it exists, a small
-example, and then its precise version.
+The scenarios used six ideas. Each gets a plain definition, its reason, a small example beyond
+the scenarios, and then its precise version.
 
 ### A replica, a leader and a follower
 
 **What it is.** A **replica** is a full copy of a database kept on another machine and kept up to
-date. In the most common setup one replica, the **leader**, accepts all writes, and the others,
-the **followers**, copy the leader's changes. You will also see *primary* and *standby*, or
-*source* and *replica*; they mean leader and follower.
+date. In the most common setup one replica, the leader, accepts all writes, and the others, the
+followers, copy the leader's changes. You will also see *primary* and *standby*, or *source* and
+*replica*; they mean leader and follower.
 
-**Why it exists.** One machine can fail, and one machine can only answer so many questions.
-Copies on other machines solve both: a copy can take over, and copies can share the reads. Letting
-only one machine accept writes keeps the copies from disagreeing, because every change has
-exactly one place where its order is decided.
+**Why it exists.** One machine can fail, and one machine can only answer so many questions. Copies
+on other machines solve both: a copy can take over, and copies can share the reads. Letting only
+one machine accept writes keeps the copies from disagreeing, because every change has exactly one
+place where its order is decided.
 
-**Example.** The shop's leader takes 100 writes a second. Each follower receives the same 100
-changes a second, applies them, and meanwhile answers its share of the reads. If the shop gets
-1,000 reads a second, the two followers can take 500 each, and the leader handles only writes.
+**Example.** If the shop gets 1,000 reads a second, the two followers can take 1,000 ÷ 2 = 500
+each, and the leader handles only the 100 writes. Each follower still receives and applies all 100
+changes a second.
 
 **The technical version.** This setup is called **single-leader** (or leader-follower)
 replication, and it is the default in PostgreSQL, MySQL, SQL Server, MongoDB and Redis. A follower
@@ -127,8 +219,8 @@ setups exist, several leaders and no leader at all; they appear in Part 2.
 
 ### A commit: the moment a change counts
 
-**What it is.** A **commit** is the moment the database promises that a change is saved for
-good. Until then the change can still be undone; after it, the app is told "saved".
+**What it is.** A **commit** is the moment the database promises that a change is saved for good.
+Until then the change can still be undone; after it, the app is told "saved".
 
 **Why it exists.** A change can be several steps (take money from one account, add it to
 another), and a crash halfway must not leave half of it behind. The database groups the steps into
@@ -141,9 +233,9 @@ show "Address saved".
 **The technical version.** "Safely on disk" means the database has written the change to its log
 and asked the operating system to force that write onto the disk (a call named `fsync`), so a
 power cut cannot lose it. On a laptop SSD a commit takes well under a millisecond: our PostgreSQL
-leader averaged 0.33 ms per commit. Transactions have their own page
-(ACID and isolation levels, coming soon); here we only need the moment
-of the commit, because replication decides *what has to be true* at that moment.
+leader averaged 0.33 ms per commit. Transactions have their own page (coming
+soon); here we only need the moment of the commit, because replication decides *what has
+to be true* at that moment.
 
 ### The log and its positions
 
@@ -156,36 +248,34 @@ it replays the log to finish any changes the tables had not received yet. That s
 perfect for replication. A follower that replays the leader's log, line by line, ends up with the
 leader's data, and its position says exactly how far it has got.
 
-**Example.** The address change is line 2001. Follower B says "I have applied up to 1999". The
-leader knows B is 2 lines behind, and it knows what to send next: lines 2000 and 2001. If B is
-disconnected for a minute, it reconnects and says "send me everything after 1999", and nothing is
-skipped or doubled.
+**Example.** Follower B says "I have applied up to 1999". The leader knows B is 2 lines behind its
+own 2001, and it knows what to send next: lines 2000 and 2001. If B is disconnected for a minute,
+it reconnects and says "send me everything after 1999", and nothing is skipped or doubled.
 
 **The technical version.** PostgreSQL calls it the **write-ahead log** (WAL), and a position is a
 **log sequence number** (LSN): how many bytes into the log the change sits, written like
-`0/305C0B0`. MySQL calls its replication
-log the **binary log**, and a position is a file name plus offset, or a **global transaction
-identifier** (GTID) such as `3e11fa47-…:23`. The write-ahead log (coming soon)
-has its own page; Part 2 of this one shows the different things a log can contain.
+`0/305C0B0`. MySQL calls its replication log the **binary log**, and a position is a file name plus
+offset, or a **global transaction identifier** (GTID) such as `3e11fa47-…:23`. The write-ahead log
+(coming soon) has its own page; Part 2 of this one shows the different things a log line can
+contain.
 
 ### Replication lag
 
 **What it is.** **Replication lag** is how far a follower is behind the leader, measured either in
 log lines (or bytes) not yet applied, or in time: how old the oldest change it is missing is.
 
-**Why it matters.** Lag decides two things: how old the data is that a reader on that follower
-sees, and how many changes vanish if the leader dies and that follower takes over.
+**Why it matters.** Lag decides two things, as scenarios 3 and 4 showed: how old the data is that
+a reader on that follower sees, and how many saved changes vanish if the leader dies and that
+follower takes over.
 
-**Example.** Follower B is 40 ms away, and the shop writes 100 changes a second. In 40 ms the
-leader writes 4 more changes (100 × 0.04 = 4), so B is normally about 4 changes, or 40 ms,
-behind. If a slow report runs on B and B stops applying changes for 5 seconds, B falls 500 changes
-behind (100 × 5 = 500), and every read on B shows data 5 seconds old.
+**Example.** Normally B is 4 lines, or 40 ms, behind. If a slow report runs on B and B stops
+applying changes for 5 seconds, B falls 100 × 5 = 500 changes behind, and every read on B shows
+data 5 seconds old.
 
 **The technical version.** In PostgreSQL the leader shows each follower's lag in
-`pg_stat_replication`, a built-in view (a table you can query), in three steps: `write_lag` (received), `flush_lag` (on the
-follower's disk) and `replay_lag` (applied, visible to queries). Lag in a healthy setup is
-milliseconds; it grows when the network is slow, when the follower's disk or CPU cannot keep up,
-or when the follower pauses replay for a long query.
+`pg_stat_replication`, a built-in view (a table you can query), in three steps: `write_lag`
+(received), `flush_lag` (on the follower's disk) and `replay_lag` (applied, visible to queries).
+Lag in a healthy setup is milliseconds; Part 2 shows where larger lag comes from.
 
 ### Asynchronous and synchronous replication
 
@@ -193,21 +283,18 @@ or when the follower pauses replay for a long query.
 on its own disk, and sends it to the followers in the background. In **synchronous** replication
 the leader waits until at least one follower confirms it has the change before saying "saved".
 
-**Why it exists.** It is a trade between speed and safety. Waiting costs a network round trip on
-every commit. Not waiting means the newest saved changes exist only on the leader for a moment,
-and a crash in that moment loses them.
+**Why it exists.** It is a trade between speed and safety, as scenario 5's table showed. Waiting
+costs a network round trip on every commit. Not waiting means the newest saved changes exist only
+on the leader for a moment, and a crash in that moment loses them.
 
-**Example.** With the shop's followers, a synchronous commit that waits for A costs about 1 ms
-more; one that waits for B costs 80 ms more (40 ms there, 40 ms back). An asynchronous commit costs
-nothing extra, and at 100 orders a second B is about 4 orders behind, so losing the leader and
-promoting B would lose about 4 saved orders. On our real PostgreSQL pair, waiting for the follower
-raised the average commit from 0.33 ms to 0.98 ms, about three times longer, even with both on
-one laptop.
+**Example.** On our real PostgreSQL pair, both on one laptop, waiting for the follower raised the
+average commit from 0.33 ms to 0.98 ms. 0.98 ÷ 0.33 is about 3, so commits took about three times
+as long, even with no network distance at all.
 
-**The technical version.** There are levels in between: wait until the follower has *received*
-the change, until it is on the follower's *disk*, or until it is *applied* and visible to reads.
-MySQL's **semi-synchronous** replication waits for "received" from one replica. Part 2 goes
-through the levels and what each one protects.
+**The technical version.** "The follower has the change" can mean several things: it has
+*received* the change, the change is on the follower's *disk*, or the follower has *applied* it so
+its readers can see it. MySQL's **semi-synchronous** replication waits for "received" from one
+replica. Part 2 goes through the levels and what each one protects.
 
 ### Failover
 
@@ -218,10 +305,10 @@ follower to leader, and send the app's writes to it.
 Doing it by hand at night takes a person many minutes; doing it automatically takes seconds to a
 minute.
 
-**Example.** Imagine the Chennai leader's machine dies. A watchdog program notices that the leader
-has not answered for 30 seconds. It compares the followers: A has everything up to line 9,880, B up to
-9,876. It promotes A, because A has more, and points the app's database connections at A. Writes start
-again about 40 seconds after the crash.
+**Example.** Imagine the Chennai leader's machine dies alone. A watchdog program notices that the
+leader has not answered for 30 seconds. It compares the followers: A has everything up to line
+9,880, B up to 9,876. It promotes A, because A has more, and points the app's database connections
+at A. Writes start again about 40 seconds after the crash.
 
 **The technical version.** Automatic failover needs three things done right: deciding the leader
 is really dead (not only slow or cut off), choosing the follower with the most data, and making
@@ -238,8 +325,8 @@ manager for PostgreSQL, do the rest.
   data, even a moment after you saved something yourself.
 - **Asynchronous**: the leader says "saved" without waiting, so commits are fast, and a leader crash
   loses the changes the followers had not received yet.
-- **Synchronous**: the leader waits until a follower confirms, so no saved change is lost, and
-  every commit waits a round trip to that follower.
+- **Synchronous**: the leader waits until a follower confirms, so no saved change is lost, as long
+  as that follower survives; every commit waits a round trip to it.
 - **Failover** promotes a follower when the leader dies. The dangerous part is not copying data;
   it is making sure there is exactly one leader afterwards.
 :::
@@ -251,30 +338,27 @@ promoted, and the order is not there. Nobody made a mistake: the database did ex
 configured to do. So what, exactly, did "saved" promise, and could you have had a stronger promise
 without making every order 80 ms slower?
 
-That question has three parts, and Part 2 takes them in order.
+Part 2 answers that in the order the questions come up.
 
-- **What travels, and how a follower keeps up.** The log can carry SQL statements, raw disk
-  changes or row changes. Each choice decides what can go wrong, and what a follower must do after
-  a disconnect.
-- **When to say "saved".** There are five useful moments to reply, from "on the leader's disk" to
-  "visible on a follower". Each one protects against a different failure and costs a different
-  wait.
-- **What readers and failovers see.** Lag turns into stale reads, reads that go back in time, and
-  lost writes after failover. Failover itself can create two leaders.
+- **What travels, and how a follower keeps up.** What a log line actually contains, how a new
+  follower starts, and what happens when it is offline for a while.
+- **When to say "saved".** Scenario 5 had two choices; a real database has five moments it can
+  reply at, and each protects against a different failure.
+- **What readers and failovers see.** Where lag comes from, the three fixes for stale reads, and
+  how failover can create two leaders.
 
-Then we look past the single leader: several leaders, no leader, and the rule that makes leaderless
-reads correct.
+Then we look past the single leader: several leaders, no leader, and the rule that makes
+leaderless reads correct.
 
 ## The obvious fix, and why it breaks
 
 Two fixes come to mind before replication.
 
 **Copy the database every night.** A backup is a copy, so why not keep a fresh one on a second
-machine? Because it is fresh once a day. If the disk dies at 6 PM, the nightly copy is missing 18
-hours of orders. Copying more often does not fix it either: copying a database's files while it is
-writing gives you files from different moments, which may not even open. Backups are still needed,
-for a different reason that comes up in the gotchas: they keep the past, while replicas keep the
-present.
+machine? Because it is fresh once a day. If the disk dies at 6 PM and the copy was made at
+midnight, the copy is missing 18 hours of orders. Copying more often does not fix it either:
+copying a database's files while it is writing gives you files from different moments, which may
+not even open.
 
 **Let the app write to two databases.** Every time the app saves a change, it sends it to database
 A and then to database B. This looks like replication without any database feature. It breaks the
@@ -296,67 +380,77 @@ so A ends with Delhi and B with Mumbai. Each database applied the changes in the
 them. Replication avoids both problems with the idea from Part 1: one place decides the order (the
 leader's log), and everyone else replays that one order.
 
-### Its neighbours: backup, sharding and caching
-
-Four ideas get mixed up because each "puts data on more machines". The difference is what each
-copy holds and why.
-
-| | What each machine holds | Kept up to date? | Main reason |
-|---|---|---|---|
-| Replication | all of the data | yes, continuously | survive a machine failure; share reads |
-| Backup | all of the data, as of a past moment | no, by design | undo mistakes; recover after disasters |
-| Sharding | a slice of the data | not needed: each slice lives in one place | more writes and more data than one machine can hold |
-| Caching | the most-read part, possibly old | loosely, with expiry | answer common reads faster |
-
-The row to notice is sharding: it splits the data so each machine owns a part, which is how you
-get *more write capacity*. Replication never adds write capacity, because every follower must
-apply every write the leader takes. Real systems combine them: each shard has its own leader and
-followers (partitioning and sharding, coming soon).
-
 ## How it works, piece by piece
 
-### What travels: statements, disk changes or row changes
+### What travels: three ways to write a log line
 
-A log line could describe a change in three ways, and databases have used all three.
+Picture sending a colleague the changes you made to a shared spreadsheet, so their copy matches
+yours. You could send them the **formula** you typed ("cell C2 = today's date"), the **new value**
+of each cell you changed ("C2 is now 7 Dec"), or a **photocopy** of the changed page. A database's
+log line can describe a change in the same three ways, and databases have used all three.
+
+| Spreadsheet | Log format | What the follower does |
+|---|---|---|
+| Send the formula | **Statements**: the SQL the leader ran | runs the same SQL again |
+| Send the new cell values | **Row changes** (logical replication) | writes the same values into the same rows |
+| Send a photocopy of the page | **Disk changes** (physical replication) | writes the same bytes into the same places on disk |
+
+We take them from the one you know best, SQL, to the least familiar, bytes on disk.
 
 **Statements.** The leader sends the SQL it ran, such as
 `UPDATE customers SET address = 'Mumbai' WHERE id = 42`, and the follower runs the same
 statement. It is compact. It is also fragile: any statement whose result is not fixed gives a
-different answer on each machine. `UPDATE orders SET placed_at = now()` runs a little later on the
-follower, so the times differ. In MySQL, `DELETE ... LIMIT 10` without an `ORDER BY` can delete a
-different 10 rows. A random number differs everywhere. MySQL used this format by default long ago and moved
-to row changes; it is now a historical choice you will rarely meet.
+different answer on each machine. `now()` returns the time on the machine that runs it, so the
+follower records a later time. In MySQL, `DELETE ... LIMIT 10` without an `ORDER BY` can delete a
+different 10 rows. A random number differs everywhere. MySQL used this format by default long ago
+and moved to row changes; you will rarely meet it now.
+
+**Row changes (logical replication).** The leader sends what happened to each row: "in table
+`customers`, the row with id 42 now has address Mumbai". Any `now()` was already turned into a
+fixed time on the leader, so the follower gets exactly the same value. Row changes can be filtered
+to some tables, sent to a different database version, or sent to something that is not a database
+at all, such as a search index or Kafka (a log of messages that other services read). MySQL's
+binary log uses row format by default, and PostgreSQL offers **logical replication** with
+*publications* (what the leader shares) and *subscriptions* (what a follower takes). The same
+row-change stream is what **change data capture** (CDC) tools read to turn database changes into
+events for other systems.
 
 **Disk changes (physical replication).** A database stores each table on disk in fixed-size
 blocks called **pages**, 8 KB each in PostgreSQL. The leader sends its write-ahead log as it is:
 "in data file 16384, page 7, at byte 312, write these bytes". The follower makes the same byte
 changes to the same pages. Nothing is interpreted, so nothing can come out differently, and
 everything is copied: every table, every index, and the database's own internal tables that
-describe them. PostgreSQL's built-in streaming replication works this way.
-The cost is that the follower must be the same database version on the same kind of machine, and
-it must copy everything: you cannot replicate one table, or replicate from PostgreSQL 16 to 17.
+describe them. PostgreSQL's built-in streaming replication works this way. The cost is that the
+follower must run the same major version of the database on the same kind of machine, and it must
+copy everything: you cannot replicate one table, or replicate from PostgreSQL 16 to 17.
 
-**Row changes (logical replication).** The leader sends what happened to each row: "in table
-`customers`, the row with id 42 now has address Mumbai". `now()` was already turned into a fixed
-time on the leader, so the follower gets exactly the same value. Row changes can be filtered to
-some tables, sent to a different database version, or sent to something that is not a database at
-all, such as a search index or Kafka (a log of messages other services read). MySQL's binary log uses row format by default, and
-PostgreSQL offers **logical replication** with *publications* and *subscriptions* alongside its
-physical replication. The same row-change stream is what **change data capture** (CDC) tools read to turn database
-changes into events for other systems.
+Here is the same change in all three formats. The leader runs
+`UPDATE orders SET placed_at = now() WHERE id = 7` at 10:00:00.120, and the follower handles the
+line 40 ms later.
+
+| Format | What the log line holds | `placed_at` on the follower |
+|---|---|---|
+| Statement | the SQL text, with `now()` in it | 10:00:00.160: wrong by 40 ms |
+| Row change | table `orders`, row 7, `placed_at` = 10:00:00.120 | 10:00:00.120: correct |
+| Disk change | file, page and byte position, and the new bytes | 10:00:00.120: correct, byte for byte |
 
 In practice I'd start with whatever the database does by default (physical in PostgreSQL, rows in
 MySQL), and reach for logical replication when the copy must differ from the original: a few
 tables, a newer version during an upgrade, or a different system.
 
-### Keeping up: positions, slots and starting from a copy
+To remember: statements repeat the work and can get a different answer, row changes copy the
+answer, and disk changes copy the bytes.
 
-A new follower cannot start by replaying the log from line 1, because the leader threw away old
-log lines long ago, once they were safely in the tables. So a follower starts in two steps.
+### Keeping up: starting a follower, and when it falls off
+
+Back to the office. A new copy clerk cannot start by copying from line 1 of the head clerk's
+ledger, because old sheets are thrown away once their sales are filed. So the new clerk photocopies
+the current book, notes the last line number on the photocopy, and then copies every new line
+from that number on. A database does the same.
 
 1. **Take a copy of the leader's data files**, while the leader keeps running. PostgreSQL's
-   `pg_basebackup` does this. The copy is taken over some minutes, so its files come from
-   different moments, which is fine because of step 2.
+   `pg_basebackup` does this. The copy takes some minutes, so its files come from different
+   moments, which is fine because of step 2.
 2. **Replay the log from the position where the copy started.** The tool notes the log position at
    the start of the copy. The follower replays everything from that position onwards, which fixes
    any file that was copied mid-change and then catches up to the present.
@@ -364,21 +458,45 @@ log lines long ago, once they were safely in the tables. So a follower starts in
 From then on, the follower keeps a connection open to the leader and receives log lines as they
 are written, which is called **streaming**. If the connection drops, the follower reconnects and
 says "send me everything after position X". This works only if the leader still has the log lines
-after X. That is the follower's weak point: a follower that is offline for long enough finds the
-lines it needs already deleted, and must be rebuilt from step 1.
+after X.
+
+That is the follower's weak point, so let us put numbers on it. Say the leader writes 10 MB of log
+a minute and keeps about the last 1 GB, which is 1,000 MB, for its own crash recovery. (Both
+numbers are illustrative. The real amount depends on settings such as `max_wal_size`; PostgreSQL's
+`wal_keep_size`, which keeps extra log for followers, is 0 by default.) 1,000 MB ÷ 10 MB a minute =
+100 minutes of log.
+
+| Follower B is offline for | Log it needs when it returns | Still on the leader? | Result |
+|---|---|---|---|
+| 30 minutes | 30 × 10 = 300 MB | yes: 300 is less than 1,000 | catches up in a few seconds |
+| 3 hours, which is 3 × 60 = 180 minutes | 180 × 10 = 1,800 MB | no: 1,800 − 1,000 = 800 MB are already gone | must be rebuilt from step 1 |
 
 PostgreSQL's answer is a **replication slot**: a bookmark on the leader that records how far one
 follower has got, and stops the leader from deleting any log line that follower has not received.
-No follower ever finds its lines gone. The flip side, which belongs on every team's checklist, is
-that a follower that disappears for good leaves its slot behind, and the leader then keeps *every* log
-line forever, until its disk is full and it stops accepting writes. PostgreSQL 13 added
-`max_slot_wal_keep_size` to cap how much log a slot may hold; the default, `-1`, means no cap.
+With a slot, the 3-hour row ends well: the leader keeps the 1,800 MB, and B catches up.
+
+The flip side belongs on every team's checklist. A follower that disappears for good leaves its
+slot behind, and the leader then keeps every log line for it. At 10 MB a minute that is
+10 × 60 × 24 = 14,400 MB, about 14 GB, more every day, until the leader's disk is full and it stops
+accepting writes. PostgreSQL 13 added `max_slot_wal_keep_size` to cap how much log a slot may hold;
+past the cap, that follower is given up and must be rebuilt. The default, `-1`, means no cap.
+
+| Follower gone for good, 10 MB of log a minute | No cap (default `-1`) | `max_slot_wal_keep_size = 50GB` |
+|---|---|---|
+| Log kept for it after 1 day | 14,400 MB | 14,400 MB |
+| After 5 days | 5 × 14,400 = 72,000 MB, still growing | stops at 50 GB, which is 50,000 MB; the slot is given up |
+| The leader's disk | fills, and writes stop | safe |
+
+To remember: a slot means "never delete what this follower still needs", which is a promise that
+needs a cap.
 
 ### When to say "saved": the levels of waiting
 
-Part 1 described two choices, wait or don't wait. In practice there are several points along the
-follower's path at which the leader can reply, and they protect against different failures. Let
-us walk through one synchronous commit to see the path.
+Scenario 5 had two choices: stamp "noted" at once, or wait for the copy clerk. In the office there
+are more moments the head clerk could wait for. The far clerk has *heard* the line on the phone; has
+*jotted it down* on a pad that will not get lost; has *copied it into the book* that customers
+check. Each is safer than
+the one before, and later. A database has the same moments. Step through one synchronous commit:
 
 <StepThrough
   title="A synchronous commit"
@@ -409,35 +527,59 @@ to safest, for a commit to a leader with one synchronous follower.
 | `on` | the change is on the follower's disk | yes | no |
 | `remote_apply` | the follower has applied it | yes | yes |
 
-The thing to notice is the last column. Only `remote_apply` means a read from that follower,
-right after the commit, sees the change; `on`, which sounds like "fully synchronous", guarantees the
-change is safe on the follower's disk but not yet visible there. If no synchronous followers are
-named, `remote_write`, `on` and `remote_apply` all wait only for the leader's own disk: that is
-the default, asynchronous setup.
+:::caution[One thing beginners often confuse: `on` does not mean "visible"]
+`on` sounds like "fully synchronous", and it does guarantee the change is safe on the follower's
+disk. It does not guarantee the follower has applied it, so a read from that follower right after
+the commit can still show the old value. Only `remote_apply` means the change is visible there.
+And if no synchronous followers are named, `remote_write`, `on` and `remote_apply` all wait only
+for the leader's own disk: that is the default, asynchronous setup.
+:::
 
-We ran all of this on a real PostgreSQL 16 leader and follower on one laptop (the script is in
-`examples/replication/sql/`). For each test, the script commits a row on the leader and
-immediately reads it from the follower, 1,000 times.
+The settings are two lines on the leader. These are the ones our test script uses, decoded:
 
-- **Asynchronous (the default):** commits averaged 0.33 ms, and 988 of the 1,000 reads did not
-  find the row yet. A fresh row was missing from the follower almost every time, even with zero
-  network distance, because the read starts the instant the commit returns, while the follower is
-  still receiving and replaying the line.
-- **`remote_apply`:** commits averaged 0.98 ms, about three times longer, and 0 of 1,000 reads
-  missed.
-- **`remote_apply` with a slow follower:** we told the follower to apply each change 200 ms late
-  (a setting named `recovery_min_apply_delay`, used here as a stand-in for a far or overloaded
-  follower). Every commit then took about 202 ms. <mark>A synchronous leader is exactly as fast as
-  the follower it waits for.</mark>
+```sql title="part of examples/replication/sql/demo.sh"
+ALTER SYSTEM SET synchronous_standby_names = 'follower1';
+ALTER SYSTEM SET synchronous_commit = 'remote_apply';
+SELECT pg_reload_conf();
+```
 
-**Which followers to wait for.** `synchronous_standby_names` lists the followers whose reply
-counts. `FIRST 1 (a, b)` waits for `a`, and switches to `b` only if `a` disconnects. `ANY 1 (a, b)`
-waits for whichever answers first, which is usually the closest one. The second form is a small
-**quorum**, a minimum number of answers that must arrive (more on quorums at the end of Part 2):
-with `ANY 1` and two followers, the commit is safe once *some* follower has it, and one
-slow or dead follower does not slow anything down. Waiting for one nearby follower (same city,
-another building) is the common compromise: about a millisecond per commit, and no saved write
-lost if the leader's building survives.
+| Line | What it means |
+|---|---|
+| `synchronous_standby_names = 'follower1'` | the follower whose reply a commit waits for; empty (the default) means none, so replication is asynchronous |
+| `synchronous_commit = 'remote_apply'` | wait until that follower has applied the change, so reads there see it |
+| `pg_reload_conf()` | apply both settings now, without restarting the database |
+
+We ran the same test under both settings on a real PostgreSQL 16 leader and follower on one
+laptop: commit a row on the leader, read it from the follower at once, 1,000 times.
+
+| Same 1,000 commits, each read at once on the follower | Asynchronous (default) | `remote_apply` |
+|---|---|---|
+| Average commit time | 0.33 ms | 0.98 ms |
+| Reads that did not find the row yet | 988 of 1,000 | 0 of 1,000 |
+
+What to notice: even with zero network distance, the asynchronous follower almost never had the
+row yet, because the read starts the instant the commit returns, while the follower is still
+receiving and replaying the line. Then we told the follower to apply each change 200 ms late (a
+setting named `recovery_min_apply_delay`, used here as a stand-in for a far or overloaded
+follower), and every `remote_apply` commit took about 202 ms. <mark>A synchronous leader is
+exactly as fast as the follower it waits for.</mark>
+
+**Which followers to wait for.** `synchronous_standby_names` can list several followers in two
+forms. `FIRST 1 (a, b)` waits for `a` while `a` is connected, and switches to `b` only if `a`
+disconnects. `ANY 1 (a, b)` waits for whichever of them answers first. Run the shop's two
+followers through both forms, in three situations:
+
+| Commit wait, followers A (2 ms round trip) and B (80 ms) | `FIRST 1 (a, b)` | `ANY 1 (a, b)` |
+|---|---|---|
+| Both healthy | 2 ms: A answers | 2 ms: A answers first |
+| A disconnected | 80 ms: switches to B | 80 ms: B is the only one left |
+| A connected but slow, replying 100 ms late | 2 + 100 = 102 ms: still waits for A | 80 ms: B answers first |
+
+The `ANY` form is a small **quorum**: a minimum number of answers that must arrive, from any of the
+listed followers (more on quorums at the end of Part 2). Remember scenario 5, though: waiting for A
+protects against the leader's machine dying, not against the whole building. Waiting for one
+nearby follower in another building of the same city is the common compromise: about a millisecond
+per commit, and no saved write lost unless both buildings fail.
 
 **What happens when the follower you wait for is gone.** We stopped the follower and committed a
 row. The commit waited, and waited: PostgreSQL waits for a synchronous follower forever, because
@@ -459,29 +601,63 @@ accepting a window without the guarantee.
 until at least one replica confirms it has *received* the change (not applied it); if no replica
 answers within `rpl_semi_sync_source_timeout`, 10,000 ms by default (10 seconds), the leader falls
 back to asynchronous and carries on, and returns to waiting once a replica catches up (MySQL 8.4,
-as of November 2026). Writes never stall for more than 10 seconds, and during the fallback your
-"safe" setup is quietly asynchronous.
+as of November 2026). Same failure, two databases:
 
-### Replication lag: where it comes from and what readers see
+| The only follower you wait for dies | PostgreSQL, synchronous | MySQL, semi-synchronous |
+|---|---|---|
+| Commits in the first 10 seconds | wait | wait |
+| Commits after 10 seconds | still wait, until someone acts | go through without waiting: asynchronous |
+| What you lose | availability: writes stop | safety: "saved" is quietly back to leader-only |
 
-A follower falls behind for three reasons, and only the first is the network.
+To remember: "synchronous" says nothing until you know which follower it waits for, what moment
+it waits for, and what happens when that follower is gone.
 
-1. **Travel time.** The change must reach the follower: under 1 ms in one data centre, tens of
-   milliseconds between cities. At 100 writes a second, every 10 ms of travel is one more change
-   behind (100 × 0.01 = 1).
-2. **Apply speed.** The follower must redo every write the leader did. A leader with many CPU cores
-   runs many writes at the same time. If the follower replays them one after another, it can fall
-   further behind every second until the busy period ends. MySQL can replay with several workers
-   at once (`replica_parallel_workers`, 4 by default in 8.4); PostgreSQL replays a physical log
-   with a single worker.
-3. **Paused replay.** A long query on a PostgreSQL follower can block replay. Suppose a report reads
-   a table for 5 minutes, and meanwhile the leader cleans away old versions of rows that the
-   report is still reading. The follower must either pause replay until the report finishes, or cancel the report.
-   It pauses for up to `max_standby_streaming_delay`, 30 seconds by default, and then cancels the
-   query with "canceling statement due to conflict with recovery". So a follower that serves long
-   reports can be 30 seconds behind by design.
+### Replication lag: where it comes from
 
-Whatever the cause, readers on a follower see the past. Part 1 showed the most common symptom:
+In the office, a copy clerk falls behind for three reasons: the phone call takes time, the clerk
+writes slower than the head clerk, or the clerk stops copying to help a customer with a long
+question. A follower falls behind for the same three, and only the first is the network.
+
+| Cause | In the office | In the database |
+|---|---|---|
+| Travel time | the phone call takes time | the change must cross the network |
+| Apply speed | the copy clerk writes slower | the follower redoes every write, possibly with less parallel work |
+| Paused replay | the clerk stops to help a customer | a long query on the follower blocks replay |
+
+**Travel time.** Under 1 ms in one data centre, tens of milliseconds between cities. At 100 writes
+a second, every 10 ms of travel is one more change behind: 10 ms is 0.01 s, and 100 × 0.01 = 1.
+So B's 40 ms of travel is 4 changes, its steady 4 lines from scenario 2.
+
+**Apply speed.** A leader with many CPU cores runs many writes at the same time, but the follower
+must redo all of them. If it replays them one after another, it can fall further behind every
+second until the busy period ends. MySQL can replay with several workers at once
+(`replica_parallel_workers`, 4 by default in 8.4); PostgreSQL replays a physical log with a single
+worker. Here is an illustrative sale, with a follower that can apply 250 writes a second:
+
+| Period | Leader writes | Follower applies | Lag changes by | Lag at the end |
+|---|---|---|---|---|
+| 10-minute sale | 300 a second | 250 a second | grows by 300 − 250 = 50 a second | 10 minutes is 600 s, and 50 × 600 = 30,000 writes |
+| After the sale | 100 a second | 250 a second | shrinks by 250 − 100 = 150 a second | 0 after 30,000 ÷ 150 = 200 s, which is 3 minutes 20 s |
+
+What to notice: the network never changed, yet for over 13 minutes (10 of the sale plus 3 and a bit
+after it) readers on that follower saw old data, and the gap kept growing for the first 10.
+
+**Paused replay.** A long query on a PostgreSQL follower can block replay. PostgreSQL keeps the old version of a row
+for a while after an update, so queries that started earlier can still read it, and a cleanup job
+removes it later. Suppose a report reads a table for 5 minutes, and meanwhile the leader's cleanup
+removes old versions that the report is still reading; the removal reaches the follower through
+the log. The follower must either pause replay until the report finishes, or cancel the
+report. It pauses for up to `max_standby_streaming_delay`, 30 seconds by default, and then cancels
+the query with "canceling statement due to conflict with recovery". In those 30 seconds the shop
+writes 100 × 30 = 3,000 changes, so a follower that serves long reports can be 3,000 changes, or 30
+seconds, behind by design.
+
+To remember: lag is travel plus the follower's own work, so a follower next door can still be
+minutes behind.
+
+### What readers see, and three fixes
+
+Whatever the cause, readers on a follower see the past. Scenario 3 showed the most common symptom:
 you save something and then do not see it.
 
 <Figure caption="The customer saves Mumbai at 0 ms. Their page reloads at 5 ms and reads from follower B, which will not receive entry 2001 until 40 ms, so it shows Pune. A read at 45 ms shows Mumbai.">
@@ -493,29 +669,52 @@ consistency. After you change something, *your* later reads see the change. Othe
 see Pune for another 40 ms, which nobody will notice; the person who made the change notices
 immediately.
 
-A second symptom is subtler. The customer reloads twice. The first reload goes to follower A,
-which has the change: Mumbai. The second goes to follower B: Pune. The data went back in time. The
-guarantee that rules this out is **monotonic reads**: once you have seen a value, you never see an
-older one.
+A second symptom is subtler. The customer reloads twice, at 2 ms and at 4 ms. The first reload
+goes to follower A, which has line 2001: Mumbai. The second goes to follower B, which does not:
+Pune. The data went back in time. The guarantee that rules this out is **monotonic reads**: once
+you have seen a value, you never see an older one.
 
-There are three standard fixes, from crudest to most precise.
+There are three standard fixes. All three at a glance first, then one by one, from the crudest to
+the most precise.
 
-- **Read from the leader for a short time after a write.** After a customer changes something, send
-  their reads to the leader for the next few seconds, longer than the lag usually is. It is
-  quick to build and wrong whenever lag is unusually high, which is when it matters.
-- **Stick each user to one follower.** Choose the follower from the user's ID (for example, even
-  IDs to A and odd IDs to B), so their reads always go to the same one. Reads can still be old, but never older than the last one, which
-  gives monotonic reads (until that follower fails).
-- **Remember the log position.** After a write, the leader tells the app the position of that
-  write (in PostgreSQL, `pg_current_wal_lsn()` after the commit). The app keeps it, for example in
-  the user's session. A read goes to a follower only if that follower has replayed past that
-  position (`pg_last_wal_replay_lsn()`); otherwise it waits briefly or goes to the leader. This is
-  exact, and the runnable example below does it. PostgreSQL 19 adds a `WAIT FOR LSN` command so a
-  follower can do the waiting itself (as of November 2026, see its development docs).
+| Fix | The rule | Gives |
+|---|---|---|
+| Leader after a write | for a few seconds after you write, your reads go to the leader | read-your-writes, usually |
+| Sticky follower | each user always reads from the same follower | monotonic reads |
+| Log position | read from a follower only if it has reached your last write's position | read-your-writes, always |
 
-Routing reads to followers safely is the subject of its own page,
-read replicas (coming soon). Here, the point is the mechanism: every one of these
-fixes works because positions in the log are comparable numbers.
+**Read from the leader for a short time after a write.** After a customer changes something, send
+their reads to the leader for the next few seconds, longer than the lag usually is. It is quick to
+build and wrong whenever lag is unusually high, which is when it matters.
+
+**Stick each user to one follower.** Choose the follower from the user's ID (for example, even IDs
+to A and odd IDs to B), so their reads always go to the same one. Reads can still be old, but
+never older than the last one, which gives monotonic reads, until that follower fails.
+
+**Remember the log position.** After a write, the leader tells the app the position of that write
+(in PostgreSQL, `pg_current_wal_lsn()` after the commit). The app keeps it, for example in the
+user's session. A read goes to a follower only if that follower has replayed past that position
+(`pg_last_wal_replay_lsn()`); otherwise it waits briefly or goes to the leader. This is exact, and
+the runnable example in "Build it yourself" does it. PostgreSQL 19 adds a `WAIT FOR LSN` command
+so a follower can do the waiting itself (as of November 2026, see its development docs).
+
+Here is the same customer through all three fixes. Customer 43 (an odd ID, so the sticky rule
+gives B) saves Mumbai as line 2001. In the bad case, a report has paused B's replay, and B is 30
+seconds behind.
+
+| Read of their own address | Leader for 5 s after a write | Sticky follower (B) | Log position |
+|---|---|---|---|
+| At 5 ms, B 40 ms behind | leader: Mumbai | B: **Pune** | B has not reached 2001, so the leader: Mumbai |
+| At 10 s, B 30 s behind | the 5 s are over, B: **Pune** | B: **Pune** | B has not reached 2001, so the leader: Mumbai |
+| At 10 s, B caught up | B: Mumbai | B: Mumbai | B has reached 2001: Mumbai |
+
+What to notice: only the log position never shows Pune, because it checks the follower's real
+progress instead of guessing from the clock. The sticky follower's job is different: it can be
+old, but it never goes back in time.
+
+One line to remember each: leader-after-write guesses the lag, sticky follower keeps one timeline,
+and the log position checks it. Routing reads to followers safely has its own page, read replicas
+(coming soon); every one of these fixes works because positions in the log are comparable numbers.
 
 Now watch the whole thing move. The sim below has the shop's leader and its two followers.
 
@@ -529,25 +728,60 @@ follower, and a 5-second pause on one follower stops every commit for 5 seconds.
 
 ### Failover: the dangerous part
 
-Copying the log is the well-understood, well-tested part of replication. Most replication outages happen
-during failover, because failover must make three decisions with incomplete information.
+In the office, the head clerk stops answering the phone. Before anyone makes a copy clerk the new
+head, three questions need answers. Is the head clerk really gone, or only on a long call? Which
+copy is most complete? And if the head clerk comes back, how do we stop them writing sales into
+the old book? Copying the log is the well-understood, well-tested part of replication. Most
+replication outages happen during failover, because failover must answer these three questions
+with incomplete information.
 
-**1. Is the leader dead?** The watchdog can only see that the leader has stopped answering. A
-dead machine, a machine too busy to answer, and a machine on the far side of a broken network
-switch all look the same. So the watchdog waits a timeout before acting. Patroni gives the leader a **lease**: permission
-to lead that runs out unless the leader renews it every few seconds. Its default `ttl`, how long
-the lease lasts without a renewal, is 30 seconds. A shorter timeout
-means faster failover and more false alarms; every false alarm is a failover you did not need, with
-all its risks.
+Patroni, the failover manager for PostgreSQL met in Part 1, answers them with a handful of
+settings. Here are the ones that matter, with their defaults (Patroni docs, as of December 2026):
 
-**2. Which follower?** The one with the highest log position, because it has lost the least.
-With asynchronous replication, even that one may be missing saved writes. Patroni refuses to
-promote a follower that was more than `maximum_lag_on_failover` behind at its last check, 1 MB of
-log by default, and prefers no leader to one that has lost too much. With synchronous replication,
-the tool promotes only a follower it knows was synchronous, which has every saved write.
+| Setting | Default | What it decides |
+|---|---|---|
+| `ttl` | 30 s | how long the leader's **lease** (below) lasts without a renewal: after this, failover starts |
+| `loop_wait` | 10 s | how often Patroni wakes up to check, and the leader renews its lease |
+| `retry_timeout` | 10 s | how long Patroni keeps retrying a failed call before giving up |
+| `maximum_lag_on_failover` | 1,048,576 bytes (1 MB) | how far behind a follower may be and still be promoted |
+| `synchronous_mode` | off | when on, only a follower known to be synchronous may be promoted |
+
+**1. Is the leader dead?** The watchdog can only see that the leader has stopped answering. A dead
+machine, a machine too busy to answer, and a machine on the far side of a broken network switch
+all look the same. So Patroni gives the leader a **lease**: permission to lead that runs out unless
+the leader renews it in time. The leader renews it every `loop_wait`; if `ttl` passes without a
+renewal, the followers may take over. The three timing settings must fit together: Patroni's docs
+ask for `loop_wait` + 2 × `retry_timeout` to be at most `ttl`, and with the defaults that is
+10 + 2 × 10 = 30 s, exactly the 30 s `ttl`. So a shorter `ttl` means shrinking the other two as
+well. Run the same two events through a short and a long `ttl` (the times are rough, for
+illustration):
+
+| Event | `ttl` = 10 s | `ttl` = 30 s (default) |
+|---|---|---|
+| A 15-second network blip; the leader is fine | a failover you did not need, with all its risks | nothing happens |
+| The leader's machine really dies | writes back after roughly 10 s plus promotion time | writes back after roughly 30 s plus promotion time |
+
+What to notice: a shorter timeout buys faster recovery from real crashes and pays with false
+alarms. Each false alarm is a failover, and failover is the risky part.
+
+**2. Which follower?** The one with the highest log position, because it has lost the least. With
+asynchronous replication, even that one may be missing saved writes. With the default
+`maximum_lag_on_failover` of 1 MB, a follower that was more than 1 MB of log behind at its last
+check is not promoted: Patroni prefers no leader to one that has lost too much. With
+`synchronous_mode` on, Patroni promotes only a follower it knows was synchronous, which has every
+saved write.
 
 **3. Can the old leader still accept writes?** This is the one that hurts. Picture the network
-breaking between the old leader and everything else.
+breaking between the old leader and everything else. Here is what happens if nothing stops the old
+leader:
+
+| Time | Old leader (Chennai) | Follower A, promoted | The app |
+|---|---|---|---|
+| 0 s | leader at line 1043 | has up to 1043 | writes to the old leader |
+| 0 s | the network cut: the watchdog can no longer reach it | | servers on its side can still reach it |
+| 30 s | still thinks it is the leader | promoted: now a leader at 1043 | some servers write to each |
+| 31 s | writes order X as line 1044 | writes order Y as line 1044 | both told "saved" |
+| network heals | history: …1043, X | history: …1043, Y | which one is right? |
 
 <Figure caption="After a network cut, the failover tool cannot reach the old leader and promotes follower A. The old leader is still running, and app servers that can reach it keep writing to it. Both leaders now write entry 1044, with different orders: two histories that cannot be merged automatically.">
   <SplitBrain />
@@ -558,22 +792,23 @@ different changes, so when the network heals, neither can follow the other. Some
 the two histories by hand and decide what each conflicting change should become. The fix is to
 **fence** the old leader before promoting the new one: make sure it cannot accept writes, by
 cutting its power through a management interface, removing its network access, or having it stop
-itself when it loses contact with the majority. Patroni does the last. It keeps the lease in a small
-separate database whose only job is to agree on who leads (etcd, Consul or ZooKeeper), and a
-leader that cannot renew its lease there in time demotes itself, so by the time a follower is promoted, the old leader has already stopped writing.
+itself when it loses contact with the majority. Patroni does the last. It keeps the lease in a
+small separate database whose only job is to agree on who leads (etcd, Consul or ZooKeeper), and a
+leader that cannot renew its lease there in time demotes itself, so by the time a follower is
+promoted, the old leader has already stopped writing.
 
 The best-known public example is from 2018 and is kept here as history. On 21 October 2018,
-maintenance work broke the network link between a network hub and GitHub's main US East data centre for
-43 seconds. GitHub's failover tool promoted a database leader in US West. Writes made in the East
-during those seconds had not reached the West, and the West had started taking new writes on top
-of its older data. GitHub chose not to fail back automatically, because that would have thrown
-away the West's new writes. The site ran degraded for 24 hours and 11 minutes while the two sets
-of writes were reconciled.
+maintenance work broke the network link between a network hub and GitHub's main US East data
+centre for 43 seconds. GitHub's failover tool promoted a database leader in US West. Writes made in
+the East during those seconds had not reached the West, and the West had started taking new writes
+on top of its older data. GitHub chose not to fail back automatically, because that would have
+thrown away the West's new writes. The site ran degraded for 24 hours and 11 minutes while the two
+sets of writes were reconciled.
 
-A newer example shows that the failover tool itself can be what fails. In November 2020, a
-network switch at Cloudflare started failing in a strange way: it passed some traffic and not
-other traffic. The etcd cluster that Cloudflare's database failover depended on could not keep a
-stable leader, and the failover system promoted new database leaders when the old ones were fine.
+A newer example shows that the failover tool itself can be what fails. In November 2020, a network
+switch at Cloudflare started failing in a strange way: it passed some traffic and not other
+traffic. The etcd cluster that Cloudflare's database failover depended on could not keep a stable
+leader, and the failover system promoted new database leaders when the old ones were fine.
 Rebuilding the demoted followers took hours, and the API and dashboard were impaired for 6 hours
 and 33 minutes. The lesson both teams drew is the same one: automatic failover should be
 conservative, and its decisions should be clear for a person to see and override.
@@ -582,59 +817,90 @@ conservative, and its decisions should be clear for a person to see and override
 With asynchronous replication, every failover loses whatever the promoted follower had not
 received. That is usually a few milliseconds of writes, and it can be minutes if the follower was
 lagging. Know your number before the incident: it is your **recovery point objective** (RPO), the
-amount of recent data you accept losing, covered on the
-backups and disaster recovery page (coming soon).
+amount of recent data you accept losing, covered on the backups and disaster recovery page (coming
+soon).
 :::
+
+To remember: failover is detect, choose, fence, and skipping the fence is how you get two leaders.
 
 ### Beyond one leader: several leaders, or none
 
 Single-leader replication has one limit nothing can tune away: every write, from every part of the
-world, goes to one machine. A customer in Frankfurt whose database leader is in Chennai waits for a
-round trip of well over 100 ms on every save. Two other designs remove the single leader, and each
-pays for it in a different way.
+world, goes to one machine. A customer in Frankfurt whose database leader is in Chennai waits a
+round trip of well over 100 ms on every save. Two other designs remove the single leader. Here are
+all three side by side first:
 
-**Several leaders (multi-leader).** Each region has its own leader, takes writes locally, and
-replicates them to the other regions asynchronously. Writes are fast everywhere, and a region can
-keep working when it is cut off from the others. The price is **write conflicts**: two regions can
-change the same row at the same moment, before either has heard of the other's change. Customer
-42 changes the address to Mumbai in the Chennai region while a support agent in Frankfurt changes
-it to Delhi. Each region accepts its own write; when they exchange changes, someone must decide.
+| Design | Who accepts writes | How copies get changes | What it pays |
+|---|---|---|---|
+| Single leader | one machine | from the leader's log | far writers wait; failover is risky |
+| Several leaders (multi-leader) | one leader per region | each leader sends its changes to the others | **write conflicts** |
+| No leader (leaderless) | any copy | the client writes to several copies at once | conflicts, and reads must ask several copies |
 
-The common rule is **last writer wins** (LWW): each write carries a timestamp, and the later one
-replaces the earlier everywhere. It always ends with every region agreeing, and it silently throws
-the other write away. If the two clocks disagree by 50 ms, the write that really came second can
-lose. Amazon DynamoDB global tables, in their default mode, resolve conflicting writes to the same
-item (DynamoDB's word for a row) this way, by an internal timestamp (as of November 2026); they also offer a strongly
-consistent multi-Region mode that refuses a conflicting write instead. Other systems keep both
-versions and let the app merge them, or use data types designed to merge without conflicts. In
-practice, I'd avoid multi-leader for anything where a lost update matters, or route each record's
-writes to one "home" region so conflicts cannot happen.
+You know the first. We take the other two in that order.
 
-**No leader (leaderless).** Every copy accepts writes, and the client (or a coordinator acting for
-it) sends each write to several copies and each read to several copies. Apache Cassandra and
-ScyllaDB work this way. The key idea is a **quorum**: a minimum number of copies that must answer
-before an operation counts.
+**Several leaders.** Each region has its own leader, takes writes locally, and replicates them to
+the other regions asynchronously. Writes are fast everywhere, and a region can keep working when it
+is cut off from the others. The price is **write conflicts**: two regions can change the same row
+at the same moment, before either has heard of the other's change. Customer 42 changes the address
+to Mumbai in the Chennai region while a support agent in Frankfurt changes it to Delhi. Each region
+accepts its own write; when they exchange changes, someone must decide.
 
-Here is a worked example with 3 copies of every row. A write must be confirmed by 2 of the 3 copies.
-A read asks 2 of the 3 and takes the newer value it gets back.
+The common rule is **last writer wins** (LWW): each write carries a timestamp from the clock of the
+machine that took it, and the later one replaces the earlier everywhere. It always ends with every
+region agreeing, and it silently throws the other write away. Clocks on different machines are
+never exactly equal, so run the same two writes with the clocks in step, and with Frankfurt's clock
+50 ms behind:
+
+| Mumbai written at 10:00:00.000 in Chennai, Delhi 20 ms later in Frankfurt | Clocks agree | Frankfurt's clock 50 ms behind |
+|---|---|---|
+| Timestamp on Mumbai | 10:00:00.000 | 10:00:00.000 |
+| Timestamp on Delhi | 10:00:00.020 | 10:00:00.020 − 0.050 = 09:59:59.970 |
+| Winner everywhere | Delhi, the real last write | **Mumbai**: the write that really came second is thrown away |
+
+Amazon DynamoDB global tables, in their default mode, resolve conflicting writes to the same item
+(DynamoDB's word for a row) this way, by an internal timestamp (as of November 2026); they also
+offer a strongly consistent multi-Region mode that refuses a conflicting write instead. Other
+systems keep both versions and let the app merge them, or use data types designed to merge without
+conflicts. In practice, I'd avoid multi-leader for anything where a lost update matters, or route
+each record's writes to one "home" region so conflicts cannot happen.
+
+**No leader.** Every copy accepts writes, and the client (or a coordinator acting for it) sends
+each write to several copies and each read to several copies. Apache Cassandra and ScyllaDB work
+this way. Picture three notebooks. You may write a note into some of them and later check some of
+them; the question is how many you must use so that a check always finds the latest note.
+
+The key idea is a **quorum**: a minimum number of copies that must answer before an operation
+counts. Name the numbers: **n** copies of every row, a write counts once **w** copies confirm it,
+and a read asks **r** copies and takes the newest value it gets back. Take n = 3 copies, numbered
+1, 2 and 3. A write reaches copy 1 (if w = 1) or copies 1 and 2 (if w = 2). Now count, for every
+group of copies a read could ask, how many miss the write:
+
+| | r = 1: the read asks {1}, {2} or {3} | r = 2: it asks {1, 2}, {1, 3} or {2, 3} |
+|---|---|---|
+| w = 1: the write is on copy 1 | {2} and {3} miss: 2 of 3 | {2, 3} misses: 1 of 3 |
+| w = 2: the write is on copies 1 and 2 | {3} misses: 1 of 3 | none miss: 0 of 3 |
+
+What to notice: only w = 2 with r = 2 is always safe. The write touched 2 of 3 copies, so only 1
+copy can have missed it, and a read that asks 2 copies cannot land only on that one.
 
 <Figure caption="With 3 copies, writing to 2 and reading from 2 means the two groups always share at least one copy, so every read reaches at least one copy that has the latest write.">
   <Quorum />
 </Figure>
 
-Why must the groups overlap? There are only 3 copies, and the write touched 2 of them, so only 1
-copy can have missed it. A read asks 2 copies, and both cannot be that 1 copy, so at least one of
-them has the write. Written as a rule, with **n** the number of copies, **w** the copies that must
-confirm a write and **r** the copies that must answer a read: if w + r is greater than n, every
-read overlaps every write. Here 2 + 2 = 4, which is greater than 3. Cassandra lets each request
-choose its level: `QUORUM` means a majority, which is 2 when there are 3 copies; `ONE` means any
-single copy, fast and possibly old.
+As a rule: if w + r is greater than n, every read overlaps every write. Check it against the
+table: 1 + 1 = 2, 1 + 2 = 3 and 2 + 1 = 3 are not greater than 3, and each of those cells has a
+miss; 2 + 2 = 4 is greater than 3, and that cell has none. Cassandra lets each request choose its
+level: `QUORUM` means a majority, which is 2 when there are 3 copies; `ONE` means any single copy,
+fast and possibly old.
 
 Leaderless replication has no failover at all, since there is no leader to lose: with 3 copies and
 quorums of 2, one copy can be down and both reads and writes carry on. The price is that the
 overlap rule only says a read *reaches* the newest write; deciding which value is newest still
 relies on timestamps, so concurrent writes are settled by last writer wins, as above. Copies that
 missed a write are repaired in the background, or when a read notices they disagree.
+
+To remember: several leaders trade conflicts for local writes; no leader trades them for never
+failing over, and w + r greater than n is what makes its reads find the latest write.
 
 ## Choosing between them
 
@@ -651,6 +917,10 @@ in another building of the same region for any data where "saved" must hold thro
 far followers on asynchronous replication for disaster recovery and local reads. Reach for several
 leaders or none only when a single region's leader cannot serve your writers, and then design your
 data so conflicts are rare and safe to resolve.
+
+One line to remember each: asynchronous is fast and forgets the last moment; synchronous remembers
+it and pays a round trip; semi-synchronous remembers it until it gives up; several leaders write
+locally and argue later; leaderless never fails over and lets the newest timestamp win.
 
 ## Build it yourself
 
@@ -770,16 +1040,9 @@ At 105 ms the follower is behind, so the position check sends the read to the le
 the change has arrived (it was sent at 100 ms and takes 40 ms), so the follower serves the read.
 
 The numbers on this page from real PostgreSQL come from `examples/replication/sql/demo.sh`, which
-builds a leader and a follower on your laptop with `pg_basebackup`, then runs the five tests. The
-lines that turn on synchronous replication are two settings on the leader:
-
-```sql title="part of examples/replication/sql/demo.sh"
-ALTER SYSTEM SET synchronous_standby_names = 'follower1';
-ALTER SYSTEM SET synchronous_commit = 'remote_apply';
-SELECT pg_reload_conf();
-```
-
-Its last test cuts the follower off, commits 500 orders on the leader, kills the leader without a
+builds a leader and a follower on your laptop with `pg_basebackup`, then runs the five tests,
+switching to synchronous replication with the two settings decoded in "When to say saved". Its
+last test cuts the follower off, commits 500 orders on the leader, kills the leader without a
 clean shutdown and promotes the follower. The new leader is missing all 500: every one of them was
 committed, and reported as saved, on the old leader.
 
@@ -873,6 +1136,25 @@ rebuild or afford to lose a second of (page views, logs, caches), the round trip
 And when not to go multi-leader or leaderless: whenever "the last write silently wins" would be a
 bug in your business, such as stock counts, balances or seat bookings.
 
+### Neighbours: backup, sharding and caching
+
+Now that replication is clear, here are three ideas it gets mixed up with, because each "puts data
+on more machines". The difference is what each copy holds and why.
+
+| | What each machine holds | Kept up to date? | Main reason |
+|---|---|---|---|
+| Replication | all of the data | yes, continuously | survive a machine failure; share reads |
+| Backup | all of the data, as of a past moment | no, by design | undo mistakes; recover after disasters |
+| Sharding | a slice of the data | not needed: each slice lives in one place | more writes and more data than one machine can hold |
+| Caching | the most-read part, possibly old | loosely, with expiry | answer common reads faster |
+
+The row to notice is sharding: it splits the data so each machine owns a part, which is how you
+get *more write capacity*. Real systems combine them: each shard has its own leader and followers
+(partitioning and sharding, coming soon).
+
+One line to tell them apart: a replica keeps the present, a backup keeps the past, a shard keeps a
+part, and a cache keeps the popular part, a little old.
+
 ## Interview corner
 
 Replication comes up in nearly every system design interview, usually as "how do you make the
@@ -960,6 +1242,9 @@ prevents it.
 - Multi-leader and leaderless designs remove the single writer and pay with conflicts, usually
   resolved by last writer wins. Quorums with w + r greater than n make reads reach the latest write.
 
+The sentence to remember: **a replica is always a little behind, and every replication setting
+decides who pays for that gap: the reader, the writer, or the customer whose saved order vanishes.**
+
 ## Where to go next
 
 <NextTopics items={[
@@ -976,11 +1261,12 @@ prevents it.
 **Specs and official docs**
 
 - [PostgreSQL: High Availability, Load Balancing, and Replication](https://www.postgresql.org/docs/current/high-availability.html) (current version, checked November 2026) — log shipping, streaming, hot standby and replay conflicts.
-- [PostgreSQL: Write Ahead Log settings](https://www.postgresql.org/docs/current/runtime-config-wal.html) and [replication settings](https://www.postgresql.org/docs/current/runtime-config-replication.html) (current version, checked November 2026) — `synchronous_commit` levels, `synchronous_standby_names` with `FIRST` and `ANY`, slots and `max_slot_wal_keep_size`.
+- [PostgreSQL: Write Ahead Log settings](https://www.postgresql.org/docs/current/runtime-config-wal.html) and [replication settings](https://www.postgresql.org/docs/current/runtime-config-replication.html) (current version, checked November 2026) — `synchronous_commit` levels, `synchronous_standby_names` with `FIRST` and `ANY`, slots, `wal_keep_size` and `max_slot_wal_keep_size`.
 - [PostgreSQL: pg_stat_replication](https://www.postgresql.org/docs/current/monitoring-stats.html#MONITORING-PG-STAT-REPLICATION-VIEW) (current version, checked November 2026) — the three kinds of lag a leader reports.
 - [PostgreSQL 19: WAIT FOR](https://www.postgresql.org/docs/19/sql-wait-for.html) (development docs, 2026) — waiting on a follower until it has replayed a given position.
 - [MySQL 8.4: Semisynchronous Replication](https://dev.mysql.com/doc/refman/8.4/en/replication-semisync.html) (2024, checked November 2026) — what the source waits for, the 10-second timeout and the fallback.
 - [Patroni: Replication modes](https://patroni.readthedocs.io/en/latest/replication_modes.html) (living docs, checked November 2026) — `maximum_lag_on_failover`, synchronous mode and what it does and does not guarantee.
+- [Patroni: Dynamic configuration settings](https://patroni.readthedocs.io/en/latest/dynamic_configuration.html) (living docs, checked December 2026) — the defaults of `ttl`, `loop_wait` and `retry_timeout`, and what `synchronous_mode` allows.
 - [Amazon DynamoDB: How global tables work](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/V2globaltables_HowItWorks.html) (living docs, checked November 2026) — multi-Region writes, last writer wins and the strongly consistent mode.
 - [Amazon Aurora FAQs](https://aws.amazon.com/rds/aurora/faqs/) (living docs, checked November 2026) — six copies across three Availability Zones and shared-storage replicas.
 - [Apache Cassandra: Dynamo-style replication and consistency levels](https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html) (living docs, checked November 2026) — replication factor, `QUORUM`, `LOCAL_QUORUM` and the overlap rule.
