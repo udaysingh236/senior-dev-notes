@@ -390,7 +390,7 @@ Each case study ties many concepts together and links back to their pages.
 | 7 | Design a distributed cache | distributed-cache | new | planned |
 | 8 | Design a web crawler | web-crawler | new | planned |
 | 9 | How IRCTC Tatkal booking works | irctc-tatkal-booking | new | published (2026-10-22) |
-| 10 | How Google Authenticator works (TOTP) | google-authenticator | new | published (2026-11-06) |
+| 10 | How Google Authenticator works (TOTP) | google-authenticator | new | published (2026-12-01) |
 
 ## Inbox
 

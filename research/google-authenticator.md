@@ -68,6 +68,9 @@ the right number even without internet.
   ([Malwarebytes, Feb 2023](https://www.malwarebytes.com/blog/news/2023/02/reddit-systems-compromised-by-phish-attack.-heres-what-you-need-to-do-next)).
 - CISA (Oct 2022): app-based OTP resists push bombing but is vulnerable to phishing; FIDO/WebAuthn is
   phishing-resistant ([fact sheet](https://www.cisa.gov/sites/default/files/publications/fact-sheet-implementing-phishing-resistant-mfa-508c.pdf)).
+  Re-read 2026-12-01 for the neighbours table: Table 1 ranks forms strongest to weakest; push without
+  number matching is vulnerable to push bombing; SMS/voice vulnerable to phishing, SS7 and SIM swap
+  and "should only be used as a last resort".
 
 ## Misconceptions
 
@@ -102,3 +105,22 @@ SIM swap and Okta unexplained; Virginia time-zone example (05:42 in November, no
 "Scanning the QR code saves the same random secret on the phone and the server. Every 30 seconds each
 mixes that secret with the current 30-second slot number through the same one-way recipe and keeps six
 digits. So they get the same code without talking, and the phone only needs its clock." List is empty.
+
+## Reframe (2026-12-01, standing feedback 17)
+
+Part 1 rebuilt on one picture (two copies of a code book, with a mapping table), one setup (Asha,
+the demo secret, slots …723 to …726 and their codes) and four scenarios: a normal login, a code
+typed across a slot edge (strict vs forgiving server), a phone clock 5 minutes fast, and a fixed PIN
+vs a changing code. Part 2 opens with a map of the pieces; each mechanism gets a picture, a state
+table from the example program, a named confusion and a "To remember" line. New example sections
+7-10 (HOTP look-ahead, replay guard login by login, attempt limits over time, a clock 5 minutes
+fast) produce every new number. Neighbours (SMS, push, TOTP, passkeys, recovery codes) moved to the
+end with one line each. No split: about 58 min read.
+
+## Fresher read (2026-12-01)
+
+Read top to bottom as a final-year student. Fixed: binary place values before the Base32 table,
+fourth Base32 group made concrete, "most significant byte", how 4 bytes become one number, the
+remainder step, drift arithmetic, the exact odds (shown with the first chance rule), the KMS
+paragraph needing "encryption" first, "something you have", why envelope encryption uses two keys,
+check-yourself 1 (the 15-second boundary was stated as "half") and 4 (working shown). List is empty.

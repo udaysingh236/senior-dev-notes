@@ -5,7 +5,7 @@ The code behind the snippets and results on the
 
 | File | What it shows |
 |---|---|
-| `python/totp.py` / `js/totp.mjs` | HOTP and TOTP from scratch, checked against the RFC 4226 and RFC 6238 test vectors. Then dynamic truncation byte by byte, the clock-to-counter step, a naive verifier failing on a code typed across a 30 s boundary, a replay guard, clock drift over 90 days with and without drift tracking, and guessing odds per window size |
+| `python/totp.py` / `js/totp.mjs` | HOTP and TOTP from scratch, checked against the RFC 4226 and RFC 6238 test vectors. Then dynamic truncation byte by byte, the clock-to-counter step, a naive verifier failing on a code typed across a 30 s boundary, a replay guard, clock drift over 90 days with and without drift tracking, guessing odds per window size, a HOTP button counter running ahead of the server, the replay guard login by login, attempt limits over a day, a week and a year, and a phone clock set 5 minutes fast |
 | `expected-output.txt` | Our run. Both languages print exactly the same lines |
 
 ## Run
