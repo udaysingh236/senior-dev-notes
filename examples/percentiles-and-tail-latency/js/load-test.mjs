@@ -8,9 +8,9 @@
 
 const SERVICE_MS = 10;
 const INTERVAL_MS = 20;
-const RUN_MS = 10_000;
-const FREEZE_START = 5_000;
-const FREEZE_END = 6_000;
+let RUN_MS = 10_000;
+let FREEZE_START = 5_000;
+let FREEZE_END = 6_000;
 
 /** When a request that arrives at `arrive` gets its answer (one request at a time). */
 function serverFinish(arrive, serverFreeAt) {
@@ -61,4 +61,11 @@ for (const [name, lat] of [['waits for each answer', closedLoop()], ['sends on s
     `${name.padEnd(22)} ${String(lat.length).padStart(4)} requests   p50 ${f(p(lat, 50))} ms   ` +
       `p99 ${f(p(lat, 99))} ms   max ${f(Math.max(...lat))} ms   over 100 ms: ${slow}`,
   );
+}
+
+// The small run from the page: the same two testers, a 100 ms freeze, 400 ms in all.
+[FREEZE_START, FREEZE_END, RUN_MS] = [100, 200, 400];
+console.log('\nsmall run: freeze from 100 to 200 ms, 400 ms in all');
+for (const [name, lat] of [['waits for each answer', closedLoop()], ['sends on schedule', openLoop()]]) {
+  console.log(`${name.padEnd(22)} ${String(lat.length).padStart(3)} requests   p90 ${f(p(lat, 90))} ms   latencies: ${lat.join(' ')}`);
 }

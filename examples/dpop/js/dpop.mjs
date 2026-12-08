@@ -174,17 +174,17 @@ const thiefKey = newKey();
 
 console.log('\n1. A token copied from a log file, used from another machine');
 TOKENS.set('bearer-tok', { exp: t0 + 600 });
-TOKENS.set('dpop-tok', { exp: t0 + 600, cnf: { jkt: jwkThumbprint(clientKey.jwk) } });
+TOKENS.set('Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU', { exp: t0 + 600, cnf: { jkt: jwkThumbprint(clientKey.jwk) } });
 let store = new JtiStore();
 attempt('bearer token, no proof', { Authorization: 'Bearer bearer-tok' }, 'GET', api, t0, { jtiStore: store });
-attempt('DPoP token, no proof', { Authorization: 'DPoP dpop-tok' }, 'GET', api, t0, { jtiStore: store });
-const own = makeProof(thiefKey, 'GET', api, { now: t0, accessToken: 'dpop-tok' });
-attempt("DPoP token, proof signed with thief's key", { Authorization: 'DPoP dpop-tok', DPoP: own }, 'GET', api, t0, { jtiStore: store });
-attempt('DPoP token sent as Bearer', { Authorization: 'Bearer dpop-tok' }, 'GET', api, t0, { jtiStore: store });
-attempt('same, to a server that predates DPoP', { Authorization: 'Bearer dpop-tok' }, 'GET', api, t0, { jtiStore: store, legacyBearerOnly: true });
+attempt('DPoP token, no proof', { Authorization: 'DPoP Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU' }, 'GET', api, t0, { jtiStore: store });
+const own = makeProof(thiefKey, 'GET', api, { now: t0, accessToken: 'Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU' });
+attempt("DPoP token, proof signed with thief's key", { Authorization: 'DPoP Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU', DPoP: own }, 'GET', api, t0, { jtiStore: store });
+attempt('DPoP token sent as Bearer', { Authorization: 'Bearer Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU' }, 'GET', api, t0, { jtiStore: store });
+attempt('same, to a server that predates DPoP', { Authorization: 'Bearer Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU' }, 'GET', api, t0, { jtiStore: store, legacyBearerOnly: true });
 
 console.log('\n2. One real request captured with its proof, then replayed');
-const req = { Authorization: 'DPoP dpop-tok', DPoP: makeProof(clientKey, 'GET', api, { now: t0, accessToken: 'dpop-tok' }) };
+const req = { Authorization: 'DPoP Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU', DPoP: makeProof(clientKey, 'GET', api, { now: t0, accessToken: 'Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU' }) };
 attempt('the real request', req, 'GET', api, t0, { jtiStore: store });
 attempt('replayed 2 s later', req, 'GET', api, t0 + 2, { jtiStore: store });
 attempt('replayed as DELETE /orders/7', req, 'DELETE', `${api}/7`, t0 + 2, { jtiStore: store });
@@ -201,16 +201,16 @@ console.log(`   ${'replayed to 4 nodes, each with its own cache'.padEnd(46)} ${a
 attempt('replayed 61 s later', req, 'GET', api, t0 + 61, { jtiStore: new JtiStore() });
 
 console.log('\n3. Script injected into the page signs 20 proofs for the next 10 minutes, then leaves');
-TOKENS.get('dpop-tok').exp = t0 + 300; // a 5-minute access token
+TOKENS.get('Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU').exp = t0 + 300; // a 5-minute access token
 for (const [label, nonces] of [['no server nonce', null], ['nonce, rotated every 60 s', new NonceIssuer(60)]]) {
   const nonce = nonces?.current(t0);
-  const stash = Array.from({ length: 20 }, (_, k) => makeProof(clientKey, 'GET', api, { now: t0, accessToken: 'dpop-tok', nonce, iat: t0 + 30 * k }));
+  const stash = Array.from({ length: 20 }, (_, k) => makeProof(clientKey, 'GET', api, { now: t0, accessToken: 'Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU', nonce, iat: t0 + 30 * k }));
   const s = new JtiStore();
   let ok = 0;
   let last = null;
   stash.forEach((p, k) => { // the attacker uses each proof when its iat comes round
     try {
-      authorize({ Authorization: 'DPoP dpop-tok', DPoP: p }, 'GET', api, t0 + 30 * k, { jtiStore: s, nonces });
+      authorize({ Authorization: 'DPoP Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU', DPoP: p }, 'GET', api, t0 + 30 * k, { jtiStore: s, nonces });
       ok++;
       last = 30 * k;
     } catch {}
@@ -220,19 +220,24 @@ for (const [label, nonces] of [['no server nonce', null], ['nonce, rotated every
 
 console.log('\n4. TLS ends at the load balancer; the app rebuilds the URL from what it sees');
 store = new JtiStore();
-const proof = makeProof(clientKey, 'GET', api, { now: t0, accessToken: 'dpop-tok' });
+const proof = makeProof(clientKey, 'GET', api, { now: t0, accessToken: 'Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU' });
 const seenByApp = 'http://10.0.3.7:8080/orders';
-attempt('URL from the socket', { Authorization: 'DPoP dpop-tok', DPoP: proof }, 'GET', seenByApp, t0, { jtiStore: store });
+attempt('URL from the socket', { Authorization: 'DPoP Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU', DPoP: proof }, 'GET', seenByApp, t0, { jtiStore: store });
 const external = `https://api.example.com${new URL(seenByApp).pathname}`; // from the configured public origin
-attempt('URL from the configured public origin', { Authorization: 'DPoP dpop-tok', DPoP: proof }, 'GET', external, t0, { jtiStore: store });
+attempt('URL from the configured public origin', { Authorization: 'DPoP Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU', DPoP: proof }, 'GET', external, t0, { jtiStore: store });
 
 console.log('\n5. What it costs');
 const n = 2000;
 let start = performance.now();
-const proofs = Array.from({ length: n }, () => makeProof(clientKey, 'GET', api, { now: t0, accessToken: 'dpop-tok' }));
+const proofs = Array.from({ length: n }, () => makeProof(clientKey, 'GET', api, { now: t0, accessToken: 'Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU' }));
 const signUs = ((performance.now() - start) / n) * 1000;
 store = new JtiStore();
 start = performance.now();
 for (const p of proofs) checkProof(p, { method: 'GET', url: api, now: t0, jtiStore: store });
 const verifyUs = ((performance.now() - start) / n) * 1000;
 console.log(`   make a proof ${signUs.toFixed(0)} µs, check one ${verifyUs.toFixed(0)} µs, ${proofs[0].length} bytes in the DPoP header`);
+
+console.log('\n6. One proof, decoded: the two JSON parts before the signature');
+const [h64, c64] = proofs[0].split('.');
+console.log(`   header ${Buffer.from(h64, 'base64url').toString()}`);
+console.log(`   claims ${Buffer.from(c64, 'base64url').toString()}`);

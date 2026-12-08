@@ -71,7 +71,7 @@ emails: list[str] = []  # what the email provider actually sent
 
 
 def send_email(order_id: int, now: float) -> None:
-    emails.append(f"t={now:>5.0f}s confirmation for order {order_id}")
+    emails.append(f"t={now:>5.1f}s confirmation for order {order_id}")
 
 
 def show(title: str, q: Queue) -> None:
@@ -94,11 +94,11 @@ show("1. Ack on receive, worker crashes before sending", q)
 q = Queue()
 q.send({"order_id": 1042})
 receipt, msg = q.receive(now=0)
-send_email(msg.body["order_id"], now=1)
+send_email(msg.body["order_id"], now=0.5)
 # ...worker A crashes here, before its ack. 30 s later the lease runs out.
-receipt, msg = q.receive(now=31)  # worker B
-send_email(msg.body["order_id"], now=32)
-q.ack(receipt, now=32)
+receipt, msg = q.receive(now=30)  # worker B
+send_email(msg.body["order_id"], now=30.5)
+q.ack(receipt, now=30.5)
 show("2. Ack after sending, worker A crashes between send and ack", q)
 
 # 3. Same crash, idempotent consumer: remember which orders were already emailed.
@@ -116,11 +116,11 @@ def handle(msg: Message, now: float) -> None:
 q = Queue()
 q.send({"order_id": 1042})
 receipt, msg = q.receive(now=0)
-handle(msg, now=1)
+handle(msg, now=0.5)
 # ...worker A crashes before its ack
-receipt, msg = q.receive(now=31)
-handle(msg, now=32)
-q.ack(receipt, now=32)
+receipt, msg = q.receive(now=30)
+handle(msg, now=30.5)
+q.ack(receipt, now=30.5)
 show("3. Same crash, idempotent consumer", q)
 
 # 4. No crash at all, but the work takes 45 s and the lease is 30 s.

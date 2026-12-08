@@ -217,20 +217,20 @@ def main() -> None:
 
     print("\n1. A token copied from a log file, used from another machine")
     TOKENS["bearer-tok"] = {"exp": t0 + 600}
-    TOKENS["dpop-tok"] = {"exp": t0 + 600, "cnf": {"jkt": jwk_thumbprint(public_jwk(client_key))}}
+    TOKENS["Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU"] = {"exp": t0 + 600, "cnf": {"jkt": jwk_thumbprint(public_jwk(client_key))}}
     store = JtiStore()
     attempt("bearer token, no proof", {"Authorization": "Bearer bearer-tok"}, "GET", api, t0, jti_store=store)
-    attempt("DPoP token, no proof", {"Authorization": "DPoP dpop-tok"}, "GET", api, t0, jti_store=store)
-    own = make_proof(thief_key, "GET", api, now=t0, access_token="dpop-tok")
+    attempt("DPoP token, no proof", {"Authorization": "DPoP Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU"}, "GET", api, t0, jti_store=store)
+    own = make_proof(thief_key, "GET", api, now=t0, access_token="Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU")
     attempt("DPoP token, proof signed with thief's key",
-            {"Authorization": "DPoP dpop-tok", "DPoP": own}, "GET", api, t0, jti_store=store)
-    attempt("DPoP token sent as Bearer", {"Authorization": "Bearer dpop-tok"}, "GET", api, t0, jti_store=store)
-    attempt("same, to a server that predates DPoP", {"Authorization": "Bearer dpop-tok"}, "GET", api, t0,
+            {"Authorization": "DPoP Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU", "DPoP": own}, "GET", api, t0, jti_store=store)
+    attempt("DPoP token sent as Bearer", {"Authorization": "Bearer Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU"}, "GET", api, t0, jti_store=store)
+    attempt("same, to a server that predates DPoP", {"Authorization": "Bearer Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU"}, "GET", api, t0,
             jti_store=store, legacy_bearer_only=True)
 
     print("\n2. One real request captured with its proof, then replayed")
-    proof = make_proof(client_key, "GET", api, now=t0, access_token="dpop-tok")
-    req = {"Authorization": "DPoP dpop-tok", "DPoP": proof}
+    proof = make_proof(client_key, "GET", api, now=t0, access_token="Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU")
+    req = {"Authorization": "DPoP Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU", "DPoP": proof}
     attempt("the real request", req, "GET", api, t0, jti_store=store)
     attempt("replayed 2 s later", req, "GET", api, t0 + 2, jti_store=store)
     attempt("replayed as DELETE /orders/7", req, "DELETE", api + "/7", t0 + 2, jti_store=store)
@@ -247,15 +247,15 @@ def main() -> None:
     attempt("replayed 61 s later", req, "GET", api, t0 + 61, jti_store=JtiStore())
 
     print("\n3. Script injected into the page signs 20 proofs for the next 10 minutes, then leaves")
-    TOKENS["dpop-tok"]["exp"] = t0 + 300  # a 5-minute access token
+    TOKENS["Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU"]["exp"] = t0 + 300  # a 5-minute access token
     for label, nonces in (("no server nonce", None), ("nonce, rotated every 60 s", NonceIssuer(every=60))):
         nonce = nonces.current(t0) if nonces else None
-        stash = [make_proof(client_key, "GET", api, now=t0, access_token="dpop-tok", nonce=nonce, iat=t0 + 30 * k)
+        stash = [make_proof(client_key, "GET", api, now=t0, access_token="Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU", nonce=nonce, iat=t0 + 30 * k)
                  for k in range(20)]
         store, ok, last = JtiStore(), 0, None
         for k, p in enumerate(stash):  # the attacker uses each proof when its iat comes round
             try:
-                authorize({"Authorization": "DPoP dpop-tok", "DPoP": p}, "GET", api, t0 + 30 * k,
+                authorize({"Authorization": "DPoP Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU", "DPoP": p}, "GET", api, t0 + 30 * k,
                           jti_store=store, nonces=nonces)
                 ok, last = ok + 1, 30 * k
             except Rejected:
@@ -265,18 +265,18 @@ def main() -> None:
 
     print("\n4. TLS ends at the load balancer; the app rebuilds the URL from what it sees")
     store = JtiStore()
-    proof = make_proof(client_key, "GET", api, now=t0, access_token="dpop-tok")
+    proof = make_proof(client_key, "GET", api, now=t0, access_token="Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU")
     seen_by_app = "http://10.0.3.7:8080/orders"
-    attempt("URL from the socket", {"Authorization": "DPoP dpop-tok", "DPoP": proof}, "GET", seen_by_app, t0,
+    attempt("URL from the socket", {"Authorization": "DPoP Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU", "DPoP": proof}, "GET", seen_by_app, t0,
             jti_store=store)
     external = "https://api.example.com" + seen_by_app.split(":8080")[1]  # from configured public origin
-    attempt("URL from the configured public origin", {"Authorization": "DPoP dpop-tok", "DPoP": proof}, "GET",
+    attempt("URL from the configured public origin", {"Authorization": "DPoP Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU", "DPoP": proof}, "GET",
             external, t0, jti_store=store)
 
     print("\n5. What it costs")
     n = 2000
     start = time.perf_counter()
-    proofs = [make_proof(client_key, "GET", api, now=t0, access_token="dpop-tok") for _ in range(n)]
+    proofs = [make_proof(client_key, "GET", api, now=t0, access_token="Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU") for _ in range(n)]
     sign_us = (time.perf_counter() - start) / n * 1e6
     store = JtiStore()
     start = time.perf_counter()
@@ -284,6 +284,12 @@ def main() -> None:
         check_proof(p, method="GET", url=api, now=t0, jti_store=store)
     verify_us = (time.perf_counter() - start) / n * 1e6
     print(f"   make a proof {sign_us:.0f} µs, check one {verify_us:.0f} µs, {len(proofs[0])} bytes in the DPoP header")
+
+    print("\n6. One proof, decoded: the two JSON parts before the signature")
+    h64, c64, _ = proofs[0].split(".")
+    compact = {"separators": (",", ":")}
+    print(f"   header {json.dumps(json.loads(b64url_decode(h64)), **compact)}")
+    print(f"   claims {json.dumps(json.loads(b64url_decode(c64)), **compact)}")
 
 
 if __name__ == "__main__":
