@@ -116,6 +116,18 @@ def redaction() -> None:
 
 
 # ---------------------------------------------------------------------------------------------
+# 3b. Log injection: the same user input in a text line and in a JSON line.
+# ---------------------------------------------------------------------------------------------
+def injection() -> None:
+    coupon = "SAVE10\n02:14:09 INFO payments: card charged for order 1042"  # typed by a user
+    print("  text line, as stored:")
+    for line in f"02:14:08 INFO checkout: coupon applied: {coupon}".splitlines():
+        print("   ", line)
+    print("  JSON line, as stored:")
+    print("   ", json.dumps({"level": "INFO", "service": "checkout", "msg": "coupon applied", "coupon": coupon}))
+
+
+# ---------------------------------------------------------------------------------------------
 # 4. A slow destination: blocking vs a bounded queue drained by a background thread.
 # ---------------------------------------------------------------------------------------------
 class SlowNetworkHandler(logging.Handler):
@@ -186,5 +198,7 @@ if __name__ == "__main__":
     structured()
     print("3. Redaction")
     redaction()
+    print("3b. Log injection")
+    injection()
     print("4. A destination that takes 20 ms per line")
     slow_destination()
