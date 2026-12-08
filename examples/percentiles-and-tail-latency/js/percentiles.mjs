@@ -20,6 +20,20 @@ console.log('ten requests, sorted:', `[${[...tenMs].sort((a, b) => a - b).join('
 console.log(`average  ${ms(average(tenMs))} ms   <- nobody waited this long`);
 for (const p of [50, 90, 100]) console.log(`p${String(p).padEnd(3)}     ${ms(percentile(tenMs, p))} ms`);
 
+/** The other common method: a position between two values, and a straight-line guess. */
+function percentileInterpolated(values, p) {
+  const ordered = [...values].sort((a, b) => a - b);
+  const position = (p / 100) * (ordered.length - 1); // 0-based, can fall between two values
+  const low = Math.floor(position);
+  const high = Math.min(low + 1, ordered.length - 1);
+  return ordered[low] + (ordered[high] - ordered[low]) * (position - low);
+}
+
+console.log('\nsame ten requests, two methods   nearest rank   interpolation');
+for (const p of [50, 90, 99]) {
+  console.log(`  p${String(p).padEnd(2)}                          ${ms(percentile(tenMs, p), 8)} ms  ${ms(percentileInterpolated(tenMs, p), 9)} ms`);
+}
+
 // ---- 2. A seeded random generator, identical in the Python and JavaScript versions ------------
 function mulberry32(seed) {
   let state = seed >>> 0;
