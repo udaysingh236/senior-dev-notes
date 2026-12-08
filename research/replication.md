@@ -1,7 +1,7 @@
 # Replication — research notes
 
 Track: databases, order 9, slug `replication`. Single-topic page (`template.mdx`).
-Researched November 2026. Read replicas (how to route reads) has its own planned page,
+Researched November 2026; reframed December 2026. Read replicas (how to route reads) has its own planned page,
 `read-replicas`; failover, quorums, consensus, CAP and consistency models have planned pages too.
 This page teaches the mechanism and links to those.
 
@@ -115,7 +115,7 @@ This page teaches the mechanism and links to those.
 2. PostgreSQL docs, "Write Ahead Log" settings (`synchronous_commit`, `synchronous_standby_names`), v18 (2025).
 3. PostgreSQL docs, "Monitoring Database Activity" (`pg_stat_replication`), v18 (2025).
 4. MySQL 8.4 Reference Manual, "Semisynchronous Replication" (2024).
-5. Patroni documentation, "Replication modes" (2024–2025).
+5. Patroni documentation, "Replication modes" (2024–2025) and "Dynamic configuration settings" (checked December 2026).
 6. AWS, "How DynamoDB global tables work" (2025–2026).
 7. DataStax / Apache Cassandra docs, consistency levels (current).
 8. AWS Database Blog, Amazon Aurora storage quorum (design); AWS Aurora User Guide (2025).
@@ -124,23 +124,37 @@ This page teaches the mechanism and links to those.
 11. ClickHouse blog, "PostgreSQL 19: wait for read-your-writes" (2026).
 12. Percona blog, "PostgreSQL Replication and Conflicts" (2023).
 
+
+## Added for the December 2026 reframe
+
+- Patroni defaults: `ttl` 30 s, `loop_wait` 10 s, `retry_timeout` 10 s; the docs require
+  `loop_wait + 2 * retry_timeout <= ttl`. `synchronous_mode` values off/on/quorum. — Patroni docs,
+  "Dynamic configuration settings" (living docs, checked December 2026).
+- `wal_keep_size` default 0 (no extra WAL kept for standbys); `max_slot_wal_keep_size` default -1
+  (no cap); `FIRST n` picks the first n connected standbys in list order and a slow but connected
+  one stays synchronous; `ANY n` proceeds when any n reply. — PostgreSQL docs, replication settings
+  (current version, checked December 2026).
+- Illustrative numbers on the page, labelled as such: 10 MB of log a minute and about 1 GB kept by
+  the leader; a follower applying 250 writes a second during a 300-a-second sale; `ttl` 10 s vs 30 s
+  outcomes for a 15-second blip.
+
 ## Fresher read
 
-Done by the publishing session, top to bottom, on 2026-11-20. Items found and fixed:
+December 2026 reframe (standing feedback 17), read top to bottom by the writing session. Items
+found and fixed:
 
-- "both machines in the same room, so to speak" (idiom) → "running on one laptop, where the network takes almost no time".
-- Leader data centre and the customer's new address were both "Mumbai" → leader moved to Chennai.
-- Step 2 said the leader changes the row, then logs it; the building block says log first → reordered.
-- "byte offset", "in hex" → "how many bytes into the log the change sits".
-- "view" in `pg_stat_replication` → "a built-in view (a table you can query)".
-- "moves the shop's database address to A" (clashes with customer address) → "points the app's database connections at A".
-- Patroni, lease, coordination store (etcd/Consul/ZooKeeper), keyspace, item, page, system catalogue, Kafka, CDC, runbook, threads, n/a, "hot part" — each explained in place or replaced with plain words.
-- Unclear sentence about settings with no synchronous followers named → rewritten.
-- "quorum" used in the synchronous section before its full explanation → one-line definition plus pointer.
-- Fig. 2 labels hidden under the expand button / crossed by an arrow at 360 px → moved.
-- Sim status line clipped at 360 px → shortened ("commit: …", "N waiting").
+- Part 1 told the mechanism without a picture → office ledger picture first, with a mapping table.
+- Lag and loss were stated, not shown → one setup (100 orders a second, A 1 ms, B 40 ms) and five
+  scenarios with state tables; async vs wait-for-A vs wait-for-B side by side on the same crash.
+- Follower A's position at the 35 ms power cut was wrong in the draft (2003) → 2004.
+- "ACID" used without expansion → dropped from the pointer to the transactions page.
+- "pages" used for the ledger and for 8 KB disk blocks → ledger uses "sheets".
+- "old versions of rows" in paused replay unexplained → one-sentence explanation added.
+- Offline-follower and slot tables hid arithmetic (3 hours, 800 MB, 50 GB) → working written out.
+- Sale lag table: 600 s and 200 s conversions written out.
+- `ttl` = 10 s comparison ignored Patroni's timing rule → rule and its arithmetic added.
+- Neighbours (backup, sharding, caching) moved after the mechanisms, with a one-line way to tell
+  them apart; fixes for stale reads, failover settings, log formats and leaderless quorums each
+  mapped first and run on the same input side by side.
 
-Open items: none. Part 1 alone explains the idea in three sentences: one leader logs every change
-and followers replay it in order; followers lag, so reads can be old and an asynchronous leader
-crash loses the newest saved writes; waiting for a follower before saying "saved" removes the loss
-and costs a round trip per commit.
+Open items: none.
