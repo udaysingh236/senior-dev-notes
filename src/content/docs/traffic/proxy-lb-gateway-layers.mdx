@@ -1,6 +1,6 @@
 ---
 title: Layer 4 vs Layer 7 Load Balancing
-description: Why a load balancer that chooses a server once per connection can leave new servers idle while others drown, explained from zero with three servers and two long-lived connections, then in depth. HTTP/2 and gRPC, Kubernetes Services, round robin versus least outstanding requests on a slow server, slow start, where layer 4 still wins, and how the biggest sites balance the balancers with ECMP, consistent hashing and anycast.
+description: Why a load balancer that chooses a server once per connection can leave new servers idle while others drown, explained from zero with three servers and two long-lived connections, then in depth. HTTP/2 and gRPC, Kubernetes Services, a quick look at round robin versus least outstanding requests on a slow server, where layer 4 still wins, and how the biggest sites balance the balancers with ECMP, consistent hashing and anycast.
 tagline: A load balancer can choose a server once per connection or once per request, and with modern protocols that one choice decides whether the load spreads at all.
 difficulty: intermediate
 track: traffic
@@ -197,7 +197,8 @@ same time.
 
 **Why it exists.** In HTTP/1.1 a connection carries one request at a time: the next request waits
 until the previous answer has fully arrived. So a browser that wants six files at once opens up to
-six connections to the same site, and pays the setup round trips for each.
+six connections to the same site, and pays the setup round trips for each: the messages two
+machines must exchange before a new connection can carry its first request.
 
 **Example.** A shopping app needs the user's orders, their profile and the menu. Over HTTP/2 it sends all three
 requests at once on its one connection, and the three answers come back on that same connection, in
@@ -289,13 +290,10 @@ chance that all 20 are fast is 0.95 multiplied by itself 20 times, which is abou
 
 ## Going deeper
 
-Scenario 5 spread the load evenly, and evenly felt like the goal. It is not. Make one of six
-backends three times slower and round robin, the default almost everywhere, keeps sending it an
-equal share, more than it can finish; its queue grows by seconds while the others sit half idle.
-Swap in a rule that counts unanswered requests and the problem disappears with no health check at
-all, until a freshly started backend gets flooded at the moment it is slowest.
+Scenario 5 left two questions. The first: once a balancer chooses per request, which backend should
+get each one? That question has its own page, and this one only shows it in the sim.
 
-And there is a second puzzle above the first. A layer 7 balancer is a program on a machine, and a big
+The second puzzle is harder. A layer 7 balancer is a program on a machine, and a big
 site needs many of them. Something must spread traffic over *them*, and it cannot read requests
 either. How do the largest sites balance the balancers, and keep each connection on the same one
 while machines join and leave?
@@ -306,12 +304,14 @@ Faced with scenario 2, teams usually try three things before changing the layer.
 
 1. **Add backends.** Scenario 3 showed this: new backends only get new connections, and the
    long-lived ones never move.
-2. **Change the layer 4 rule.** Least connections, or a hash of the client's address, still choose
-   per connection. With two connections and three backends, the best any rule can do is one
+2. **Change the layer 4 rule.** Least connections, or a hash of the client's address (a number
+   worked out from the address, always the same for the same address), still choose per connection. With two connections and three backends, the best any rule can do is one
    connection on each of two backends, which is what round robin already did.
 3. **Make clients reconnect now and then.** This partly works: each new connection is a new choice,
-   so over time clients spread out. But each reconnect pays the setup round trips that keep-alive was
-   saving, and between reconnects the load is as uneven as before.
+   so over time clients spread out. gRPC servers can force this with a maximum connection age, as the
+   [load balancing page](/traffic/load-balancing/#gotchas-and-war-stories) describes. But each
+   reconnect pays the setup round trips again, which **keep-alive**, keeping a connection open
+   between requests, was there to save; and between reconnects the load is as uneven as before.
 
 The real fix is to choose per request: in a layer 7 balancer in the middle, in a proxy next to each
 client, or in the client itself.
@@ -326,7 +326,7 @@ take it one cell at a time, from the familiar to the clever.
 | Choice | The options | Taught in |
 |---|---|---|
 | The unit: what gets one decision | a connection (layer 4), or a request (layer 7) | the next two sections |
-| The rule: which backend | round robin, least connections or least outstanding requests, power of two choices, hashing | "Which backend gets the request" |
+| The rule: which backend | round robin, least outstanding requests, and others | a short summary below; in full on the [load balancing page](/traffic/load-balancing/) |
 
 ### Per connection: inside a layer 4 balancer
 
@@ -360,63 +360,10 @@ traffic.
 
 ### Which backend gets the request
 
-Once each request is a separate decision, the rule matters. Here are the common rules, from the one
-you know to the cleverest. The [load balancing page](/traffic/load-balancing/) takes each one apart
-in depth.
-
-- **Round robin**: each backend in turn, as in scenario 5. nginx's default
-  ([upstream module](https://nginx.org/en/docs/http/ngx_http_upstream_module.html)). Fair only if
-  every backend is equally fast.
-- **Least connections** or **least outstanding requests**: the backend with the fewest in flight. A
-  slow backend collects in-flight requests, because it finishes them slowly, so it gets fewer new
-  ones without anyone telling the balancer it is slow.
-- **Power of two choices**: pick two backends at random and send to the one with fewer in flight.
-  Envoy's least-request rule works this way
-  ([Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers)).
-- **Hashing** the client's address or a key, when the same client must always reach the same
-  backend. A **hash function** turns any input into a number in a fixed way, so the same input always
-  gives the same number, and therefore the same backend.
-
-To see the first two differ, use the real size of the sim and the code below: **six backends that
-each finish 100 requests a second, and four connections sending 60 a second each**, so
-4 × 60 = 240 requests a second in total. Make backend 1 three times slower: it now finishes
-100 ÷ 3, about 33 requests a second.
-
-| | Round robin | Least outstanding requests |
-|---|---|---|
-| Backend 1 receives | its equal share: 240 ÷ 6 = 40 a second | 24 a second, as the code below printed |
-| Backend 1 finishes | about 33 a second | about 33 a second |
-| Its queue | grows by about 40 − 33 = 7 requests every second | stays short |
-| p95 over 10 seconds | 1,430 ms | 30 ms |
-
-The left column is scenario 4 again, on one backend: more arrives than it can finish. The right
-column fixes it with no health check at all, because the slow backend's growing in-flight count is
-the signal.
-
-Why are two random picks enough? Finding the least loaded of *all* backends means reading every
-backend's count on every request. Worse, when many balancer copies see the same "least loaded"
-backend at the same moment, they all send to it together and overload it. Two random picks avoid
-both problems and still dodge bad backends almost every time. With 10 backends of which 3 are
-overloaded:
-
-- With one random pick, the chance of landing on an overloaded one is 3 out of 10: 30%.
-- With two picks, you lose only if both are overloaded. The first is overloaded 3 times out of 10.
-  The second is picked from the 9 left, of which 2 are overloaded: 2 out of 9.
-- Both happen 3/10 × 2/9 = 6/90 of the time, which is about 0.067, or about 7%.
-
-So the second pick cuts the bad outcome from 30% to about 7%.
-
-One trap in the other direction. A freshly started backend has nothing in flight, so least
-outstanding requests (and least connections) send it a burst of traffic at the moment it is slowest.
-Its **caches**, copies of recent data kept in memory, are empty. Its connection pools to the
-database are not open yet. And on runtimes such as Java's, the code runs slowly for its first minute
-because its busiest parts have not been compiled into fast machine code yet. The fix is **slow
-start**: raise a new backend's share gradually over 30 to 60 seconds. Envoy has a slow start mode for
-its round robin and least-request rules; check that whatever you run has one before you let new
-copies start automatically.
-
-One sentence to remember: **round robin counts requests sent; least outstanding requests counts
-requests not yet answered, and only the second notices a slow backend.**
+Round robin gives every backend an equal share, even one that has become slow; least outstanding
+requests sends each request to the backend with the fewest in flight, so a slow backend, which
+collects unanswered requests, gets fewer new ones. The [load balancing page](/traffic/load-balancing/)
+teaches these rules and the others from zero; the sim below only lets you see the difference.
 
 ### All of it at once
 
@@ -432,9 +379,10 @@ Three effects to take away.
   two backends with no connection at all, and nothing the balancer can do moves requests onto them.
   Raise connections to 8 and two backends get two connections each: 2 × 60 = 120 a second, more than
   their 100, so their queues grow without limit while other backends have room.
-- **Round robin is blind to a slow backend.** Set backend 1 three times slower and its queue grows
-  by about 7 requests every second, as the table above worked out, and the requests stuck there
-  become the tail.
+- **Round robin is blind to a slow backend.** Set backend 1 three times slower. It now finishes
+  100 ÷ 3, about 33 requests a second, but round robin still sends it its equal share of the
+  4 × 60 = 240 a second: 240 ÷ 6 = 40. So its queue grows by about 40 − 33 = 7 requests every second,
+  and the requests stuck there become the slow tail.
 - **Least outstanding requests reacts with no health check at all.** The slow backend's growing
   in-flight count is the signal, so it gets fewer new requests.
 
@@ -464,7 +412,8 @@ A router learns where to send packets from **route announcements**: a machine te
 for 203.0.113.10 to me". On the internet this is done with **BGP**, the protocol networks use to tell
 each other which addresses they can reach. If four balancers all announce 203.0.113.10, the router
 has four equally good next steps. **ECMP** (equal-cost multi-path routing) then picks one for each
-packet by hashing the packet's addresses, ports and protocol. Every packet of one connection carries
+packet by **hashing** the packet's addresses, ports and protocol: turning them into a number in a
+fixed way, so the same values always give the same number and therefore the same balancer. Every packet of one connection carries
 the same values, so it hashes the same way: a connection from 198.51.100.7, port 51234, keeps
 reaching, say, balancer 3.
 
@@ -634,8 +583,6 @@ Full code and run instructions: [`examples/proxy-lb-gateway-layers/`](https://gi
 - **The client's address disappears behind layer 4.** There is no HTTP header to add it to. The
   [comparison page](/traffic/proxy-lb-gateway/#common-confusions) covers the PROXY protocol, which
   carries it.
-- **Least outstanding requests without slow start** floods every freshly started backend, as above.
-  The symptom is a burst of slow requests after every deploy or scale-up.
 - **Hashing for stickiness** brings back scenario 2 on purpose: one heavy client stays on one backend.
   Use it only when the same backend really must answer, and with consistent hashing so a pool change
   moves few clients.
@@ -655,8 +602,9 @@ that needs balancing: the usual answer is both, layer 4 in front of layer 7.
 kube-proxy balances connections, and each gRPC client holds one long-lived HTTP/2 connection. Fixes:
 a layer 7 proxy or mesh that balances per request; balancing in the client over all pod addresses (a
 headless Service hands the client every pod's address); or closing connections periodically so
-clients reconnect and get a new pick. Follow-up: *"Which rule would you use?"* Least outstanding
-requests or power of two choices, so slow pods get less, with slow start for new pods.
+clients reconnect and get a new pick. Follow-up: *"Which rule would you use?"* One that counts
+unanswered requests, such as least outstanding requests, so slow pods get less; the
+[load balancing page](/traffic/load-balancing/) compares the options.
 
 **"Layer 4 or layer 7 load balancer: which would you put in front of a public HTTP API?"** Strong
 answers name the unit each one decides on and what each can read. Usually both: a layer 4 tier with
@@ -677,18 +625,7 @@ Balance per request with a layer 7 proxy or mesh, or balance in the client over 
 </details>
 
 <details>
-<summary>2. Six identical backends behind round robin; one gets slowed down by another program on its machine and becomes 3× slower. p50 latency is fine but p99 is seconds. Why does round robin cause this, and what fixes it without a health check?</summary>
-
-Round robin keeps sending the slow backend one sixth of the traffic, more than it can now finish, so
-a queue builds there and every request that lands on it waits. Only one request in six goes there,
-so the median stays fast while the slowest 1% (p99) is all queue. Least outstanding requests (or
-power of two choices) sends new requests to backends with fewer in flight; the slow one collects
-in-flight requests and so receives fewer, which needs no health check.
-
-</details>
-
-<details>
-<summary>3. You pick one of 4 backends with hash mod 4, then add a fifth and switch to hash mod 5. Out of the hash values 0 to 19, how many keep their backend?</summary>
+<summary>2. You pick one of 4 backends with hash mod 4, then add a fifth and switch to hash mod 5. Out of the hash values 0 to 19, how many keep their backend?</summary>
 
 A value keeps its backend only if its remainder after dividing by 4 equals its remainder after
 dividing by 5. Checking 0 to 19, that is true only for 0, 1, 2 and 3. So 4 of the 20 values stay, and
@@ -698,7 +635,7 @@ connections in place use consistent hashing instead.
 </details>
 
 <details>
-<summary>4. A pool of 3 backends receives 240 requests a second from two gRPC clients, 120 each, through a layer 4 balancer. Each backend can finish 100 a second. How long does a new request on the busiest backend wait after 30 seconds, and what happens with a layer 7 balancer?</summary>
+<summary>3. A pool of 3 backends receives 240 requests a second from two gRPC clients, 120 each, through a layer 4 balancer. Each backend can finish 100 a second. How long does a new request on the busiest backend wait after 30 seconds, and what happens with a layer 7 balancer?</summary>
 
 Each client's connection lands on one backend, so two backends get 120 a second each and the third
 gets none. Each busy backend receives 120 − 100 = 20 more a second than it finishes, so after 30
@@ -713,8 +650,8 @@ builds up.
 - The unit decides whether load can spread: layer 4 chooses per connection, layer 7 per request.
 - Long-lived HTTP/2 and gRPC connections defeat per-connection balancing; adding backends or changing
   the layer 4 rule does not help.
-- Once the choice is per request, the rule matters: round robin is blind to a slow backend, least
-  outstanding requests and power of two choices notice it, and new backends need slow start.
+- Once the choice is per request, the rule matters too: round robin is blind to a slow backend,
+  while least outstanding requests notices it.
 - Layer 4 is cheap, fast and protocol-blind, which makes it the right tier in front of layer 7 and for
   non-HTTP traffic.
 - The balancers are balanced too: routers spread packets with ECMP, and consistent hashing plus
@@ -736,8 +673,6 @@ builds up.
 - [RFC 9113, HTTP/2 (2022)](https://www.rfc-editor.org/rfc/rfc9113) — streams and multiplexing, and the recommended minimum of 100 streams at once.
 - [gRPC: load balancing design (repository doc, updated 2021)](https://github.com/grpc/grpc/blob/master/doc/load-balancing.md) — long-lived connections, and balancing per call inside the client.
 - [Kubernetes: virtual IPs and service proxies (current docs)](https://kubernetes.io/docs/reference/networking/virtual-ips/) — how a Service picks a pod per connection.
-- [Envoy: load balancers (current docs)](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers) — round robin, least request with power of two choices, ring hash, slow start.
-- [nginx upstream module (current docs)](https://nginx.org/en/docs/http/ngx_http_upstream_module.html) — round robin as the default, `least_conn` and `hash`.
 - [AWS: Network Load Balancer (current)](https://aws.amazon.com/elasticloadbalancing/network-load-balancer/) — a managed layer 4 balancer with fixed addresses.
 
 **Engineering blogs & papers**

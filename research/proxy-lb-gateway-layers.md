@@ -59,3 +59,15 @@ request. Browsers open many short connections, so both spread load, but services
 keep one connection open for hours, so a layer 4 balancer piles each one onto a single server and new
 servers sit idle. Choosing per request fixes it, at the cost of decrypting and reading every
 request."
+
+## Reviewer round (2026-12-08)
+
+- "Which backend gets the request" cut to a short summary that links to the load balancing page,
+  which teaches the picking rules in full: the round robin vs least outstanding table, the power of
+  two choices maths, slow start and the matching check-yourself question were removed to avoid
+  overlap. The sim and code case C stay as a quick demo; their working (33, 40, 7 a second) is now
+  in the sim's bullet.
+- "Make clients reconnect" links to the load balancing page's `MaxConnectionAge` passage
+  (`/traffic/load-balancing/#gotchas-and-war-stories`).
+- Glossed "setup round trips" (HTTP/2 building block), "keep-alive" (obvious fix), and "hash"
+  (obvious fix, ECMP) where first used.

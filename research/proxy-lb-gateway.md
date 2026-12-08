@@ -207,3 +207,11 @@ New facts, each sourced:
 
 Fixed: "hop" used in "Going deeper" before it was defined (now defined there); two uses of "just"
 removed. List is empty.
+
+## Reviewer round (2026-12-08)
+
+- Removed a stray writer note in "Buffering slow clients".
+- Check yourself 3 was wrong (a 30 s gateway timeout never fires on a 12 s backend). The gateway
+  timeout is now 4 s: each app attempt causes 3 gateway calls (at 0, 4 and 8 s, all before the
+  app's 10 s), times 4 app attempts = 12 calls, with the working shown.
+- The picking-rules table became one sentence with links to the layers and load balancing pages.
