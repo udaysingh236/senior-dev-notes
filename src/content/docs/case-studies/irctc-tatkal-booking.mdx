@@ -1,12 +1,12 @@
 ---
 title: How IRCTC Tatkal Booking Works
-description: How a train booking system sells each berth stretch by stretch along the route and never sells the same stretch twice, even when thousands of people book at 10 AM, explained from zero. Segments and bitmasks, transactions, row locks and races, then, in depth, four ways to write the booking transaction, choosing which berth, RAC and waitlist promotion, the 10 AM rush and payments that fail halfway.
+description: How a train booking system sells each berth stretch by stretch along the route, makes sure two people who book in the same second never get the same stretch, and handles the waitlist, the 10 AM rush and payments that fail halfway, explained from zero.
 tagline: How a train booking system keeps track of every berth along the route, and makes sure two people who book in the same second never get the same berth.
 difficulty: intermediate
 track: case-studies
 prerequisites: [acid-and-isolation-levels, optimistic-vs-pessimistic-locking, idempotency-keys]
-next: [race-conditions, deadlocks, partitioning-and-sharding, payment-system, hot-keys]
-lastReviewed: 2026-11-09
+next: [irctc-tatkal-booking-locking, race-conditions, partitioning-and-sharding, payment-system, hot-keys]
+lastReviewed: 2026-12-01
 sidebar:
   order: 9
 ---
@@ -16,12 +16,10 @@ import Figure from '../../../components/Figure.astro';
 import NextTopics from '../../../components/NextTopics.astro';
 import MentalModel from '../../../components/diagrams/irctc-tatkal-booking/MentalModel.astro';
 import Architecture from '../../../components/diagrams/irctc-tatkal-booking/Architecture.astro';
-import TwoTransactions from '../../../components/diagrams/irctc-tatkal-booking/TwoTransactions.astro';
 import SegmentMask from '../../../components/diagrams/irctc-tatkal-booking/SegmentMask.astro';
 import WaitlistSegments from '../../../components/diagrams/irctc-tatkal-booking/WaitlistSegments.astro';
 import PaymentGap from '../../../components/diagrams/irctc-tatkal-booking/PaymentGap.astro';
 import InventorySim from '../../../components/sims/irctc-tatkal-booking/InventorySim.astro';
-import LockRaceSim from '../../../components/sims/irctc-tatkal-booking/LockRaceSim.astro';
 import TatkalRushSim from '../../../components/sims/irctc-tatkal-booking/TatkalRushSim.astro';
 
 ## The question
@@ -41,7 +39,26 @@ The waitlist, the payments and the 10 AM rush all build on those two ideas.
 
 ## How it works, in plain words
 
-Follow one passenger, Ravi. He wants a Tatkal berth in the 3A class (three-tier AC) on tomorrow's
+**The picture.** Before computers, a reservation clerk kept a paper chart for each train: one line
+per berth, and along each line a box for every stretch between two stops. Selling a ticket from Agra
+to Bhopal meant finding a line whose boxes from Agra to Bhopal were all empty, and pencilling a mark
+in each. The database does the same thing, with the chart stored as data.
+
+| On the paper chart | In the booking system |
+|---|---|
+| One line per berth | One database row per berth |
+| One box per stretch between two stops | One sold/free mark per stretch, stored inside the berth's row |
+| A pencil mark in a box | That stretch of that berth is sold |
+| "Look at the boxes, then pencil them in" as one movement of the hand | One database instruction: "mark these stretches sold, only if they are still free" |
+| Only one clerk may write on a line at a time | The database lets only one request change a row at a time |
+| A pencil mark with "unpaid, until 10:15" next to it | A **hold**: the berth is set aside while the passenger pays |
+| A separate register of people waiting | The waitlist |
+
+The picture stops working in one place. A railway office has a few clerks; the database is like one
+clerk per line of the chart, all working at the same time. Thousands of bookings for different
+berths go through in parallel, and only bookings that want the same berth take turns.
+
+Now follow one passenger, Ravi. He wants a Tatkal berth in the 3A class (three-tier AC) on tomorrow's
 train, from Agra Cantt to Bhopal. To keep the numbers small, we give the route eight stops; real
 long-distance trains have more. With the railways' station codes, the stops are New Delhi (NDLS),
 Mathura (MTJ), Agra Cantt (AGC), Gwalior (GWL), Jhansi (VGLJ), Bhopal (BPL), Itarsi (ET) and
@@ -82,6 +99,9 @@ Nagpur (NGP).
    journeys fit inside those stretches, which is why waitlist number 4 sometimes confirms before
    number 1.
 
+Here are steps 3 to 7 in one picture. Look at the seven boxes of berth 23, then at the two requests
+below them.
+
 <Figure caption="Berth 23 is stored as one mark per stretch of the route. Ravi and Meera both want the three free stretches from Agra Cantt to Bhopal at the same moment. The database checks and takes them in one step, one request at a time, so Ravi gets berth 23 and Meera is sent to the next berth.">
   <MentalModel />
 </Figure>
@@ -90,20 +110,19 @@ That answers both halves of the question. One berth can carry several passengers
 sold is a stretch, not a berth. And two people never get the same stretch because "is it free?" and
 "take it" happen as one step inside the database, for one request at a time on each berth.
 
+One thing beginners often confuse: **"one request at a time" does not mean the whole train, or the
+whole database, books one passenger at a time.** It means one request at a time *per berth row*.
+Ravi and someone booking berth 40 never wait for each other. Only requests that want the same row
+take turns, and each turn lasts about a millisecond.
+
 Why is 10:00 hard, then? Not because of the total number of bookings. IRCTC, the Indian
 Railways' online ticketing company, had its busiest minute so far on 16 August 2025, when 37,410
 tickets were booked. A minute has 60 seconds, so that is 37,410 ÷ 60 = about 620 tickets a
 second, across every train in India, and one database server can write that many rows. The hard
 part is that at 10:00:00 almost all of the requests want the same few hundred berths on a handful
-of popular trains, so they all queue up for the same rows. Part 2 shows how a system can survive
+of popular trains, so they all line up for the same rows. Part 2 shows how a system can survive
 that: let people in at the rate the database can serve them, and keep the time each request spends
 on a berth's row very short.
-
-An everyday picture: a booking clerk with a paper chart, one line per berth, and a pencil mark for
-each sold stretch. Two clerks working from two copies of the chart would sell the same berth to two
-people; one chart that only one clerk can write on at a time cannot. The picture stops working in
-one place: the database is not one clerk for the whole train. It is one clerk per berth row, all
-working at once, so thousands of bookings for different berths go through in parallel.
 
 ## The building blocks
 
@@ -119,13 +138,15 @@ the other.
 which segments your journey covers, so the system has to count in segments.
 
 **Example.** Our route has 8 stops, so it has 7 segments. Programmers usually number things from
-0, so the stops are 0 (NDLS) to 7 (NGP) and the segments are 0 (NDLS→MTJ) to 6 (ET→NGP). Ravi
-travels from stop 2 (AGC) to stop 5 (BPL). He uses segments 2, 3 and 4: that is 5 − 2 = 3
-segments, ending one before his last stop's number.
+0, so the stops are 0 (NDLS) to 7 (NGP) and the segments are 0 (NDLS→MTJ) to 6 (ET→NGP). Segment
+number *i* is the stretch that starts at stop *i*. Ravi travels from stop 2 (AGC) to stop 5 (BPL),
+so he uses the segments that start at stops 2, 3 and 4: segments 2, 3 and 4. That is 5 − 2 = 3
+segments. He does not use segment 5, because segment 5 starts at Bhopal, where he gets off.
 
 **The technical version.** A route with N stops has N − 1 segments. A journey from stop *a* to stop
 *b* occupies segments *a* up to *b* − 1. Two journeys on the same berth clash exactly when they
-share at least one segment.
+share at least one segment. Two journeys that only touch at a stop (one gets off at Agra, the other
+gets on at Agra) do not clash.
 
 ### Bits and a bitmask
 
@@ -174,9 +195,11 @@ If the server dies after the `UPDATE`, the database never sees `COMMIT` and thro
 change away. That is called a **rollback**.
 
 **The technical version.** This all-or-nothing property is the "A" (atomicity) in **ACID**, the
-four guarantees transactional databases give. A transaction does not, by itself, stop another
-transaction from reading and changing the same row at the same time. The next two blocks are about
-that.
+four guarantees transactional databases give.
+
+One thing beginners often confuse: **a transaction is not a lock.** "All or nothing" says what
+happens if *your* booking fails halfway. It says nothing about *another* booking reading and
+changing the same row at the same time. The next two blocks are about that.
 
 ### A race, and a lost update
 
@@ -189,12 +212,12 @@ Tatkal morning.
 
 **Example.** Suppose each booking server did "read, then decide, then write" in separate steps:
 
-| Time | Ravi's server | Meera's server |
-|---|---|---|
-| 10:00:00.301 | reads berth 23: AGC→BPL free | |
-| 10:00:00.302 | | reads berth 23: AGC→BPL free |
-| 10:00:00.315 | writes "sold", adds Ravi | |
-| 10:00:00.318 | | writes "sold", adds Meera |
+| Time | Ravi's server | Meera's server | Berth 23, AGC→BPL |
+|---|---|---|---|
+| 10:00:00.301 | reads berth 23: AGC→BPL free | | free |
+| 10:00:00.302 | | reads berth 23: AGC→BPL free | free |
+| 10:00:00.315 | writes "sold", adds Ravi | | sold, 1 passenger |
+| 10:00:00.318 | | writes "sold", adds Meera | sold, 2 passengers |
 
 Both writes succeed. Berth 23 now has two passengers from AGC to BPL, and no error appeared anywhere.
 
@@ -211,15 +234,23 @@ any other transaction that wants to change that row waits until the first one fi
 **Why it exists.** It turns "at the same time" into "one after the other" for each row, which is
 what stops a lost update.
 
-**Example.** Ravi's instruction "mark AGC→BPL sold on berth 23 if still free" locks berth 23's row
-at 10:00:00.315. Meera's identical instruction arrives at .316 and waits. Ravi's transaction commits
-at .317 and the lock is released. Meera's instruction now runs, reads the row as it is after Ravi's
-change, finds the segments sold, and changes 0 rows. Meera waited one millisecond.
+**Example.** Here is the same moment as the race above, but each server now sends the one
+instruction from step 6, "mark AGC→BPL sold on berth 23 if still free":
+
+| Time | Ravi's instruction | Meera's instruction | Lock on berth 23 | Berth 23, AGC→BPL |
+|---|---|---|---|---|
+| 10:00:00.315 | starts, takes the lock | | Ravi | free |
+| 10:00:00.316 | marks the segments sold | arrives, waits | Ravi | sold (not yet committed) |
+| 10:00:00.317 | commits, lock released | | none | sold, Ravi |
+| 10:00:00.317 | | runs, reads the row after Ravi's change, finds the segments sold, changes 0 rows | Meera, briefly | sold, Ravi |
+
+Meera waited one millisecond, and the berth has exactly one passenger.
 
 **The technical version.** An `UPDATE` takes the lock automatically on every row it changes.
 `SELECT ... FOR UPDATE` takes the same lock while reading. A lock is held until the transaction
 commits or rolls back. A plain `SELECT` takes no lock and waits for nobody: in PostgreSQL and MySQL,
-reading never waits for writing, and writing never waits for reading.
+reading never waits for writing, and writing never waits for reading. That last rule is exactly
+why the race above happens: the two plain reads at .301 and .302 did not wait for anything.
 
 ### A hold
 
@@ -230,14 +261,20 @@ typed his UPI PIN (UPI is India's instant bank-to-bank payment system), every ot
 touched that row would wait for minutes. A hold sets the segments aside as ordinary data, so the
 lock can be released in milliseconds.
 
-**Example.** At 10:00:00.317 Ravi's transaction commits: berth 23's segments are marked sold, and
-his booking row says `HELD`, expires at 10:15:00. He pays at 10:03, and the row becomes
-`CONFIRMED`. If he had closed the app instead, a cleanup job would have seen the expired hold
-after 10:15 and marked segments 2 to 4 free again, in a new transaction.
+**Example.** Three things can happen after Ravi's booking commits at 10:00:00.317, when berth 23's
+segments are marked sold and his booking row says `HELD`, expires at 10:15:00:
+
+| What Ravi does | Booking status | Berth 23, segments 2 to 4 |
+|---|---|---|
+| Pays at 10:03 | `HELD` → `CONFIRMED` at 10:03 | sold to Ravi for good |
+| Closes the app | `HELD` → `EXPIRED` after 10:15, when a cleanup job notices | marked free again, in a new transaction |
+| Pays at 10:16, after the expiry | `EXPIRED`, then the late payment is handled | free, or already resold; Part 2 shows what happens to his money |
 
 **The technical version.** Locks last milliseconds and belong to the database; holds last minutes
-and belong to your application, as a status column and an `expires_at` column. Part 2 shows what
-happens when a payment arrives after its hold expired.
+and belong to your application, as a status column and an `expires_at` column.
+
+One thing beginners often confuse: **a held berth is not a locked berth.** Nobody waits for a hold.
+Other requests read berth 23 at once and see its segments as sold, so they move on to another berth.
 
 :::tip[If you stop here]
 - A berth is sold per **segment**, the stretch between two stops, so one berth can carry several
@@ -281,10 +318,10 @@ lakh is 150,000.
 | Berths on one long-distance train | about 1,300 (illustrative: 18 sleeping coaches × about 72 berths = 1,296) |
 | Stops on one route | 10 to 60, so 9 to 59 segments (one fewer than the stops) |
 | Requests per ticket at the peak | 10 to 20 (illustrative: search, availability, passenger details, payment, retries) |
-| Requests per second at the peak | 620 tickets × 10 to 20 requests = about 6,200 to 12,400 (illustrative) |
+| Requests per second at the peak | 620 tickets × 10 = 6,200, up to 620 × 20 = 12,400 (illustrative) |
 
-About 620 bookings a second is small for a database. The write rate is not the problem. Two other
-things are:
+What to notice: about 620 bookings a second is small for a database. The write rate is not the
+problem. Two other things are:
 
 1. **The writes are not spread out.** In the first seconds after 10:00 almost every write goes to
    a handful of popular trains, and within each train to one class and one quota. Many requests
@@ -299,13 +336,26 @@ of collapsing.
 
 ## The big picture
 
-Before the figure, one idea it depends on. When data is too big or too busy for one server, it is
-split into **shards**: slices of the data, each living on its own server. The field that decides
-which shard a row belongs to is the **partition key**. For example, if the partition key is "train
-+ date", every row for train 12627 on 24 October lives on one shard, and every row for train 12628
-on that date may live on another. A booking only ever touches one train on one date, so with this
-key every row a booking needs is on one server, and no booking ever has to lock rows on two
-servers at once.
+Before the figure, one idea it depends on.
+
+**What it is.** When data is too big or too busy for one server, it is split into **shards**:
+slices of the data, each living on its own server. The field that decides which shard a row
+belongs to is the **partition key**.
+
+**Why it exists.** One server can only do so much work. Splitting the data lets several servers
+share it, and if the split is chosen well, one request only ever needs one of them.
+
+**Example.** In the paper-chart picture, a shard is one desk in the reservation office, and the
+partition key decides which desk keeps which charts. Say the partition key is "train + date". Then
+every chart for train 12627 on 24 October sits on one desk, and the charts for train 12628 on that
+date may sit on another. A booking only ever touches one train on one date, so it only ever
+needs one desk.
+
+**The technical version.** With "train + date" as the partition key, every row a booking needs is
+on one server, and no booking ever has to lock rows on two servers at once. Which server owns which
+train-date is decided by a hash, covered later on this page.
+
+Now the figure. Follow the two paths: searches go one way, bookings another.
 
 <Figure caption="Reads and writes take different paths. Searches read availability from copies a few seconds old; every booking for one train and date goes to the one shard that owns it, which station counters write to as well.">
   <Architecture />
@@ -323,32 +373,63 @@ Reading the figure box by box:
   adding servers adds capacity.
 - **Read model.** A **cache** of availability: a copy of data kept where it can be served
   quickly, without asking the source every time. Searches read "43 left" from it, and it is a few
-  seconds old. If the
-  count is two seconds stale, a booking fails and the user sees the new count. Nothing is oversold,
-  because only the shard decides.
+  seconds old. If the count is two seconds stale, a booking fails and the user sees the new count.
+  Nothing is oversold, because only the shard decides.
 - **Inventory shard.** The one place that holds, for its train-dates, the berth bitmasks, the quotas
   and the waitlist, and the only place that decides who gets a berth.
 - **Payment gateway.** The outside service that talks to banks, UPI and card networks.
 - **Charting job.** A job that freezes the shard into the final passenger list hours before
   departure.
 
-The rest of the page is mostly the inside of the inventory shard.
+The rest of the page is mostly the inside of the inventory shard, one hard problem at a time. Each
+section answers the question the one before it leaves open.
 
 ## The hard parts
 
 ### One berth, many journeys: the inventory model
 
-Part 1 wrote a berth as `1100011`. This section shows how that becomes a number in a database row,
-and how one instruction answers "does this journey fit?".
+Part 1 wrote berth 23 as `1100011`. Two questions follow: why store it that way rather than
+something more obvious, and how does a row of bits become a database column?
+
+**Why it matters: the obvious design first.** Most people's first idea is a "seats left" counter,
+the way a cinema shows "43 seats left". But on a train, availability depends on the journey, so you
+would need one counter per journey. Our 8-stop route has a journey for every pair of a start stop
+and a later end stop. Pick the start (8 choices) and the end (7 choices left), which gives
+8 × 7 = 56 pairs; half of them have the end before the start, so 56 ÷ 2 = 28 journeys.
+
+Now Ravi books AGC→BPL, segments 2 to 4. Every journey that uses any of those segments has one
+berth fewer. Only two kinds of journey are untouched: those that stay inside NDLS to AGC (stops 0,
+1 and 2 give 3 journeys) and those that stay inside BPL to NGP (stops 5, 6 and 7 give 3 more). So
+one booking changes 28 − 3 − 3 = 22 counters, in one transaction, and every one of them is a row
+that other bookings also want to change. On a real route with 40 stops, the same count gives
+40 × 39 ÷ 2 = 780 journeys, and a booking in the middle of the route changes hundreds of counters.
+
+With a bitmask per berth, a booking changes one row, and availability for a journey is worked out
+when someone asks for it. Nothing else is stored.
+
+**The picture.** Think of each berth as a panel of seven light switches, one per segment: on means
+sold. A journey is a cardboard stencil with holes cut over the switches it needs. To check a berth,
+lay the stencil on its panel: if any switch showing through a hole is on, the journey does not fit.
+
+| In the picture | In the database |
+|---|---|
+| A panel of seven switches | One integer column, `mask`, in the berth's row |
+| A switch that is on | A bit that is 1: that segment is sold |
+| The stencil with holes over segments 2, 3 and 4 | The journey's mask, `need` = `0011100` |
+| "Any switch on under a hole?" | `mask & need`: zero means it fits |
+| Flipping on the switches under the holes | Booking: `mask = mask \| need` |
+| Flipping them off again | Cancelling: `mask = mask & ~need` |
 
 **How an integer holds bits.** A computer stores a whole number as a row of bits, and each position
 is worth a power of two: bit 0 is worth 1, bit 1 is worth 2, bit 2 is worth 4, bit 3 is worth 8, and
 so on, each double the one before. The number is the sum of the positions that are 1. Berth 23 has
-segments 0, 1, 5 and 6 sold, so it is stored as 1 + 2 + 32 + 64 = 99.
+segments 0, 1, 5 and 6 sold. Bit 5 is worth 32 and bit 6 is worth 64, so berth 23 is stored as
+1 + 2 + 32 + 64 = 99.
 
-On this page masks are written with segment 0 on the left, so that they line up with the route on a
-map. That is the reverse of how binary numbers are usually printed (largest position on the left);
-only the writing is reversed, not the number.
+One thing beginners often confuse: on this page masks are written with segment 0 on the **left**,
+so that they line up with the route on a map. Binary numbers are usually printed the other way
+round, largest position on the left, so a textbook would print 99 as `1100011` read from the right.
+Only the writing is reversed, not the number.
 
 **Three operations on masks.** Each one works on every position of two masks at once, in a single
 CPU instruction, and SQL databases support them on integers too:
@@ -359,30 +440,28 @@ CPU instruction, and SQL databases support them on integers too:
 | OR, `\|` | 1 where either is 1 | Mark a journey's segments as sold | `1100011 \| 0011100 = 1111111` |
 | AND NOT, `& ~` | Clear the positions that are 1 on the right | Free a cancelled journey's segments | `1111111 & ~0011100 = 1100011` |
 
-One more operation builds masks: a **shift**, written `x << k`, slides every bit k positions toward
-the higher segments. So `1 << 3` is a single 1 at segment 3.
+**One setup, four scenarios.** Every scenario starts from berth 23 as it is before 10:00,
+`1100011`, and changes one thing.
 
-**The table.** Store each berth's occupancy as one integer column. A `BIGINT` is a 64-bit integer,
-so it has room for 64 segments. (A **byte** is 8 bits, so a 64-bit integer takes 64 ÷ 8 = 8
-bytes; a KB, kilobyte, is about a thousand bytes, and a GB about a million KB.)
+| Scenario | Journey | `need` | `mask & need` | Result | `mask` after |
+|---|---|---|---|---|---|
+| 1. The normal case | AGC→BPL | `0011100` | `0000000` | fits, booked | `1111111` |
+| 2. Touching at a stop | VGLJ→BPL | `0000100` | `0000000` | fits, booked | `1100111` |
+| 3. One segment clashes | MTJ→GWL | `0110000` | `0100000` | does not fit: segment 1 is sold | `1100011` |
+| 4. Most segments clash | NDLS→NGP | `1111111` | `1100011` | does not fit: four segments sold | `1100011` |
 
-```sql
-CREATE TABLE berth (
-  train_date  TEXT,     -- partition key: '12627/2026-10-24'
-  coach       TEXT,     -- 'B2'
-  berth_no    INT,      -- 23
-  kind        TEXT,     -- LB, MB, UB, SL, SU
-  quota       TEXT,     -- GN, TQ, PQ, LD, ...
-  mask        BIGINT NOT NULL DEFAULT 0,   -- bit i = segment i sold
-  PRIMARY KEY (train_date, coach, berth_no)
-);
-```
+What to notice: scenario 2 ends at Bhopal, where the BPL→NGP passenger gets on, and still fits,
+because sharing a stop is not sharing a segment. Scenario 3 fails on a single bit. Here are
+scenarios 1 and 3 drawn out:
 
-The `kind` codes are the berth positions: lower, middle, upper, side lower, side upper. The `quota`
-codes are general (GN), Tatkal (TQ), pooled (PQ) and ladies (LD).
+<Figure caption="Berth 23 is sold NDLS–AGC and BPL–NGP. AGC–BPL ANDs to zero and fits; MTJ–GWL collides on one segment. One AND instruction answers 'is this berth free for this journey'.">
+  <SegmentMask />
+</Figure>
 
-**Building a journey's mask.** Ravi travels from stop 2 (AGC) to stop 5 (BPL), which is 5 − 2 = 3
-segments. We need three 1s, starting at segment 2. Three steps get there:
+**Building a journey's mask.** One more operation builds masks: a **shift**, written `x << k`,
+slides every bit k positions toward the higher segments. So `1 << 3` is a single 1 at segment 3.
+Ravi travels from stop 2 (AGC) to stop 5 (BPL), which is 5 − 2 = 3 segments. We need three 1s,
+starting at segment 2. Three steps get there:
 
 | Step | Value | Mask (segment 0 first) | Meaning |
 |---|---|---|---|
@@ -390,30 +469,40 @@ segments. We need three 1s, starting at segment 2. Three steps get there:
 | `− 1` | 7 | `1110000` | 8 − 1 = 7 = 1 + 2 + 4: three 1s at the bottom |
 | `<< 2` | 28 | `0011100` | slide them up to start at position 2 (AGC): segments 2, 3 and 4 |
 
-As a formula, for a journey from stop *a* to stop *b*: `need = ((1 << (b − a)) − 1) << a`.
+As a formula, for a journey from stop *a* to stop *b*: `need = ((1 << (b − a)) − 1) << a`. With
+*a* = 2 and *b* = 5 that is `((1 << 3) − 1) << 2` = `7 << 2` = 28, the value in the last row.
 
-With that, the three questions every booking asks are three one-line operations:
+**The table.** Store each berth's occupancy as one integer column. Here is the table, then what
+each line means:
 
-- the berth fits when `mask & need = 0` (no segment both sold and wanted);
-- booking it is `mask = mask | need`;
-- cancelling it is `mask = mask & ~need`.
+```sql
+CREATE TABLE berth (
+  train_date  TEXT,
+  coach       TEXT,
+  berth_no    INT,
+  kind        TEXT,
+  quota       TEXT,
+  mask        BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (train_date, coach, berth_no)
+);
+```
 
-Here are two of the three requests from the opening question, on berth 23:
+| Line | Example value | What it means |
+|---|---|---|
+| `train_date` | `'12627/2026-10-24'` | The partition key: which train on which date |
+| `coach`, `berth_no` | `'B2'`, `23` | Which berth |
+| `kind` | `LB` | The berth's position: lower, middle, upper, side lower or side upper (LB, MB, UB, SL, SU) |
+| `quota` | `TQ` | Which quota the berth belongs to: general (GN), Tatkal (TQ), pooled (PQ), ladies (LD) and others |
+| `mask BIGINT NOT NULL DEFAULT 0` | `99` | The bitmask. A `BIGINT` is a 64-bit integer, so it has room for 64 segments. A new berth starts at 0: every segment free |
+| `PRIMARY KEY (...)` | | One row per berth per train-date, and the database finds it in one lookup |
 
-<Figure caption="Berth 23 is sold NDLS–AGC and BPL–NGP. AGC–BPL ANDs to zero and fits; MTJ–GWL collides on one segment. One AND instruction answers 'is this berth free for this journey'.">
-  <SegmentMask />
-</Figure>
+A **byte** is 8 bits, so a 64-bit integer takes 64 ÷ 8 = 8 bytes. A 64-bit mask covers 64
+segments, which is a route of 64 + 1 = 65 stops. Longer routes use two integers, or a bit-string
+column type (PostgreSQL's `bit varying` supports `&` and `|`). Only stops where the train actually
+halts get a segment number.
 
-The third request, NDLS→NGP, needs all seven segments, `1111111`, and ANDs to `1100011` with berth
-23: four clashes, so it needs a berth that is empty for the whole route.
-
-**Why not keep a "seats left" counter per journey?** Because availability depends on the journey.
-With 40 stops, the number of different journeys is the number of ways to pick a start and a later
-end: 40 choices of start × 39 choices of end = 1,560, halved because the end must come after the
-start, which gives 780. One booking from stop 3 to stop 9 changes the count for every journey that
-overlaps segments 3 to 8, which is hundreds of counters updated in one transaction, all of them
-contended. With bitmasks, nothing is stored but the masks, and availability for a journey is
-computed when someone asks:
+**Availability, computed when asked.** "How many 3A Tatkal berths are free from AGC to BPL?" is one
+query, with `$need` = 28:
 
 ```sql
 SELECT count(*) FROM berth
@@ -426,95 +515,55 @@ takes a few nanoseconds (billionths of a second), so the scan takes a few **micr
 microsecond (µs) is a millionth of a second, and 1,000 µs make 1 ms. This is what the read model
 caches for popular journeys.
 
-A 64-bit mask covers 64 segments, which is a route of 64 + 1 = 65 stops. Longer routes use two
-integers, or a bit-string column type (PostgreSQL's `bit varying` supports `&` and `|`). Only stops
-where the train actually halts get a segment number.
-
 **Quotas are a property of the berth.** Each berth carries a quota tag, and the quota decides which
 requests may look at it: a Tatkal request scans only `TQ` berths. Some quotas are kept for
 passengers who board or leave at particular stations along the route. In this model such a berth is
 still one mask; its quota rule only filters which journeys may use it.
 
-Now watch the model work. Eight berths, seven segments, short journeys first and end-to-end ones
-after:
+Now watch the model work on a whole coach. Eight berths, seven segments, short journeys first and
+end-to-end ones after:
 
 <InventorySim mode="pack" />
 
-The grid shows the property that makes rail inventory harder than airline inventory: **free
-capacity is not the same as sellable capacity**. Ten free cells scattered across eight berths sell
-nothing to a passenger who needs one berth for all seven segments. A passenger cannot change berths
-at Gwalior, so the question is never "is every segment available somewhere" but "is one berth free
-for the whole journey". How the system chooses berths therefore decides how much of the train it can
-actually sell. We come back to that after the locks, because the two problems pull in opposite
-directions.
+The grid shows what makes rail inventory harder than airline inventory. One thing beginners often
+confuse: **free capacity is not the same as sellable capacity.** Ten free cells scattered across
+eight berths sell nothing to a passenger who needs one berth for all seven segments. A passenger
+cannot change berths at Gwalior, so the question is never "is every segment available somewhere"
+but "is one berth free for the whole journey". How the system chooses berths therefore decides how
+much of the train it can actually sell. That comes two sections from now, after the locks, because
+the two problems pull in opposite directions.
+
+One sentence to remember: **a berth is a row of switches, a journey is a stencil, and one AND
+decides whether the journey fits.**
 
 ### What exactly gets locked
 
-Every correct booking does three things: find a berth whose mask fits, set the bits, insert the
-passenger rows. Part 1 showed the race this invites and the row lock that puts the two requests in order. Here are
-the precise rules, then four ways to write the transaction.
+The inventory model says *whether* a journey fits a berth. The next question is the one from
+Part 1: when twelve requests want the same berths in the same millisecond, how is the booking
+transaction written so that no segment is sold twice and nobody waits long? There are four correct
+answers and one wrong one, and they are a lesson of their own, on
+[Four Ways to Lock a Berth](/case-studies/irctc-tatkal-booking-locking/). Here is the map.
 
-**Isolation levels.** An **isolation level** is a database setting that decides how much one
-transaction sees of other transactions' changes while it runs. It exists because seeing less is
-safer but makes transactions wait or fail more often, so databases let you choose. PostgreSQL's
-default is **read committed**: every statement sees the data that was committed at the moment that
-statement started. So between your `SELECT` at 10:00:00.301 and your `UPDATE` at .315, another
-transaction can commit a change to berth 23, and your `UPDATE` will not notice unless the
-`UPDATE` itself checks. MySQL's default is **repeatable read**, where a plain `SELECT` keeps seeing
-the data as it was at the transaction's first read, even after others commit. For this race it
-behaves the same way, because the naive write never re-checks anything.
+Every correct booking does three things: find a berth whose mask fits, set the bits, and insert the
+passenger rows. The ways differ in what makes a second request stay off the berth the first one is
+taking. In the paper-chart picture:
 
-**Two bets: pessimistic and optimistic.** Built from row locks, there are two ways to stop the lost
-update, and each is a bet about how often collisions happen:
+| Way | In the paper-chart picture | Who waits | What it costs |
+|---|---|---|---|
+| Read, work, write (wrong) | Two clerks each look at the chart, walk away to fill in forms, come back and both pencil in the same boxes | Nobody | Double bookings, with no error anywhere |
+| 1. Lock the coach | Only one clerk at a time may hold the coach's page | Everyone after the first, in a single line | With 15 ms of work each and 8 free berths, the 8th booking finishes after 8 × 15 ms = 120 ms, and the last four requests wait that long to hear "sold out" |
+| 2. Conditional update | A clerk pencils the boxes only if they are still empty; if not, picks another line | Nobody, except for about a millisecond on the row | Retries when many want the same "best" berth |
+| 3. `SKIP LOCKED` | A clerk skips any line another clerk is holding | Nobody | "Sold out" while a berth is about to come free; gets the first free line, not the best one |
+| 4. One writer per train-date | One clerk per train, serving people from a numbered token line | Each request, for microseconds | No locks at all, but you build crash recovery yourself |
 
-- **Pessimistic** locking bets a collision is likely, so it locks the row *before* reading the value
-  it will decide on (`SELECT ... FOR UPDATE`). The second transaction waits behind the first and,
-  when its turn comes, reads the new value. Nobody decides on stale data; the price is waiting.
-- **Optimistic** locking bets a collision is rare, so it reads without a lock and checks at write
-  time that nothing it depended on has changed. The classic check is a **version column**, a
-  number that goes up by one on every change. For example,
-  `UPDATE berth SET mask = ..., version = 8 WHERE id = 23 AND version = 7` changes one row if the
-  berth is still at version 7, and zero rows if someone else committed version 8 in between. Zero
-  rows means "you lost; read again and retry". Nobody waits; the price is retries.
+What to notice: all four correct ways stop double booking; they differ in who pays and how. The
+locking page runs all of them on the same twelve requests, with the state after every step.
 
-Here are the same two transactions, Ravi's and Meera's, with no locking, with the pessimistic bet
-and with the optimistic one:
+Two of them come back in the rest of this page, so here is each in one paragraph.
 
-<Figure caption="The same two transactions, three ways. Without locking, both read 'free' and both commit: a lost update. Pessimistic: the second waits for the lock and then sees the berth sold. Optimistic: both read, both try a conditional write, and the second learns from '0 rows' that it lost.">
-  <TwoTransactions />
-</Figure>
-
-| | Pessimistic | Optimistic |
-|---|---|---|
-| Lock taken | Before reading, until commit | Only during the final `UPDATE`, until commit |
-| The loser | Waits, then reads the new value | Gets 0 rows, re-reads and retries |
-| Cheap when | Collisions are frequent and the work inside is short | Collisions are rare |
-| Hurts when | Work inside the lock is slow: the line of waiters grows; locking several rows can leave two transactions waiting for each other (a deadlock, below) | Many requests want the same row: retries pile up and repeat work |
-
-The booking problem sits in the awkward middle: at most times of day collisions are rare, and at
-10:00:00 thousands of transactions want the same few hundred rows.
-
-**Wrong: read, work, write.** Read a fitting berth, compute the fare and build the passenger rows,
-then write `mask = mask | need`. This is the race from Part 1 in SQL. Under the defaults of both
-databases, two transactions read the same old mask, both decide berth 23 fits, and both write. The
-second `OR` does not fail: it sets the same bits again. The only symptom is two passenger rows on
-one segment.
-
-There are four correct ways to write the transaction. Here they are racing on the same burst of
-requests for one coach:
-
-<LockRaceSim />
-
-**1. Lock the coach (pessimistic).** `SELECT ... FROM berth WHERE coach = 'B2' FOR UPDATE` locks
-every row the query reads, so the next transaction waits until the first commits. It never
-oversells, and it is the first thing most people write. Its cost is that the coach becomes a
-single-file line. With 15 ms of work inside each transaction, the 12th request has 11 requests
-ahead of it, so it waits 11 × 15 ms = 165 ms before it even starts. At Tatkal volume, requests join
-the line faster than it empties. The lock covers the whole coach for a decision that touches one
-row.
-
-**2. Conditional update (optimistic).** Do the slow work first, then make the check and the take
-one statement. This is the instruction from Part 1, step 6:
+**The conditional update** is the instruction from Part 1, step 6, in SQL. The check and the take
+are one statement, so the database's row lock puts two requests in order and the second one sees
+the first one's bits:
 
 ```sql
 UPDATE berth SET mask = mask | $need
@@ -522,138 +571,97 @@ WHERE train_date = $1 AND coach = $2 AND berth_no = $3
   AND mask & $need = 0;          -- 1 row: it is yours. 0 rows: someone beat you; pick again.
 ```
 
-This is optimistic locking with a better check than a version column. A version column fails the
-write whenever *anything* on the berth changed, including a booking of MTJ→AGC, which does not touch
-Ravi's segments at all. The condition `mask & $need = 0` fails only if one of *Ravi's* segments was
-taken in between, so unrelated bookings on the same berth never cause a retry.
+**One writer per train-date** removes the locks instead of managing them. A **thread** is one
+sequence of instructions running inside a program; a server normally runs many at once. Locks exist
+because several threads may change the same rows at the same time. So send every booking for one
+train and date to one thread that keeps that train's masks in memory and handles requests one at a
+time from a **queue**, a line of waiting requests served in arrival order. No two decisions can
+overlap, so nothing needs locking. Before it replies "booked", the thread writes the decision to a
+**log** on disk, a file of decisions in order; a standby server reads the same log, so it holds the
+same masks and can take over if the first one dies. Deciding one booking takes about 1 to 2 µs, so
+one thread is far faster than one train's bookings need. This is the design we would choose for the
+shard in the architecture figure.
 
-Why is it safe at read committed, when the naive version was not? In PostgreSQL, when an `UPDATE`
-finds that another transaction has changed its row, or is in the middle of changing it, it waits for
-that transaction to finish, then re-checks the `WHERE` clause against the new version of the row
-before updating. In MySQL, an `UPDATE` always reads the latest committed version of the row and locks it. Either way,
-Meera's `UPDATE` sees Ravi's bits, the condition is false, and it updates zero rows.
+**One more guard that is not a lock.** An operation is **idempotent** when doing it twice has the
+same effect as doing it once. It matters because a user on a slow network taps "Book" twice, or the
+app retries after a timeout, and without protection that is two holds on two berths for one person;
+at Tatkal time the second hold takes a berth from someone else. The fix: the app generates one
+request ID per booking attempt, say `r-7f3a`, and sends it with every retry. The bookings table has
+a unique constraint on the request ID, so a second insert with `r-7f3a` fails, and the server
+returns the first booking instead of choosing a berth again.
 
-At PostgreSQL's repeatable read the same race ends differently: instead of re-checking, the database
-refuses with a **serialization failure**. SQL databases report errors as a five-character code
-called a SQLSTATE, and this one is `40001`. Your code must catch it and retry the transaction.
-
-The row lock is held only from the `UPDATE` to `COMMIT`, which is microseconds if nothing slow
-happens in between. The cost shows in the sim: everyone's first choice is the same "best" berth, so
-the losers retry, and retries grow with the number of requests for the same journey at once.
-
-**3. `FOR UPDATE SKIP LOCKED` (pessimistic, without the line).** Ask for a free berth and lock it,
-but skip rows that other transactions have locked instead of waiting for them:
-
-```sql
-SELECT coach, berth_no FROM berth
-WHERE train_date = $1 AND quota = 'TQ' AND mask & $need = 0
-ORDER BY coach, berth_no
-LIMIT 1
-FOR UPDATE SKIP LOCKED;
-```
-
-Twelve transactions at once get twelve different berths, with no waiting and no retries; job queues
-use this pattern to hand out work. There are two catches. When every fitting row is locked by
-someone else, the query returns nothing, so a request can be told "sold out" while a berth it could
-have had is held by a transaction that is about to roll back. And the berth you get is "the first
-unlocked one", not the best one, which matters a lot in the next section.
-
-**4. A single writer per train-date (no locks at all).** Locks exist because several threads may
-change the same rows at once. A **thread** is one sequence of instructions running inside a
-program; a server runs many threads at once so it can serve many requests together. Remove the
-"several" and the locks go with it: send every write for one train and date to one thread that owns
-that shard's masks in memory, and let it process requests one at a time from a **queue**, a line of waiting requests served in
-arrival order. No two
-decisions can overlap, so there is nothing to lock.
-
-Memory is lost in a crash, so before replying "booked", the thread appends the decision to a
-**durable log**: a file of decisions in order, from which the masks can be rebuilt by replaying
-it. "Durable" has a precise meaning. Writing to a file only puts the bytes in the operating
-system's memory; they reach the disk later. The **system call** (a request from a program to the operating system) **`fsync`** forces them onto the disk
-and waits until the disk confirms, which takes far longer than a mask scan.
-
-So the thread's speed is set by the disk, not by the deciding. Deciding one booking is a scan of a
-few hundred integers, about 1 to 2 µs. A second has 1,000,000 µs, so even at the slower 2 µs one
-thread could decide 1,000,000 ÷ 2 = 500,000 bookings a second, while the whole train has only 1,300
-berths.
-
-Now add the disk. Say one fsync takes 0.5 ms (an illustrative figure; it depends on the disk). With
-one fsync per booking, a second of 1,000 ms allows at most 1,000 ÷ 0.5 = 2,000 bookings. That is
-500,000 ÷ 2,000 = 250 times fewer than the deciding alone allows.
-
-The fix is **group commit**: collect every decision made in the last 2 ms, write them together,
-call fsync once, then reply to all of them. If 500 bookings arrive in those 2 ms, they cost one
-disk flush instead of 500, and each waits at most 2 ms longer. For **failover** (another server
-taking over when this one dies), a standby server reads the same log and replays it, so it holds the
-same masks and can take over. This is the design we would choose for the shard in the architecture
-diagram: the contention is naturally per train, and this removes it instead of managing it. The
-same idea, one thread processing an ordered input log, was described by the LMAX trading exchange
-in 2011.
-
-**What about `SERIALIZABLE`?** **Serializable** is the strictest isolation level: the database
-promises that running transactions at the same time gives the same result as running them one after
-another in some order. PostgreSQL keeps that promise by letting transactions run without waiting,
-recording which rows each one read and wrote, and at commit aborting any transaction whose reads and
-writes cannot fit into a one-at-a-time order. Ravi's and Meera's naive transactions cannot be put in
-any order (whichever went second would have seen the berth sold), so one of them is aborted with a
-serialization failure. It is correct, and it lets you write the naive code. The cost appears under
-exactly this workload: every transaction that read the same coach may conflict, so at 10:00 most of
-them abort and retry, and each retry repeats the slow work. Serializable is a good default for
-business logic where collisions are rare; for a known hot spot, a conditional update says what you
-mean and fails cheaply.
-
-**Make the booking request itself idempotent.** An operation is **idempotent** when doing it twice
-has the same effect as doing it once. It matters because a user on a slow network taps "Book"
-twice, or the app retries after a timeout, and without protection that is two holds on two berths
-for one person; at Tatkal time the second hold takes a berth from someone else. The fix: the app
-generates one request ID per booking attempt, say `r-7f3a`, and sends it with every retry. The
-bookings table has a unique constraint on the request ID, so a second insert with `r-7f3a` fails,
-and the server returns the first booking instead of choosing a berth again.
-
-:::caution[Group bookings and deadlocks]
-A Tatkal PNR can carry four passengers: four berths in one transaction. A **deadlock** is two
-transactions each waiting for a lock the other holds, so neither can ever continue. If request A
-locks berth 21 and then wants 22, while request B locked 22 and wants 21, that is a deadlock. The
-database detects it and kills one of them (PostgreSQL checks after `deadlock_timeout`, 1 s by
-default). Always lock rows in one fixed order (coach, then berth number), or take all four with one
-statement and check that it updated four rows, rolling back otherwise.
-:::
-
-**Never hold a lock across a payment.** This is the hold from Part 1, and now the reason is
-concrete: a row lock held for the one to five minutes a payment takes would make every conditional
-update on that berth wait for minutes. The booking transaction commits the hold (bits set, status
-`HELD`, an `expires_at`), which releases the lock. If payment does not arrive in time, an expiry job
-clears the bits in a new short transaction.
+One sentence to remember: **every safe booking makes "is it free?" and "take it" one step; the
+four ways differ only in whether the loser waits, retries, skips or never collides.**
 
 ### Choosing which berth
 
-The lock strategies above decide *whether* two requests collide. Allocation decides *which* berth
-each one gets, and it has three goals that conflict.
+Locking decides what happens when two requests want the *same* berth. The next question is which
+berth each request should want in the first place. It sounds like a detail. It decides how many
+passengers the train can carry.
 
-**Goal 1: keep long free runs whole.** Put each journey where it leaves the smallest free gap
-around it. This is the **best-fit** rule. Memory allocators, the part of a program that hands out
-pieces of memory, use it: given free gaps of 8 KB, 3 KB and 20 KB, a 3 KB request goes into the 3 KB
-gap, so the 20 KB gap stays whole for a large request later. Here the gaps are runs of free segments
-on each berth. A MTJ→AGC passenger should go on a berth that is already sold NDLS→MTJ and AGC
-onwards, not on an empty berth, which it would split into two shorter pieces nobody may want.
+**The picture.** Think of two meeting rooms and one day of bookings. Room A is booked 9 to 10,
+room B is empty. A request comes in for 10 to 11. You could put it in either room. If you put it in
+room B, you have now cut the only empty room, and an all-day workshop that asks next has nowhere
+to go. If you put it in room A, right after the existing meeting, room B stays empty for the
+workshop.
 
-Here is the cost of ignoring it, on the same journeys. The top grid uses best-fit; the bottom one
-puts each journey on any berth that fits, at random:
+| In the picture | On the train |
+|---|---|
+| A meeting room | A berth |
+| An hour of the day | A segment |
+| A meeting from 10 to 11 | A short journey, such as MTJ→AGC |
+| The all-day workshop | A passenger travelling the whole route, NDLS→NGP |
+| Putting the meeting next to an existing one | **Best-fit**: put each journey where it leaves the smallest free gap around it |
+
+**One setup, the same requests, two rules.** Two berths on our 7-segment route. Berth A is sold
+NDLS→MTJ (`1000000`); berth B is empty (`0000000`). Two requests arrive in order: MTJ→AGC
+(segment 1), then NDLS→NGP (all seven segments).
+
+To score "the smallest free gap", count the free segments that would be left on either side of the
+journey in the free stretch it lands in:
+
+- On berth A, segment 1's free stretch runs from segment 1 to segment 6. Nothing is left before
+  the journey and segments 2 to 6 are left after it: 0 + 5 = 5 free segments left over.
+- On berth B, the free stretch is the whole route. Segment 0 is left before and segments 2 to 6
+  after: 1 + 5 = 6.
+
+Best-fit picks the smaller number, berth A. The other rule, "any berth that fits", might pick B.
+Here is the same input under both rules:
+
+| After request | Best-fit: A | Best-fit: B | Any fitting berth: A | Any fitting berth: B |
+|---|---|---|---|---|
+| Start | `1000000` | `0000000` | `1000000` | `0000000` |
+| 1. MTJ→AGC | `1100000` (booked here) | `0000000` | `1000000` | `0100000` (booked here) |
+| 2. NDLS→NGP | `1100000` | `1111111` (booked here) | clash on segment 0 | clash on segment 1: **turned away** |
+
+What to notice: both rules sold the short journey, and both trains have the same number of free
+cells after it. Only best-fit kept one berth free for the whole route, so only best-fit could sell
+the long journey.
+
+One thing beginners often confuse: **best-fit does not mean the best berth for the passenger.** It
+means the berth where this journey wastes the least of the train. The passenger's own wishes come
+in later, as a second rule.
+
+Now the same idea on a whole coach. The top grid uses best-fit; the bottom one puts each journey on
+any berth that fits, at random:
 
 <InventorySim mode="compare" />
 
-With ten short journeys first and eight end-to-end requests after, packing turns away 4 of the 8
+With ten short journeys first and eight end-to-end requests after, best-fit turns away 4 of the 8
 end-to-end passengers. Spreading the same journeys over any fitting berth turns away 6 of the 8, and
 leaves almost twice as many cells empty: 28 against 15. To check this was not one lucky run, we ran
-the same setup 500 times with different random journeys: on average, packing still had room for
+the same setup 500 times with different random journeys: on average, best-fit still had room for
 3.9 of the 8 end-to-end passengers, and random spreading for 1.4.
 
-Spreading is exactly what `SKIP LOCKED` and "pick a random free berth to avoid contention" do.
-**The trick that removes waiting on locks is the one that wastes the most berths.** This is the
-strongest argument for the single-writer shard: one thread can run best-fit over the whole train
-with no contention at all.
+This is where locking and allocation pull against each other. Spreading is exactly what
+`SKIP LOCKED` does (it hands out the first berth nobody else is holding, not the tightest one), and
+what "pick a random free berth so requests don't collide" does. **The trick that removes waiting on
+locks is the one that wastes the most berths.** This is the strongest argument for one writer per
+train-date: one thread can run best-fit over the whole train with nobody to collide with.
 
-**Goal 2: respect the passenger.** Preferences (lower, side, window) are soft: the system tries but
+Best-fit is the first of three goals. The other two:
+
+**Respect the passenger.** Preferences (lower, side, window) are soft: the system tries but
 may not manage. Some are rules: the reservation system automatically considers senior citizens and
 women aged 45 and over for lower berths even if they did not ask, subject to availability, and each
 coach keeps a small number of lower berths for them, about 6–7 in Sleeper, 4–5 in 3A and 3–4 in
@@ -661,11 +669,11 @@ coach keeps a small number of lower berths for them, about 6–7 in Sleeper, 4�
 A group of four wants the same **bay** (the block of berths facing each other) of one coach, not four
 coaches.
 
-**Goal 3: be fast and give the same answer every time.** The allocation runs while the row is
-being decided, so it must be a short scan with a score, not a search. A workable score for each
-candidate berth, lowest wins:
+**Be fast and give the same answer every time.** The choice is made while the booking is being
+decided, so it must be a short scan with a score, not a search. A workable score for each candidate
+berth, lowest wins:
 
-1. the free run left around the journey (tightest fit first);
+1. the free segments left over around the journey (tightest fit first, as above);
 2. a penalty if the passenger needs a lower berth and this is not one;
 3. a penalty if this berth is not in the same bay as the rest of the group;
 4. the berth number, to break ties the same way every time.
@@ -679,14 +687,19 @@ do, and to target over 1.5 lakh (150,000) bookings a minute
 ([Tribune, 2026](https://www.tribuneindia.com/news/india/just-like-airlines-now-you-can-choose-your-seat-when-travelling-by-train),
 [PIB, August 2026](https://static.pib.gov.in/WriteReadData/specificdocs/documents/2026/aug/doc202686945401.pdf)).
 How that system allocates is not public. In our model, letting thousands of people click the same
-lower berths at 10:00 turns those rows into hot spots, rows that many requests hit at once: conditional updates fail far more often, and
-the interface needs a fast fallback ("that berth is gone; we gave you B2-31, also lower").
+lower berths at 10:00 turns those rows into **hot spots**, rows that many requests hit at once:
+conditional updates fail far more often, and the interface needs a fast fallback ("that berth is
+gone; we gave you B2-31, also lower").
+
+One sentence to remember: **which berth you give a short journey decides whether a long journey
+can be sold later, so pack journeys tight.**
 
 ### RAC, waitlist and charting
 
-When no berth fits, the booking can still succeed, as **RAC** (reservation against cancellation)
-or on the **waitlist** (WL). Both are queues with segment ranges, and both have races that a naive
-design gets wrong.
+Best-fit packs the train well, but some requests still find no berth. What happens to them? The
+booking can still succeed, as **RAC** (reservation against cancellation) or on the **waitlist**
+(WL). Both are lines of people with journeys attached, and both have a race that a naive design
+gets wrong.
 
 **RAC is half a berth.** An RAC passenger shares a side lower berth (the berth along the corridor,
 which is a seat by day) with another RAC passenger
@@ -696,139 +709,247 @@ booking is then the same allocation problem on slots instead of berths. Promotio
 freed berth goes to an RAC passenger first, and the slot that passenger leaves goes to the first
 waitlisted passenger who fits.
 
-**The waitlist is not first in, first out.** A cancellation frees some segments of one berth. Only
-waitlisted journeys that fit entirely inside those segments can use them. In the figure, the
-AGC→BPL passenger cancels, freeing segments 2 to 4:
+**The picture for the waitlist.** Think of a shoe shop where people wait for a sold-out shoe, in
+order of arrival. When a pair is returned, the shopkeeper goes down the list in order, but gives the
+pair to the first person it fits, not to the first person on the list.
+
+| In the shoe shop | On the train |
+|---|---|
+| The list of waiting customers, in order | The waitlist: WL 1, WL 2, WL 3, ... |
+| A customer's shoe size | A waitlisted passenger's journey, as a mask |
+| A returned pair | The segments a cancellation frees on one berth |
+| "Does it fit?" | Does the journey lie entirely inside the freed segments? |
+
+**One setup, walked in order.** The AGC→BPL passenger on berth 23 cancels, which frees segments 2
+to 4: freed = `0011100`. Four people are waiting. The system walks the list in order; a journey fits
+when every segment it needs is in the freed set, and a passenger who fits takes those segments out
+of it:
+
+| Step | Waiting passenger | Needs | Inside the freed set? | Freed set after |
+|---|---|---|---|---|
+| Start | | | | `0011100` |
+| 1 | WL 1, NDLS→NGP | `1111111` | no: needs segments 0, 1, 5, 6 too | `0011100` |
+| 2 | WL 2, AGC→GWL | `0010000` | yes: confirmed | `0001100` |
+| 3 | WL 3, MTJ→BPL | `0111100` | no: segment 1 was never freed | `0001100` |
+| 4 | WL 4, GWL→BPL | `0001100` | yes: confirmed | `0000000`, stop |
 
 <Figure caption="The AGC–BPL passenger cancels. WL 1 needs the whole route and WL 3 starts one stop early, so neither fits. WL 2 and WL 4 do, and confirm ahead of them. Waitlist numbers are an order of consideration, not a promise of order of confirmation.">
   <WaitlistSegments />
 </Figure>
 
-So the promotion step is: walk the waitlist in order, give each entry the best-fitting freed range
-it fits in, and stop when the freed bits are used up. This is why a WL 12 ticket can confirm while
-WL 3 does not, which passengers often take as a bug.
+One thing passengers often confuse: **the waitlist is not first in, first out.** Its numbers are the
+order in which people are *considered*, not the order in which they are *confirmed*. That is why a
+WL 12 ticket can confirm while WL 3 does not, which passengers often take as a bug. In code, "inside
+the freed set" is one more mask operation: `need & ~freed = 0`, meaning no needed segment is
+outside the freed ones.
 
-**The race: a fresh booking against the waitlist.** When a passenger cancels at 10:00:05, both the
-promotion job and a brand-new Tatkal request want the freed bits. If the cancellation clears the
-bits in one transaction and the promotion runs in a later one, the new booking can slip in between,
-and the people who have been waiting lose a berth they were owed. Two fixes: do the cancellation
-and the promotions **in the same transaction**, so the bits are never visibly free; or, with the
-single-writer shard, process the cancellation and its promotions as one event before taking the
-next request.
+**The race: a fresh booking against the waitlist.** Now the next question: the cancellation and
+the promotion are two pieces of work, so what can happen between them? Here is the same
+cancellation, written two ways. At 10:00:05 the NDLS→BPL passenger on berth 23 cancels, and WL 1 is
+waiting for AGC→GWL. At the same moment, a new Tatkal request for AGC→GWL arrives.
+
+| Time | Two transactions | One transaction |
+|---|---|---|
+| 10:00:05.000 | Cancellation commits: segments 0 to 4 free on berth 23 | Cancellation starts, frees segments 0 to 4, gives AGC→GWL to WL 1, commits |
+| 10:00:05.001 | New request reads berth 23, sees AGC→GWL free, books it | New request reads berth 23, sees AGC→GWL sold to WL 1, tries another berth |
+| 10:00:05.010 | Promotion runs: AGC→GWL already gone; WL 1 still waits | Nothing left to do |
+
+What to notice: in the left column, the freed segments were visible to everyone for a few
+milliseconds, and a newcomer took the berth that the waiting passenger was owed. The fix is the
+right column: do the cancellation and the promotions **in the same transaction**, so the segments
+are never visibly free. With one writer per train-date, the same fix is to process the cancellation
+and its promotions as one event before taking the next request.
 
 **Caps.** The railways cap the waitlist at 60% of the berths in AC classes and 30% in non-AC
 classes, and officials have said only about 20–25% of waitlisted tickets usually confirm
 ([PTI via The Week, June 2025](https://www.theweek.in/wire-updates/national/2025/06/29/del48-rail-enhances-waiting-list.html)).
-For a 3A class with 100 berths on a train, 60% of 100 = 60 waitlist places. The cap is a limit on
-the length of the queue per train, class and quota, so it must be checked in the same transaction
-that adds to the queue; checked anywhere else, two requests at once both see 59 and both add one.
+For a 3A class with 100 berths on a train, 60% of 100 is 60 ÷ 100 × 100 = 60 waitlist places. The
+cap is a limit on the length of the line per train, class and quota, so it has the same race as a
+berth: two requests at once both count 59 places taken, both add one, and the list ends at 61. It
+must be checked in the same transaction that adds to the list.
 
-**Charting is a batch job (a job that runs once over all the data) that turns live state into a
-fixed list.** The first chart is prepared at
-least 8 hours before departure
+**Charting is the end of the line.** Charting is a **batch job**, a job that runs once over all the
+data, that turns live state into a fixed passenger list. The first chart is prepared at least 8
+hours before departure
 ([All India Radio, 2025](https://www.newsonair.gov.in/railway-board-to-prepare-reservation-charts-8-hours-prior-to-train-departure));
 a second chart is prepared up to 30 minutes before departure
 ([Deccan Herald, 2020](https://www.deccanherald.com/india/railways-to-restore-system-of-issuing-second-reservation-charts-30-minutes-before-departure-of-trains-898230.html)).
 At charting, online tickets that are still fully waitlisted are cancelled and refunded
 ([IANS, 2023](https://ianslive.in/navigating-railway-ticket-cancellations--20231130124042)). In our
-model, charting is: stop accepting waitlist entries, run the final promotions, take a snapshot (a
-frozen copy) of the masks, generate the chart from the snapshot, and switch the shard into a "current booking" mode
-that sells only from the leftover bits. Taking the snapshot inside one transaction, or as one event
-on the single writer, is what makes the chart agree with the last booking before it.
+model, charting is five steps: stop accepting waitlist entries, run the final promotions, take a
+**snapshot** (a frozen copy) of the masks, generate the chart from the snapshot, and switch the shard
+into a "current booking" mode that sells only from the leftover bits. Taking the snapshot inside one
+transaction, or as one event on the single writer, is what makes the chart agree with the last
+booking before it.
+
+One sentence to remember: **the waitlist is considered in order but confirmed by fit, and a
+cancellation must hand its segments over in the same step that frees them.**
 
 ### Routing every write to one owner
 
-The single-writer design and the read model both depend on two things: knowing which shard owns a
-train-date, and keeping the read side close to the truth.
+The single writer and the read model both raise a practical question: with thousands of
+train-dates, how does a booking server know which shard owns train 12627 on 24 October, and what
+happens when you add a shard?
 
 **How many owners?** Bookings open 60 days ahead
 ([All India Radio, 2024](https://www.newsonair.gov.in/railways-reduces-time-limit-for-advance-ticket-booking-from-120-to-60-days)).
 Say 3,000 reserved train services run each day (an illustrative number). Then 3,000 trains × 60
 days = 180,000 train-dates are open for booking at any time. Each needs its masks (1,300 berths × 8
-bytes = 10,400 bytes, about 10 KB) plus its bookings and waitlist, say 300 KB in all (illustrative).
-In total that is 180,000 × 300 KB = 54,000,000 KB. A GB is about a million KB, so that is
-54,000,000 ÷ 1,000,000 = about 54 GB, which fits in the memory of a few
-ordinary servers.
+bytes = 10,400 bytes, about 10 KB, where a KB, kilobyte, is about a thousand bytes) plus its
+bookings and waitlist, say 300 KB in all (illustrative). In total that is 180,000 × 300 KB =
+54,000,000 KB. A GB is about a million KB, so that is 54,000,000 ÷ 1,000,000 = about 54 GB, which
+fits in the memory of a few ordinary servers.
 
-**Which shard owns a train-date?** The usual tool is a **hash function**: a recipe that turns any
-input into a number that looks random but is always the same for the same input. It exists so that
-keys spread evenly over shards without a lookup table. For example, the text `12627/2026-10-24`
-might hash to 9,071. The obvious mapping is `hash mod N`: the remainder after dividing by the number
-of shards. With 4 shards, 9,071 mod 4 = 3 (9,071 = 4 × 2,267 + 3), so shard 3.
+**A hash function.** **What it is:** a recipe that turns any input into a number that looks random
+but is always the same for the same input. **Why it exists:** so that keys spread evenly over
+shards without anyone keeping a lookup table. **Example:** the text `12627/2026-10-24` might hash
+to 9,071, every time. **The technical version:** booking servers compute the hash of the partition
+key and map that number to a shard.
 
-That mapping has a flaw. Add a fifth shard and 9,071 mod 5 = 1 (9,071 = 5 × 1,814 + 1): the
+**The obvious mapping, and why it breaks.** The obvious mapping is `hash mod N`: the remainder
+after dividing by the number of shards. With 4 shards, 9,071 mod 4 = 3 (because 9,071 = 4 × 2,267
++ 3), so shard 3. Add a fifth shard and 9,071 mod 5 = 1 (because 9,071 = 5 × 1,814 + 1): the
 train-date moves to shard 1. Most train-dates move like this. Look at the hash values 0 to 19: only
 0, 1, 2 and 3 give the same remainder for 4 and for 5, so 4 out of every 20 values stay, which is 1
-in 5. The other 16 out of 20, which is 4 in 5, change shards at once.
+in 5. The other 16 out of 20, which is 4 in 5, change shards at once, and each move means copying
+that train-date's data while people are booking it.
 
-**Consistent hashing** avoids that. Picture all possible hash values arranged on a circle. Each
-shard is placed at a few points on the circle, and each train-date belongs to the next shard point
-clockwise from its own hash. Adding a fifth shard only takes over the train-dates that fall right
-before its new points, about one in five, and the rest stay where they were. The booking servers
-keep the result in a cached routing table.
+**The picture: consistent hashing.** Picture a clock face numbered 0 to 99 instead of 1 to 12.
+Each shard stands at a point on the dial. Each train-date's hash also lands on a point, and the
+train-date belongs to the first shard you meet walking clockwise from it. Adding a shard puts one
+more person on the dial; only the train-dates right before their new spot change owner.
+
+| In the picture | In the system |
+|---|---|
+| The clock face, 0 to 99 | Every possible hash value, arranged in a circle (real rings use the full range of the hash) |
+| A shard standing at 35 | A shard placed at hash position 35 |
+| A train-date's point on the dial | The hash of its partition key |
+| Walk clockwise to the first shard | The owner of that train-date |
+
+**Same input, two mappings.** Five train-dates hash to 7, 23, 40, 58 and 90. Four shards stand at
+10 (S0), 35 (S1), 60 (S2) and 85 (S3). Then a fifth shard, S4, is added at 50. For `mod`, the shard
+is the remainder; on the ring, it is the next shard clockwise (90 walks past 99 and wraps round to
+10):
+
+| Hash | `mod 4` | `mod 5` | Ring, 4 shards | Ring, S4 added at 50 |
+|---|---|---|---|---|
+| 7 | 3 | 2 (moved) | S0 (at 10) | S0 |
+| 23 | 3 | 3 | S1 (at 35) | S1 |
+| 40 | 0 | 0 | S2 (at 60) | S4 (at 50, moved) |
+| 58 | 2 | 3 (moved) | S2 (at 60) | S2 |
+| 90 | 2 | 0 (moved) | S0 (wraps to 10) | S0 |
+
+What to notice: adding one shard moved 3 of the 5 train-dates under `mod`, and 1 of the 5 on the
+ring, the one that sat between 35 and 50. Real systems place each shard at many points on the
+ring, not one, so that each shard owns a fair share. The booking servers keep the result in a
+cached routing table.
 
 **Hot shards are expected, not a bug.** At 10:00 the train-dates for tomorrow's popular trains are
 hot, and everything else is quiet. Because each train-date has one owner, a hot one cannot be split
 across machines. It does not need to be: one train has about 1,300 berths to choose from, and the
-single writer decides among them in memory, in microseconds per booking. What must not happen is two hot train-dates
-landing on one weak shard. Assign tomorrow's known popular trains to separate shards the evening
-before, which the railway can do because it knows its own timetable.
+single writer decides among them in memory, in microseconds per booking. What must not happen is two
+hot train-dates landing on one weak shard. Assign tomorrow's known popular trains to separate shards
+the evening before, which the railway can do because it knows its own timetable.
 
 **Keeping the read model fresh.** The shard publishes every committed change (berth, bits, quota) to
 a **change stream**: an ordered feed of changes that other systems can read, such as a Kafka topic
-(Kafka is a widely used system for such feeds) or the database's own change log. Here the durable
-log can be the change stream. The read model applies the changes and recomputes availability only
-for the journeys people actually search. Computing all 780 journeys per class per train on every
-change is wasted work; computing "AGC→BPL, 3A, TQ" when someone searches it, then caching it for a
-second or two, costs one scan. Under the Tatkal spike, that cache answers thousands of identical
-searches per popular journey.
+(Kafka is a widely used system for such feeds) or the database's own change log. Here the single
+writer's log can be the change stream. The read model applies the changes and recomputes
+availability only for the journeys people actually search. Computing all 780 journeys per class per
+train on every change is wasted work; computing "AGC→BPL, 3A, TQ" when someone searches it, then
+caching it for a second or two, costs one scan. Under the Tatkal spike, that cache answers thousands
+of identical searches per popular journey.
+
+One sentence to remember: **every train-date has exactly one owner, found by a hash on a ring, so
+adding a shard moves only a small slice of trains.**
 
 ### Surviving 10:00:00
 
-At 10:00:00 a popular train's shard gets most of its day's booking requests in a few seconds, and
-the site gets many times its normal searches. The railways' own controls work on the demand. AC and
-non-AC Tatkal open an hour apart. Booking agents are barred for the first 30 minutes. Since July
-2025, Tatkal users must verify themselves with Aadhaar, India's national identity number, and an
-**OTP** (a one-time password sent to the phone)
+We now have a shard that decides fast. The next question is what happens when far more people
+arrive than it can serve. At 10:00:00 a popular train's shard gets most of its day's booking
+requests in a few seconds, and the site gets many times its normal searches.
+
+**The railways' own controls work on the demand.** AC and non-AC Tatkal open an hour apart. Booking
+agents are barred for the first 30 minutes. Since July 2025, Tatkal users must verify themselves
+with Aadhaar, India's national identity number, and an **OTP** (a one-time password sent to the
+phone)
 ([All India Radio, June 2025](https://www.newsonair.gov.in/railways-announces-new-rules-for-tatkal-tickets-aadhaar-based-otp-authentication-must-from-july-1)).
 The Ministry has said bots made up to half the login attempts in the first five minutes of Tatkal
 before its anti-bot work ([IANS, June 2025](https://ianslive.in/indian-railways-ai-system-cracks-down-on-25-crore-suspicious-user-ids--20250604161204)).
 
-On the system side, four mechanisms matter, in order:
+**The picture.** A shop on the first morning of a festival sale. Without a guard, the whole crowd
+pushes in at once, nobody can reach the counter, and the shopkeepers spend their time saying "wait"
+instead of selling. With a guard at the door handing out numbered tokens and letting in as many
+people as the counters can serve, the same shop sells faster, and the people outside are told
+early when the stock is gone.
+
+| At the shop | In the booking system |
+|---|---|
+| The crowd at opening time | Users arriving at 10:00:00 |
+| The guard letting in a few at a time | The **waiting room** at the edge |
+| A numbered token that cannot be faked | A **signed** place in line: a token the edge can check it issued, so nobody can forge an earlier place |
+| The counters | The inventory shard |
+| A "sold out" board at the door | A sold-out summary kept in memory |
+| The price list on the wall | The read model, for searches |
+
+**Why it matters, before how.** The sim below runs the same minute twice, on the same arrivals:
+the top lane with every user talking to the booking servers at once, the bottom lane with a waiting
+room in front.
+
+<TatkalRushSim mode="compare" />
+
+What you saw: without the room, most of the servers' work goes to requests whose users have
+already given up or are about to be turned away; with it, nearly all of the work is useful, and
+the berths sell faster.
+
+**How it works: four mechanisms, in order.**
 
 1. **Admission control.** **Admission control** means deciding at the door how many requests to let
-   in, so the system behind the door only gets work it can finish. Here, the waiting room at the
-   edge gives each user a **signed** place in line (a token the edge can check it issued, so nobody
-   can forge an earlier place) and lets users through at the rate the shards can commit. A user
-   turned away by the waiting room costs the edge a few bytes; a user turned away by the database
-   cost it a transaction.
+   in, so the system behind the door only gets work it can finish. The waiting room gives each user
+   a signed place in line and lets users through at the rate the shards can commit. A user turned
+   away by the waiting room costs the edge a few bytes; a user turned away by the database cost it
+   a transaction.
 2. **Fail fast in memory.** Once the Tatkal quota of 3A on a train is gone for most journeys, the
-   shard keeps a "sold out" summary per class and quota and rejects requests without touching a row.
-   Take a train with 96 Tatkal 3A berths and 20,000 interested users (illustrative). At most 96 of
-   the 20,000 can get a berth; 96 ÷ 20,000 = 0.0048, which is 0.48%. The other 100% − 0.48% = 99.52% of
-requests end at the summary, without touching a row.
+   shard keeps a "sold out" summary per class and quota and rejects requests without touching a
+   row. Take a train with 96 Tatkal 3A berths and 20,000 interested users (illustrative). At most 96
+   of the 20,000 can get a berth: 96 ÷ 20,000 = 0.0048, which is 0.48%. The other
+   100% − 0.48% = 99.52% of requests end at the summary, without touching a row.
 3. **Reads off the write path.** Availability comes from the read model. A stale count costs one
    failed booking attempt; reading the shard for every search would cost the shard.
 4. **No retries from the client.** A booking that loses a race is retried inside the shard (pick
    the next berth), never by asking the user to resubmit the whole flow, which would multiply the
    requests.
 
-The sim below shows the first mechanism on its own: the same minute with and without a waiting
-room.
+One thing beginners often confuse: **a waiting room does not make the system faster.** The shard
+commits bookings at the same rate either way. What changes is that its time goes only to requests
+somebody is still waiting for, instead of being shared with requests that will fail.
 
-<TatkalRushSim mode="compare" />
+One sentence to remember: **at 10:00 you cannot serve everyone, so decide at the door who goes
+next, and say "sold out" before the database has to.**
 
 ### Payments: when money leaves but no ticket arrives
 
-The berth is in the railway's database; the money is in the passenger's bank. No transaction can
-cover both, because they are different systems run by different organisations.
+The last question is the one passengers fear most: what if the money leaves the bank and no ticket
+arrives? The berth is in the railway's database; the money is in the passenger's bank. No
+transaction can cover both, because they are different systems run by different organisations.
 
-A **saga** is the pattern for a business action that spans such systems: a sequence of steps, each
-committed on its own, where every step that can be undone has a **compensating step** that undoes
-it if a later step fails. It exists because the all-or-nothing of a transaction is not available
-across systems, so you build it from steps and undo-steps. The booking is a small saga: hold the
-berth (a local commit), take the payment (at the bank), then confirm the booking (a local commit).
-If the payment succeeded but the confirmation cannot happen, the compensation is a refund.
+**The picture.** A travel agent books you a hotel and then a flight. If the flight turns out to be
+full, the agent does not leave you with a hotel in a city you cannot reach: they cancel the hotel.
+Each booking was final on its own; the agent undoes the first one because the second failed.
+
+| In the picture | In the booking system |
+|---|---|
+| The whole trip | One booking, from hold to ticket |
+| Booking the hotel | Holding the berth (a local commit) |
+| Booking the flight | Taking the payment (at the bank) |
+| Cancelling the hotel because the flight failed | Releasing the hold, or refunding the money |
+
+This pattern has a name. A **saga** is a sequence of steps for one business action, each committed
+on its own, where every step that can be undone has a **compensating step** that undoes it if a
+later step fails. It exists because the all-or-nothing of a transaction is not available across
+systems, so you build it from steps and undo-steps. The booking is a small saga: hold the berth,
+take the payment, then confirm the booking. If the payment succeeded but the confirmation cannot
+happen, the compensation is a refund.
 
 The bank tells us about a payment through a **callback**: the payment gateway calls a URL on our
 server to report "payment `P-88213` succeeded". The trouble is timing. The hold and the payment run
@@ -839,20 +960,17 @@ on two separate clocks:
 </Figure>
 
 In the figure, the hold runs from 10:00 to 10:15, the money leaves at 10:02, and the bank's
-confirmation arrives at 10:16, one minute after the berth went back. There are four failures to
-design for:
+confirmation arrives at 10:16, one minute after the berth went back. That is one of four failures to
+design for. Each gets one rule:
 
-- **Late success.** The callback arrives after the hold expired. Try the allocation again for the
-  same journey; if a berth fits, confirm; otherwise refund at once and record why.
-- **Duplicate callback.** The gateway sends the same callback twice. The handler looks up the
-  payment ID first, and a repeat gets the same answer and does nothing. This is an
-  [idempotency key](/messaging/idempotency-keys/): the payment ID is the primary key of an outcomes
-  table.
-- **Lost callback.** The callback never arrives. **Reconciliation** is a job that compares our
-  records with the gateway's: every few minutes it asks the gateway for successful payments and
-  settles any it has no outcome for, through the same handler.
-- **Ambiguous timeout.** The app does not know whether the payment went through. It asks the server
-  for the status by payment ID, and never retries the payment itself.
+| Failure | What happened | The rule |
+|---|---|---|
+| Late success | The callback arrives after the hold expired | Try the allocation again for the same journey; if a berth fits, confirm; otherwise refund at once and record why |
+| Duplicate callback | The gateway sends the same callback twice | Look up the payment ID first; a repeat gets the same answer and does nothing. This is an [idempotency key](/messaging/idempotency-keys/): the payment ID is the primary key of an outcomes table |
+| Lost callback | The callback never arrives | **Reconciliation**: a job that compares our records with the gateway's. Every few minutes it asks the gateway for successful payments and settles any it has no outcome for, through the same handler |
+| Ambiguous timeout | The app does not know whether the payment went through | Ask the server for the status by payment ID; never retry the payment itself |
+
+The code at the end of this page runs all four, with the state after each one.
 
 The bank side has its own deadline: the Reserve Bank of India's rule for failed transactions, issued
 in 2019 and still the rule in force, requires failed debits to be reversed within one to five days
@@ -866,137 +984,170 @@ or a refund of money that bought a berth. Fix stuck payments only by replaying t
 idempotent handler.
 :::
 
+One sentence to remember: **money and berths live in different systems, so every payment is
+settled by one idempotent handler, and a reconciliation job catches whatever the callbacks miss.**
+
 ## When things go wrong
 
 | Failure | What users see | Design response |
 |---|---|---|
 | Expiry job runs 10 minutes late | Berths held by abandoned sessions show "sold out" | Check `expires_at` when reading too: an expired hold counts as free even before the job runs |
 | Read model 30 s out of date | Users see availability, then the booking fails | Accept it; show the fresh count from the failed attempt |
-| Shard's main server dies at 10:00:02 | Bookings for that train stall | The standby replays the log and takes over; requests being processed carry request IDs, so retries do not double-book |
+| Shard's main server dies at 10:00:02 | Bookings for that train stall | The standby replays the log and takes over; requests carry request IDs, so retries do not double-book |
 | Flood of callbacks after a bank outage | Thousands of late successes | The late-success path rebooks or refunds; reconciliation catches the rest |
 | Cancellation and promotion in two transactions | A new booking takes a waitlisted passenger's berth | One transaction, or one event on the single writer |
 
 ## Build a piece of it
 
-The inventory model and the conditional update, against SQLite (a small database that runs inside
-the program): eight berths, seven segments, 40 requests at once for overlapping journeys, each
-doing 20 ms of work between choosing a berth and writing it. The naive version reads, waits, then
-ORs the bits in; the correct one makes the check part of the `UPDATE` and chooses again when it gets
-zero rows.
+The payment side, in memory: holds that expire, a payment handler that is safe to call twice, a
+late payment that becomes a refund, and a reconciliation sweep. To keep the code short, the quota is
+a count of seats rather than berth masks; the berth masks and the conditional update are built and
+raced in SQLite on the [locking page](/case-studies/irctc-tatkal-booking-locking/#build-it-yourself).
 
 <Tabs syncKey="lang">
   <TabItem label="Python">
-```python title="berth_allocator.py"
-# runnable version: examples/irctc-tatkal-booking/python/berth_allocator.py
-def need(a: int, b: int) -> int:
-    """Bits a..b-1 set: the segments a journey from station a to station b occupies."""
-    return ((1 << (b - a)) - 1) << a
+```python title="seat_hold.py"
+# runnable version: examples/irctc-tatkal-booking/python/seat_hold.py
+HOLD_SECONDS = 15 * 60  # illustrative: long enough to pay, short enough not to hoard seats
 
+class Quota:
+    def __init__(self, seats: int) -> None:
+        self.available = seats
+        self.bookings: dict[int, Booking] = {}
+        self.outcomes: dict[str, str] = {}  # payment_id -> what we did, so repeats get the same answer
+        self.ids, self.pnrs = count(1), count(4_512_000_001)
 
-def waste(mask: int, a: int, b: int) -> int:
-    """How much free run is left around the journey on this berth. Smaller = tighter fit."""
-    lo, hi = a, b
-    while lo > 0 and not mask >> (lo - 1) & 1:
-        lo -= 1
-    while hi < SEGMENTS and not mask >> hi & 1:
-        hi += 1
-    return (a - lo) + (hi - b)
+    def release_expired(self, now: float) -> None:
+        for b in self.bookings.values():
+            if b.status == "HELD" and now >= b.expires_at:
+                b.status = "EXPIRED"
+                self.available += b.party  # the seats go back for the next person
 
+    def hold(self, party: int, now: float) -> Booking | None:
+        self.release_expired(now)
+        if self.available < party:  # check and take together, nothing in between
+            return None
+        self.available -= party
+        b = Booking(next(self.ids), party, now + HOLD_SECONDS)
+        self.bookings[b.id] = b
+        return b
 
-def best_berth(db: sqlite3.Connection, a: int, b: int, senior: bool) -> int | None:
-    rows = db.execute("SELECT id, kind, mask FROM berth WHERE mask & ? = 0", (need(a, b),)).fetchall()
-    # Tightest fit first; seniors get lower berths first; then by berth number.
-    rows.sort(key=lambda r: (waste(r[2], a, b), senior and r[1] != "LB", r[0]))
-    return rows[0][0] if rows else None
+    def on_payment(self, booking_id: int, payment_id: str, now: float) -> str:
+        """Called by the payment gateway, at least once, maybe late. Must be idempotent."""
+        if payment_id in self.outcomes:
+            return self.outcomes[payment_id]  # a repeat: same answer, no second ticket
+        self.release_expired(now)
+        b = self.bookings[booking_id]
+        if b.status == "EXPIRED" and self.available >= b.party:
+            self.available -= b.party  # paid late, but seats are still free: take them again
+            b.status = "HELD"
+        if b.status == "HELD":
+            b.status, b.pnr = "CONFIRMED", str(next(self.pnrs))
+            outcome = f"ticket PNR {b.pnr}"
+        else:
+            outcome = "no seats left: refund"  # money arrived, seats did not: give it back
+        self.outcomes[payment_id] = outcome
+        return outcome
 
-
-async def book(db: sqlite3.Connection, a: int, b: int, senior: bool, stats: dict) -> int | None:
-    n = need(a, b)
-    berth_id = best_berth(db, a, b, senior)  # what the user was shown
-    await asyncio.sleep(0.02)  # the same slow work; the choice above is now stale
-    while berth_id is not None:
-        with db:  # one short transaction: the check and the take are one statement
-            taken = db.execute(
-                "UPDATE berth SET mask = mask | ? WHERE id = ? AND mask & ? = 0", (n, berth_id, n)
-            ).rowcount
-            if taken:
-                db.execute("INSERT INTO booking (berth_id, from_idx, to_idx) VALUES (?, ?, ?)", (berth_id, a, b))
-                return berth_id
-        stats["retries"] += 1  # an overlapping journey got this berth first: re-read, choose again
-        berth_id = best_berth(db, a, b, senior)
-    return None
+    def reconcile(self, paid_at_gateway: dict[int, str], now: float) -> list[str]:
+        """Every few minutes: ask the gateway which payments succeeded, and settle any we missed."""
+        return [f"booking {b}: {self.on_payment(b, p, now)}"
+                for b, p in paid_at_gateway.items() if p not in self.outcomes]
 ```
   </TabItem>
   <TabItem label="JavaScript">
-```js title="berth-allocator.mjs"
-// runnable version: examples/irctc-tatkal-booking/js/berth-allocator.mjs
-const need = (a, b) => ((1 << (b - a)) - 1) << a;
+```js title="seat-hold.mjs"
+// runnable version: examples/irctc-tatkal-booking/js/seat-hold.mjs
+const HOLD_SECONDS = 15 * 60; // illustrative: long enough to pay, short enough not to hoard seats
 
-/** How much free run is left around the journey on this berth. Smaller = tighter fit. */
-function waste(mask, a, b) {
-  let lo = a;
-  let hi = b;
-  while (lo > 0 && !((mask >> (lo - 1)) & 1)) lo--;
-  while (hi < SEGMENTS && !((mask >> hi) & 1)) hi++;
-  return a - lo + (hi - b);
-}
+class Quota {
+  available;
+  bookings = new Map();
+  outcomes = new Map(); // paymentId -> what we did, so repeats get the same answer
+  #nextId = 1;
+  #nextPnr = 4_512_000_001;
 
-function bestBerth(db, a, b, senior) {
-  const rows = db.prepare('SELECT id, kind, mask FROM berth WHERE mask & ? = 0').all(need(a, b));
-  // Tightest fit first; seniors get lower berths first; then by berth number.
-  const key = (r) => [waste(r.mask, a, b), senior && r.kind !== 'LB' ? 1 : 0, r.id];
-  rows.sort((x, y) => key(x).reduce((d, v, i) => d || v - key(y)[i], 0));
-  return rows.length ? rows[0].id : null;
-}
+  constructor(seats) { this.available = seats; }
 
-async function book(db, a, b, senior, stats) {
-  const n = need(a, b);
-  let berthId = bestBerth(db, a, b, senior); // what the user was shown
-  await sleep(20); // the same slow work; the choice above is now stale
-  while (berthId !== null) {
-    db.exec('BEGIN'); // one short transaction: the check and the take are one statement
-    const taken = db.prepare('UPDATE berth SET mask = mask | ? WHERE id = ? AND mask & ? = 0').run(n, berthId, n).changes;
-    if (taken) {
-      db.prepare('INSERT INTO booking (berth_id, from_idx, to_idx) VALUES (?, ?, ?)').run(berthId, a, b);
-      db.exec('COMMIT');
-      return berthId;
+  releaseExpired(now) {
+    for (const b of this.bookings.values()) {
+      if (b.status === 'HELD' && now >= b.expiresAt) {
+        b.status = 'EXPIRED';
+        this.available += b.party; // the seats go back for the next person
+      }
     }
-    db.exec('COMMIT');
-    stats.retries++; // an overlapping journey got this berth first: re-read, choose again
-    berthId = bestBerth(db, a, b, senior);
   }
-  return null;
+
+  hold(party, now) {
+    this.releaseExpired(now);
+    if (this.available < party) return null; // check and take together, nothing in between
+    this.available -= party;
+    const b = { id: this.#nextId++, party, expiresAt: now + HOLD_SECONDS, status: 'HELD', pnr: null };
+    this.bookings.set(b.id, b);
+    return b;
+  }
+
+  /** Called by the payment gateway, at least once, maybe late. Must be idempotent. */
+  onPayment(bookingId, paymentId, now) {
+    if (this.outcomes.has(paymentId)) return this.outcomes.get(paymentId); // a repeat: same answer
+    this.releaseExpired(now);
+    const b = this.bookings.get(bookingId);
+    if (b.status === 'EXPIRED' && this.available >= b.party) {
+      this.available -= b.party; // paid late, but seats are still free: take them again
+      b.status = 'HELD';
+    }
+    let outcome;
+    if (b.status === 'HELD') {
+      b.status = 'CONFIRMED';
+      b.pnr = String(this.#nextPnr++);
+      outcome = `ticket PNR ${b.pnr}`;
+    } else {
+      outcome = 'no seats left: refund'; // money arrived, seats did not: give it back
+    }
+    this.outcomes.set(paymentId, outcome);
+    return outcome;
+  }
+
+  /** Every few minutes: ask the gateway which payments succeeded, and settle any we missed. */
+  reconcile(paidAtGateway, now) {
+    return [...paidAtGateway]
+      .filter(([, paymentId]) => !this.outcomes.has(paymentId))
+      .map(([bookingId, paymentId]) => `booking ${bookingId}: ${this.onPayment(bookingId, paymentId, now)}`);
+  }
 }
 ```
   </TabItem>
 </Tabs>
 
-Read it like this. `need` builds the journey's mask, as in the three-step table. `waste` walks left
-and right from the journey along the berth's free segments and counts how many free segments would
-be left over around it: that is the best-fit score. `best_berth` fetches every berth that fits and
-sorts by that score. `book` chooses a berth, does 20 ms of other work (by which time the choice may
-be stale), then runs the conditional `UPDATE`. If it changed one row, the berth is taken and the
-passenger row is added in the same transaction; if it changed zero rows, someone else got there
-first, so it counts a retry and chooses again.
+Read it like this. `hold` takes seats out of the quota and records when the hold runs out.
+`release_expired` gives back the seats of every hold whose time is up; it runs before every
+decision, so an expired hold counts as free even if no cleanup job has run. `on_payment` first looks
+up the payment ID: if it has seen it, it returns the stored answer and does nothing else. Otherwise
+it confirms a live hold, re-takes seats for a late payment if they are still free, or records a
+refund. `reconcile` feeds every payment the gateway reports, and we have no outcome for, through the
+same `on_payment`.
 
-```text title="python berth_allocator.py (node berth-allocator.mjs prints the same)"
-8 berths x 7 segments (NDLS..NGP); 40 concurrent requests, 20 ms of work each
+The runnable file plays out one morning with a quota of 6 seats: Asha holds 2 and Ben holds 4, so
+the quota is empty. Then each failure from the table above happens once:
 
-naive    40 of 40 booked, 276 overlapping pairs,  0 retries
-correct  29 of 40 booked,   0 overlapping pairs, 34 retries
-
-bitmask check: berth booked NDLS-AGC 1100000, journey AGC-BPL needs 0011100, AND = 0 -> it fits
+```text title="python seat_hold.py (node seat-hold.mjs prints the same)"
+10:00:05 Asha holds 2, Ben holds 4. Seats left: 0
+10:00:05 Chen asks for 2: not available
+10:02:00 Asha's bank calls back:      ticket PNR 4512000001
+10:02:03 the same callback, retried:  ticket PNR 4512000001
+10:15:12 Ben's hold expired; Chen and Dev hold 2 each. Seats left: 0
+10:16:00 Ben's payment finally arrives:  no seats left: refund
+10:17:00 Chen pays:                     ticket PNR 4512000002
+10:18:20 reconciliation, booking 4: ticket PNR 4512000003
 ```
 
-The naive version "booked" all 40 by stacking journeys on top of each other: 276 pairs of
-passengers share a segment of a berth. The correct version booked the 29 that fit and turned the
-other 40 − 29 = 11 away, with 34 cheap retries caused by stale choices. The check that counted the
-overlapping pairs is worth keeping as a production check that should always find nothing: two
-bookings `x` and `y` on one berth overlap when `x.from_idx < y.to_idx AND y.from_idx < x.to_idx`
-(each starts before the other ends).
+What to notice, line by line: the retried callback at 10:02:03 gets the same PNR, not a second
+ticket (duplicate callback). Ben's hold ran out at 10:15:05, his 4 seats went back, and Chen and
+Dev took 2 each, so when his money arrives at 10:16 there are no seats and he gets a refund (late
+success). Dev (booking 4) paid, but his callback was lost; the reconciliation sweep at 10:18:20
+finds the payment at the gateway and confirms his ticket (lost callback).
 
-The payment side (holds that expire, an idempotent callback, reconciliation) is in `seat_hold.py`
-and `seat-hold.mjs` in the same folder. Full code and run instructions:
+Full code and run instructions:
 [`examples/irctc-tatkal-booking/`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/irctc-tatkal-booking).
 
 ## Trade-offs, and what we'd change
@@ -1053,27 +1204,17 @@ check is one `&` in code.
 </details>
 
 <details>
-<summary>2. You switch from a coach-level FOR UPDATE to FOR UPDATE SKIP LOCKED with ORDER BY berth_no. Latency drops. A week later, the business reports more end-to-end passengers turned away on long routes. Why?</summary>
+<summary>2. To stop requests colliding, a team makes each booking pick a random berth that fits. Latency drops. A week later, more end-to-end passengers are turned away on long routes. Why?</summary>
 
-SKIP LOCKED gives each request the first unlocked berth that fits, not the tightest fit. Short
-journeys get spread over many berths, cutting free runs into short pieces, so fewer berths stay free
-for the whole route. Fix it with best-fit ordering inside a single writer, or score candidates by
-fit and use the conditional update.
-
-</details>
-
-<details>
-<summary>3. Your booking transaction runs at PostgreSQL REPEATABLE READ and uses the conditional UPDATE. Under load you see errors with SQLSTATE 40001. Is your data wrong?</summary>
-
-No. At repeatable read, PostgreSQL refuses to update a row that changed after your transaction first
-read the database, and raises a serialization failure instead of re-checking the condition. The data is
-safe; the transaction must be retried. At read committed the same `UPDATE` would re-check the
-`WHERE` and return zero rows instead.
+A random fitting berth is not the tightest fit. Short journeys get spread over many berths, cutting
+their free stretches into short pieces, so fewer berths stay free for the whole route. This is the
+meeting-room example: the short meeting went into the empty room. Fix it with best-fit ordering
+inside a single writer, or score candidates by fit and use the conditional update.
 
 </details>
 
 <details>
-<summary>4. A passenger cancels NDLS→BPL at 10:00:05. At 10:00:05.001 a new Tatkal request for AGC→GWL books that berth. WL 1 was AGC→GWL. What went wrong?</summary>
+<summary>3. A passenger cancels NDLS→BPL at 10:00:05. At 10:00:05.001 a new Tatkal request for AGC→GWL books that berth. WL 1 was AGC→GWL. What went wrong?</summary>
 
 The cancellation and the waitlist promotion ran in separate transactions, so the freed bits were
 visible to new bookings in between. The berth belonged to WL 1. Clear the bits and promote in one
@@ -1081,26 +1222,45 @@ transaction, or process cancellation and promotion as one event on the train's s
 
 </details>
 
+<details>
+<summary>4. You add a sixth shard. With hash mod N routing, roughly how many train-dates move? With a ring?</summary>
+
+With `mod`, most of them: a hash value keeps its shard only if its remainder is the same for 5 and
+for 6, which is true for a small fraction of values, so most train-dates move at once. On a ring,
+only the train-dates that fall right before the new shard's points move, about one in six if each
+shard owns an equal share.
+
+</details>
+
+<details>
+<summary>5. The gateway calls the payment callback twice for the same payment, 3 seconds apart. What stops a second ticket?</summary>
+
+The handler looks up the payment ID in the outcomes table before doing anything. The first call
+stores "ticket PNR ..." under that ID; the second finds it and returns the same answer without
+touching the berths. In the example output, that is the 10:02:03 line.
+
+</details>
+
 ## Recap
 
 - Rail inventory is per **segment**: a berth is a bitmask, a journey is a mask, `mask & need = 0`
   means it fits. Counters per journey do not work.
-- **Read, work, write** loses updates under default isolation, and the database will not warn you.
-- Correct options: lock the coach (simple, one at a time), a conditional `UPDATE` (short locks,
-  retries), `SKIP LOCKED` (no waiting, worse allocation), or a **single writer per train-date** (no
-  locks, best allocation, you build failover).
+- Every safe booking makes "is it free?" and "take it" one step. The four ways to do it (lock the
+  coach, a conditional update, `SKIP LOCKED`, one writer per train-date) differ in who waits; see
+  [Four Ways to Lock a Berth](/case-studies/irctc-tatkal-booking-locking/).
 - **Allocation decides sellable capacity.** Best-fit keeps long runs free; spreading to avoid
   contention fragments the train.
 - **Waitlists promote by fit, not by number,** and promotion must be atomic with the cancellation.
-- Holds are data with an expiry, payments are a saga with idempotent callbacks and reconciliation,
-  and the spike is handled before the database by admission control and fail-fast summaries.
+- Each train-date has one owner, found by consistent hashing; the spike is handled before the
+  database by admission control and fail-fast summaries.
+- Holds are data with an expiry; payments are a saga with one idempotent handler and
+  reconciliation.
 
 ## Where to go next
 
 <NextTopics items={[
+  { slug: 'irctc-tatkal-booking-locking', why: 'The four ways to write the booking transaction, run on the same twelve requests.' },
   { slug: 'acid-and-isolation-levels', why: 'Why read committed lets the lost update through, and what repeatable read and serializable change.' },
-  { slug: 'optimistic-vs-pessimistic-locking', why: 'The conditional update and FOR UPDATE in general, with their failure modes.' },
-  { slug: 'deadlocks', why: 'Lock ordering, detection and timeouts, for multi-berth bookings.' },
   { slug: 'partitioning-and-sharding', why: 'Choosing a partition key like train-date, and what happens when one partition is hot.' },
   { slug: 'payment-system', why: 'The payment saga, reconciliation and refunds, designed properly.' },
   { slug: 'rate-limiting', why: 'The admission-control side of 10:00:00.' },
@@ -1119,11 +1279,7 @@ transaction, or process cancellation and promotion as one event on the train's s
 
 **Databases and engineering**
 
-- [PostgreSQL: transaction isolation (current docs)](https://www.postgresql.org/docs/current/transaction-iso.html) — how `UPDATE` re-checks rows at read committed, and serialization failures at repeatable read.
-- [PostgreSQL: SELECT, the locking clause (current docs)](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE) — `FOR UPDATE` and `SKIP LOCKED`.
-- [PostgreSQL: lock management settings (current docs)](https://www.postgresql.org/docs/current/runtime-config-locks.html) — `deadlock_timeout`.
-- [MySQL 8.4: InnoDB locking reads (2024)](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html) — how `UPDATE` and `SELECT ... FOR UPDATE` read the latest row.
-- [Martin Fowler: The LMAX architecture (2011, dated history)](https://martinfowler.com/articles/lmax.html) — a single-threaded processor with an input log, the idea behind the single writer per shard.
+- [PostgreSQL: transaction isolation (current docs)](https://www.postgresql.org/docs/current/transaction-iso.html) — plain reads never wait for writes, and how `UPDATE` treats a row another transaction changed.
 - [Stripe API: idempotent requests (current docs)](https://docs.stripe.com/api/idempotent_requests) — idempotency keys for payments.
 - [Cloudflare: Building Waiting Room (2021)](https://blog.cloudflare.com/building-waiting-room-on-workers-and-durable-objects) — admission control at the edge.
 

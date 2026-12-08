@@ -194,3 +194,54 @@ still free", and the database runs those one at a time per berth, so the first p
 and the second is told to try another. The berth is then held for a few minutes while the person
 pays, and the 10 AM rush is hard not because of the total number of bookings but because thousands
 of them want the same few hundred rows at once.
+
+## December 2026 reframe (standing feedback 17-19)
+
+Split per standing feedback 19: the four ways to write the booking transaction moved to a sub-page,
+`case-studies/irctc-tatkal-booking-locking.mdx` ("Four Ways to Lock a Berth", sidebar order 9.5).
+The parent keeps a one-table map of the four ways in "What exactly gets locked" (anchor kept, linked
+from rest-api-design) plus one paragraph each on the conditional update and the single writer, which
+the rest of the parent relies on. `berth_allocator` moved with the sub-page; the parent's "Build a
+piece of it" now shows `seat_hold` (holds, idempotent callback, late payment, reconciliation) with
+its real output.
+
+Reading time: parent 50 → 59 min; sub-page 32 min.
+
+What changed, per feedback 17:
+
+- Every mechanism opens with an everyday picture and a mapping table: the paper chart (whole
+  system), light switches and a stencil (bitmask), meeting rooms (best-fit), a shoe shop (waitlist),
+  a clock face (consistent hashing), a guard at a festival sale (waiting room), a travel agent
+  (saga), and on the sub-page the clerks' office with a key, pencil, hands and token line.
+- Scenarios with state tables on one fixed setup: berth 23 against four journeys; two berths under
+  best-fit vs any-fit; the waitlist walk WL 1-4; the cancellation race in two vs one transaction;
+  five hashes under mod vs ring; the sub-page runs 12 requests / 8 berths / 15 ms through every way.
+- Why before how: the per-journey counter design is shown failing (22 counters for one booking on
+  an 8-stop route) before the bitmask is built.
+- "One thing beginners often confuse" paragraphs: one request at a time per row, not per train; a
+  transaction is not a lock; a hold is not a lock; segment 0 on the left; free vs sellable capacity;
+  best-fit is not the passenger's best berth; the waitlist is not FIFO; a waiting room does not make
+  the system faster; FOR UPDATE locks every row read; SKIP LOCKED skips locked rows, not sold ones;
+  one writer is per train-date, not per railway.
+- Neighbours last: SERIALIZABLE compared only after all four ways; a one-line memory for each.
+- Configs decoded line by line: the `berth` CREATE TABLE, the `FOR UPDATE SKIP LOCKED` query.
+- Same input, two settings: version column vs mask condition; read committed vs repeatable read;
+  one fsync per booking vs group commit; mod vs ring.
+- One sentence to remember at the end of each mechanism.
+
+Numbers changed: the coach-lock example now uses 8 berths, matching the sim: the 8th booking
+finishes at 8 × 15 = 120 ms and the last four wait that long to hear "sold out" (the old "12th waits
+165 ms" assumed enough berths for all 12). Conditional update on the same burst: 11 retries (one per
+loser, as in the sim's model).
+
+New source (sub-page): PostgreSQL WAL configuration docs (current), for `commit_delay` as group
+commit inside the database. https://www.postgresql.org/docs/current/wal-configuration.html
+
+## Fresher read (2026-12-08, after the December reframe)
+
+Found and fixed: InnoDB named without explanation (removed); "standby" used before the picture
+(the single-writer mapping table now explains it); the coach-lock numbers did not match the 8-berth
+example (recomputed); banned words "just" and "simply" (5 places); the opening question of the
+sub-page asked the reader to compare times (now states them); the seat_hold snippet trimmed lines
+the reader needed (now copied from the file unchanged); the `((1 << 3) − 1) << 2` working was not
+in code formatting and broke the build. List is empty.
