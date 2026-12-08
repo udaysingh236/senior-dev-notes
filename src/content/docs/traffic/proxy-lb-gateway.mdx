@@ -1,12 +1,12 @@
 ---
 title: Reverse Proxy vs Load Balancer vs API Gateway
-description: What a reverse proxy, a load balancer and an API gateway each do, explained from zero with one request to an online shop, then in depth. Layer 4 versus layer 7, why balancing per connection fails with HTTP/2 and gRPC, round robin versus least outstanding requests, health checks, retries that multiply across hops, and how to pick the fewest boxes.
+description: What a reverse proxy, a load balancer and an API gateway each do, explained from zero with one request to an online shop, then in depth. What each box can read, how a proxy protects slow servers from slow phones, how a balancer notices a dead copy, how a gateway turns callers away, and what every extra box in the path costs in timeouts, retries and idle connections.
 tagline: What a reverse proxy, a load balancer and an API gateway each do, and why one program can do all three jobs.
 difficulty: intermediate
 track: traffic
 prerequisites: [how-the-web-works, tls]
-next: [reverse-proxies, load-balancing, api-gateways]
-lastReviewed: 2026-11-09
+next: [proxy-lb-gateway-layers, reverse-proxies, load-balancing, api-gateways]
+lastReviewed: 2026-12-01
 sidebar:
   order: 4
 ---
@@ -21,7 +21,6 @@ import WhatItSees from '../../../components/diagrams/proxy-lb-gateway/WhatItSees
 import Choose from '../../../components/diagrams/proxy-lb-gateway/Choose.astro';
 import Terminate from '../../../components/diagrams/proxy-lb-gateway/Terminate.astro';
 import RealStack from '../../../components/diagrams/proxy-lb-gateway/RealStack.astro';
-import BalancerSim from '../../../components/sims/proxy-lb-gateway/BalancerSim.astro';
 import TimeoutSim from '../../../components/sims/proxy-lb-gateway/TimeoutSim.astro';
 
 ## The question
@@ -40,49 +39,111 @@ through why each job appears; Part 2 shows where they really differ.
 
 ## The idea in plain words
 
-Follow one online shop as it grows, and one request from one customer, Asha. Her phone asks for
-order 42: `GET /orders/42` on `api.shop.example`. The program that answers order requests is the
-**orders service**. One copy of it, on one server, can answer at most 100 requests a second.
+### A picture first: the reception desk of a hotel
+
+Think of a large hotel. Guests never walk into the kitchen, the laundry or the gym office. They
+talk to one desk, reception, and reception does three different things with what they ask.
+
+- It **passes requests on and brings the answer back**. A guest asks for clean towels; reception
+  phones the laundry and tells the guest when they will arrive. The guest never learns where the
+  laundry is.
+- It **shares out work between people who do the same job**. Three cooks can all make room-service
+  dinners, so reception gives each new order to the next cook in turn, and skips a cook who has
+  gone home ill.
+- It **checks who is asking before letting them in**. Someone who wants the gym must show a room
+  key first. No key, no gym; and a guest on a basic booking gets the gym once a day, not ten times.
+
+Here is how each part of the picture maps to the shop's servers. Keep this table in mind: the rest
+of Part 1 fills in each row.
+
+| In the hotel | In the shop's system |
+|---|---|
+| A guest asking for something | A client sending a request, such as a phone asking for an order |
+| Reception, the only desk guests talk to | The box in front of the servers, for example nginx |
+| Passing a request on and bringing the answer back | The **reverse proxy** job |
+| Three cooks who can all make the same dinner | Three identical copies of one service |
+| Giving each order to the next cook, skipping one who is ill | The **load balancer** job |
+| Checking the room key, and how often the guest may use the gym | The **API gateway** job |
+| The kitchen, the laundry, the gym | Different services, each with its own job |
+
+The picture stops working in one place. A receptionist always hears the whole request. Part 2
+shows a kind of load balancer that sees only the outside of each request, like a postal worker who
+reads the address on an envelope but never opens it, and that turns out to matter a lot.
+
+### One shop, growing step by step
+
+Now the real thing. Follow one online shop as it grows, and one request from one customer, Asha.
+Her phone asks for order 42: `GET /orders/42` on `api.shop.example`. The program that answers order
+requests is the **orders service**. One copy of it, on one server, can answer at most 100 requests
+a second. Those two numbers, one copy and 100 a second, stay fixed for the whole story; each step
+changes one thing.
 
 1. **No box in front.** On day one, the orders service runs on one server, and Asha's phone
-   connects straight to it. That one program must do everything: decrypt HTTPS, wait for slow
-   phones to finish sending, and answer. Its address is public, and if it crashes, the shop is down.
+   connects straight to it. The shop gets at most 30 requests a second. That one program must do
+   everything: decrypt HTTPS, wait for slow phones to finish sending, and answer. Its address is
+   public, and if it crashes, the shop is down.
 2. **Add a box in front: a reverse proxy.** Now the shop's address points at a separate program,
    for example nginx. Asha's phone connects to nginx. nginx reads her request, opens its own
    connection to the orders service, passes the request along, and passes the answer back. Asha's
    phone never learns where the orders service runs. nginx takes over the chores: it decrypts
    HTTPS and waits for slow phones, so the orders service only sees complete requests.
 3. **Traffic grows: a load balancer.** At the evening peak the shop gets 180 requests a second. One
-   copy handles at most 100, so the shop runs 3 identical copies of the orders service. nginx now
+   copy answers at most 100, so the shop runs 3 identical copies of the orders service. nginx now
    picks a copy for each request: the first to copy 1, the next to copy 2, the next to copy 3, then
    back to copy 1. Each copy gets 180 ÷ 3 = 60 requests a second, well under its 100.
-4. **A copy crashes.** nginx notices that copy 3 stopped answering and stops sending it requests.
-   The other two now get 180 ÷ 2 = 90 requests a second each. That is still under 100, so Asha
-   notices nothing. This is why you run one more copy than you need.
-5. **More services, outside callers: an API gateway.** The shop adds a users service and a payments
+4. **A copy crashes (the edge).** nginx notices that copy 3 stopped answering and stops sending it
+   requests. The other two now share the 180: 180 ÷ 2 = 90 requests a second each. That is still
+   under 100, so Asha notices nothing.
+5. **A second copy crashes (over the edge).** Now one copy gets all 180 requests a second but can
+   answer only 100. So 180 − 100 = 80 more requests arrive each second than it can answer, and the
+   extra ones wait in a line. After 10 seconds, 80 × 10 = 800 are waiting. A new request must wait
+   for all 800 to be answered first, at 100 a second: 800 ÷ 100 = 8 seconds. The line grows for as
+   long as the traffic stays high.
+
+This table shows the state after each step. The column to watch is "each copy gets": everything is
+fine while it stays under 100.
+
+| Step | What the box in front does | Copies working | Requests a second | Each copy gets | Asha sees |
+|---|---|---|---|---|---|
+| 1. No box | nothing; there is no box | 1 | 30 | 30 | her order |
+| 2. Reverse proxy | takes requests in, passes them on | 1 | 30 | 30 | her order |
+| 3. Load balancer | also picks a copy, in turn | 3 | 180 | 180 ÷ 3 = 60 | her order |
+| 4. One copy crashes | also skips the dead copy | 2 | 180 | 180 ÷ 2 = 90 | her order |
+| 5. Two copies crash | same | 1 | 180 | 180, but it answers only 100 | waits of seconds, growing |
+
+Step 4 is why you run one more copy than the peak needs: losing a copy should leave the rest under
+their limit. Step 5 shows what happens when you do not.
+
+6. **More services, outside callers: an API gateway.** The shop adds a users service and a payments
    service, and lets partner apps call its API. Every call must now carry an **API key**, a secret
    string that says who is calling. nginx checks the key on every request before any service sees
    it: no key, answer `401` at once; more calls than the caller's plan allows, answer `429`. Then it
    reads the path and sends `/orders/...` to the orders copies and `/users/...` to the users service.
-6. **One box, three jobs.** Asha's `GET /orders/42` now passes through all three jobs inside the same
+7. **One box, three jobs.** Asha's `GET /orders/42` now passes through all three jobs inside the same
    nginx: it is taken in (reverse proxy), her key is checked and the orders service is chosen
    (API gateway), and one healthy copy of orders is picked (load balancer).
+
+Here is step 7 as a picture. Follow Asha's request from the top: it enters one box, goes through
+three jobs in order, and lands on one copy.
 
 <Figure caption="One request, one box, three jobs in order. The box takes the request in (reverse proxy), checks the caller and picks the service (API gateway), then picks one healthy copy of that service (load balancer). Behind it sit three copies of one service and one different service.">
   <MentalModel />
 </Figure>
 
-So the three names describe what the box does with a request, not what the box is. A company
-may run three separate products for the three jobs, or one nginx for all of them. Where the jobs
-really differ is in what the box must be able to read. Picking a copy needs very little. Checking
-an API key needs the box to read inside the request.
+The three jobs sit inside one box here, and a request meets them in a fixed order: taken in,
+checked, then sent to one copy.
 
-An everyday picture: the reception desk of a large hotel. Guests never walk into the kitchen or the
-laundry; they talk to reception, which passes their requests on (reverse proxy). When a guest asks
-for room service, reception sends it to whichever of the three cooks is free (load balancer). When
-someone wants the gym, reception first checks their room key (API gateway). The picture stops
-working in one place: a receptionist always hears the whole request, but Part 2 shows a kind of
-load balancer that cannot read the request at all, and that turns out to matter a lot.
+### One thing beginners often confuse
+
+"Reverse proxy, load balancer, API gateway" does **not** mean three machines that every system
+needs, one behind the other. It means three jobs. A company may run three separate products for
+them, or one nginx for all three, or only the first two because nobody outside calls its API.
+
+The names come from what each product was first sold for, not from what it can do. That is why a
+product called a "load balancer" may check logins, and a product called a "gateway" may do little
+more than pass requests on. Part 2 gives you three questions that tell the jobs apart whatever a
+product is called. The most important one is how much of the request the box can read: picking a
+copy needs very little, while checking an API key needs the box to read inside the request.
 
 ## The building blocks
 
@@ -151,10 +212,22 @@ the request and reads the HTTP inside: method, path, headers, body.
 A layer 4 box skips that work, so it is cheaper and faster, but it is blind to what the request
 asks for.
 
-**Example.** Asha's request arrives over HTTPS. A layer 4 box sees "a connection from address
-203.0.113.7, port 51234, to the shop's address, port 443, carrying 2 KB of encrypted bytes". A
-**port** is a number that picks one program on a machine; 443 is the usual port for HTTPS. A layer 7
-box sees `GET /orders/42` with the header `X-Api-Key: key-asha`.
+**Example.** Picture the post office. A sorter reads only the address on the envelope and puts the
+letter in the right bag; the person the letter is for opens it and reads it. Asha's request is the
+letter, sealed by HTTPS.
+
+| At the post office | On the network |
+|---|---|
+| The address on the envelope | The from and to addresses and ports of the connection |
+| The sealed envelope | HTTPS encryption |
+| The letter inside | The HTTP request: `GET /orders/42` and its headers |
+| The sorter, who never opens envelopes | A layer 4 box |
+| The reader, who has the right to open the letter | A layer 7 box, which holds the key to decrypt |
+
+With real values: a layer 4 box sees "a connection from address 203.0.113.7, port 51234, to the
+shop's address, port 443, carrying 2 KB of encrypted bytes". A **port** is a number that picks one
+program on a machine; 443 is the usual port for HTTPS. A layer 7 box sees `GET /orders/42` with the
+header `X-Api-Key: key-asha`.
 
 **The precise version.** The numbers come from the **OSI model**, a numbered list of the jobs that
 networking software does, from cables (layer 1) to applications (layer 7). Layer 4 is TCP and UDP,
@@ -175,9 +248,9 @@ caller `asha` on the free plan, which allows 100 calls a minute. Her 101st call 
 minute gets `429 Too Many Requests` and never reaches the orders service.
 
 **The precise version.** Checking who the caller is is **authentication**; deciding what that caller
-may do is **authorization**. Keys are one way to authenticate. Another is a **signed token**: a short message from a login
-server saying who the caller is, with a signature the receiver can check, so nobody can alter it. The counters
-behind a limit, and why the simple ones let bursts through, are on the
+may do is **authorization**. Keys are one way to authenticate. Another is a **signed token**: a short
+message from a login server saying who the caller is, with a signature the receiver can check, so
+nobody can alter it. The counters behind a limit are on the
 [rate limiting page](/resilience/rate-limiting/).
 
 :::tip[If you stop here]
@@ -188,22 +261,23 @@ behind a limit, and why the simple ones let bursts through, are on the
 - An **API gateway** checks who is calling (keys, limits) before any service sees the call, and
   sends each call to the right service.
 - They are jobs, not machines: one program such as nginx can do all three.
-- The real dividing line is what the box can read: a layer 4 box sees only connections; a layer 7
-  box reads each request.
+- The real dividing line is what the box can read: a layer 4 box sees only the envelope, the
+  connection; a layer 7 box opens it and reads each request.
 :::
 
 ## Going deeper
 
-Here is a puzzle Part 1 cannot answer. Put a layer 4 load balancer in front of six servers that
-speak gRPC, a protocol services use to call each other, and send traffic from four clients. Two
-servers sit idle and four run hot. Add six more servers and nothing changes. Swap in a layer 7
-proxy and the load spreads evenly, but now that box must decrypt and read every request. Then make
-one server three times slower: round robin, the default almost everywhere, keeps feeding it its full
-share, and its line of waiting requests grows by seconds.
+Part 1 left a puzzle. nginx can play all three roles, and AWS sells an "Application Load Balancer"
+that routes by path and can check logins, which is gateway work. If the names do not separate the
+boxes, what does?
 
-None of that shows up in a feature list. It follows from two questions about each box: **what can
-it read, and does it decide once per connection or once per request?** The rest of the page answers
-those for each role, then looks at what every extra box in the path costs.
+Three questions, asked of any box, whatever it is called. **What can it read:** only the envelope
+(addresses and ports), or the request inside? **How often does it decide:** once per connection, or
+once per request? **Does it know who the caller is,** or only what the caller asked for? This part
+answers them for each role. Then it turns to the cost no feature list shows: every box you add is
+one more **hop**, one more connection from one box to the next, with its own timeout, its own
+retries and its own idle connections. Together they can turn one click into many runs of the same
+request.
 
 ## What they have in common
 
@@ -219,13 +293,13 @@ they were first sold for. nginx, HAProxy and Envoy can each play all three roles
 gateway built on nginx. AWS's Application Load Balancer is called a load balancer, but it routes by
 path and can check logins, which is gateway work.
 
-Part 1 used layer 4 and layer 7. Here is what sits between them on the wire. Asha's `GET /orders/42`
-over HTTPS travels wrapped three times. The outer wrapper is **layer 3**, IP: the packet's from and
-to addresses, which get it to the right machine. Inside that is layer 4, TCP: ports and the ordered
-connection. Inside that is **TLS**, the encryption that HTTPS adds, which turns the HTTP request into
-**TLS records**, chunks of bytes that only the holder of the key can read. Layers 5 and 6 are rarely
-named in practice, and TLS sits between 4 and 7. So a box that reads only the outer two wrappers knows
-"203.0.113.7 is talking to port 443" and nothing about orders.
+Part 1 pictured HTTPS as a sealed envelope. On the wire there are envelopes inside envelopes. Asha's
+`GET /orders/42` over HTTPS travels wrapped three times. The outer wrapper is **layer 3**, IP: the
+packet's from and to addresses, which get it to the right machine. Inside that is layer 4, TCP: ports
+and the ordered connection. Inside that is **TLS**, the encryption that HTTPS adds, which turns the
+HTTP request into **TLS records**, chunks of bytes that only the holder of the key can read. Layers 5
+and 6 are rarely named in practice, and TLS sits between 4 and 7. So a box that reads only the outer
+two wrappers knows "203.0.113.7 is talking to port 443" and nothing about orders.
 
 **Terminating** a connection is how a box gets past those wrappers.
 
@@ -241,9 +315,9 @@ one it opened earlier and keeps open for reuse.
 
 **The precise version.** A layer 4 box does not terminate TLS: the TLS session runs from the client
 all the way to the backend, and the box forwards encrypted bytes it cannot read. Some layer 4
-balancers (Google's Maglev, Linux IPVS) forward the client's packets so that even the TCP connection
-runs end to end. Others, such as HAProxy in TCP mode, accept the TCP connection and open their own,
-but still never see inside the TLS.
+balancers forward the client's packets so that even the TCP connection runs end to end. Others, such
+as HAProxy in TCP mode, accept the TCP connection and open their own, but still never see inside the
+TLS.
 
 This figure puts the two side by side. Watch where TLS ends.
 
@@ -267,26 +341,68 @@ response.
 application does not. The [TLS in production page](/networking/tls-in-production/#choosing-where-tls-ends) covers
 whether to encrypt again between the proxy and the application.
 
-**Buffering slow clients.** This one needs a number. Many Python web apps run under Gunicorn with
-**sync workers**: each worker is a process that serves one request at a time, from the request's
-first byte to its last.
+#### Buffering slow clients
 
-- Say there are 4 workers, and each request needs 20 ms of real work.
-- 100 users on poor mobile links each take 2 s to finish sending their request.
-- **Without a proxy**, a worker accepts a connection and then waits for the bytes. Each request ties
-  up a worker for 2 s of waiting plus 0.02 s of work, about 2 s. One worker finishes about 1 ÷ 2 = 0.5
-  requests a second, so 4 workers finish 4 × 0.5 = 2 requests a second.
-- **With nginx in front**, nginx collects each slow upload (it is built to hold thousands of idle
-  connections cheaply) and hands the worker a complete request in one go. Now each request ties up a
-  worker for only its 20 ms of work. One worker finishes 1,000 ms ÷ 20 ms = 50 requests a second,
-  so 4 workers finish 4 × 50 = 200 requests a second.
+This is the reverse proxy's least visible job and often its most valuable one. Start with a
+picture. In a busy restaurant, the cook does not stand at a table while a guest decides what to eat.
+A waiter takes the whole order, however long the guest takes, and hands the cook a complete ticket.
+One waiter can stand at many slow tables; the cook only cooks.
 
-The same 4 workers serve a hundred times more: 200 ÷ 2 = 100. The same mechanism defends against
-**slowloris**, an attack that ties up workers on purpose by sending each request's bytes very slowly.
+| In the restaurant | In the server |
+|---|---|
+| A guest who orders slowly | A phone on a poor mobile link, sending its request slowly |
+| The cook, who makes one dish at a time | A worker of the application, which handles one request at a time |
+| The waiter, who can wait at many tables at once | nginx, built to hold thousands of slow connections cheaply |
+| A complete order ticket | A complete request, every byte already received |
 
-**Caching, compression and static files.** The proxy can keep copies of answers that do not change
-for every user and send them without asking the app, shrink responses before sending, and serve
-images and scripts from disk.
+Many Python web apps run under Gunicorn with **sync workers**.
+
+- **What it is.** A sync worker is a process that serves one request at a time, from the request's
+  first byte to its last.
+- **Why it exists.** It is the plainest way to run Python code that was not written to do several
+  things at once: one request, one process, no surprises.
+- **Example.** A worker that spends 20 ms on each request can finish 1,000 ms ÷ 20 ms = 50 requests a
+  second, but only if every request arrives complete.
+- **The precise version.** While a sync worker waits for the rest of a request's bytes, it can do
+  nothing else. Its time is spent from the moment it accepts the connection, not from the moment
+  the request is complete.
+
+Now one small setup: **4 workers, and each request needs 20 ms of real work.** If every request
+arrives complete, the 4 workers finish 4 × 50 = 200 requests a second. Each scenario below changes
+one thing.
+
+1. **Fast clients, no proxy.** Requests arrive complete almost at once. The workers finish 200 a
+   second.
+2. **One slow phone, no proxy.** One phone takes 2 s to send its request. The worker that accepted
+   it sits waiting for those 2 s. The other three keep going, so for those 2 s the app finishes
+   3 × 50 = 150 a second.
+3. **100 slow phones, no proxy.** Every phone takes 2 s to send. Each request now ties up a worker
+   for 2 s of waiting plus 0.02 s of work, about 2 s in all. One worker finishes about 1 ÷ 2 = 0.5
+   requests a second, so 4 workers finish 4 × 0.5 = 2 requests a second.
+4. **The same 100 slow phones, with nginx in front.** nginx collects each slow upload and hands a
+   worker the complete request in one go. Each request ties up a worker for only its 20 ms of work
+   again, and the 4 workers are back to 200 a second.
+
+Here are scenarios 3 and 4 side by side: the same 100 slow phones, without and with the proxy.
+
+| | Without a proxy | With nginx in front |
+|---|---|---|
+| Who waits for the slow bytes | a worker | nginx |
+| Time one request ties up a worker | about 2 s | 20 ms |
+| One worker finishes | 1 ÷ 2 = 0.5 a second | 1,000 ÷ 20 = 50 a second |
+| 4 workers finish | 4 × 0.5 = 2 a second | 4 × 50 = 200 a second |
+
+The same 4 workers serve a hundred times more: 200 ÷ 2 = 100. nginx does this by default: it reads
+the whole request body before passing the request on (`proxy_request_buffering on`, in the
+[proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)). The same mechanism
+defends against **slowloris**, an attack that ties up workers on purpose by sending each request's
+bytes very slowly. One sentence to remember: **the proxy does the waiting, so your workers only do
+the work.**
+
+#### Caching, compression and headers
+
+The proxy can keep copies of answers that do not change for every user and send them without asking
+the app, shrink responses before sending, and serve images and scripts from disk.
 
 **Header rewriting.** Behind a proxy, every connection the app sees comes from the proxy, so the app
 loses the client's address. The proxy adds it back in a header, `X-Forwarded-For`. It also redirects
@@ -303,232 +419,116 @@ server that faces the internet, from day one; it is the cheapest of the three to
 ### Load balancer
 
 **Its job:** spread work over a pool of identical copies, and stop sending work to copies that are
-unhealthy. Whether it can do that per request depends entirely on its layer. Here is what each kind
-can read in one HTTPS request:
+unhealthy. What it can do depends on what it can read. This figure shows the layers of one HTTPS
+request, outer wrapper at the top, and which of them each kind of box can read.
 
 <Figure caption="What each box can read in one HTTPS request. A layer 4 balancer reads addresses and ports and forwards the rest as bytes it cannot decrypt. Anything that ends TLS can read and change every header and the body.">
   <WhatItSees />
 </Figure>
 
-The layer 4 row is the one to remember: addresses and ports, nothing else.
+The layer 4 row is the one to remember: addresses and ports, nothing else. With that in mind, every
+load balancer makes two decisions and keeps one list up to date.
 
-#### Per connection: why HTTP/2 and gRPC break it
+| What it settles | The question | Where it is taught |
+|---|---|---|
+| The unit | Does it choose a backend once per connection, or once per request? | below in short; in depth on the [layers page](/traffic/proxy-lb-gateway-layers/) |
+| The rule | Which backend gets the next connection or request? | below in short; in depth on the [layers page](/traffic/proxy-lb-gateway-layers/) and the [load balancing page](/traffic/load-balancing/) |
+| The list | Which backends are alive right now? | health checks, below |
 
-A layer 4 balancer picks a backend when a connection opens and sends every packet of that
-connection there. Whether that spreads *requests* depends on how many requests share one
-connection, and that depends on the HTTP version.
+#### When it decides: per connection or per request
 
-**HTTP/1.1** carries one request at a time on a connection: the next request waits until the
-previous answer has fully arrived. So a browser that wants six files at once opens up to six
-connections to the same site. Many short connections give a layer 4 balancer many decisions to
-make, and the load evens out.
+A layer 4 balancer cannot see requests, so it can only choose when a connection opens, and then
+sends everything on that connection to the same backend. That works well when clients open many
+short connections, as browsers did for years. It breaks with HTTP/2 and gRPC, the protocols most
+services now use to call each other, because they send many requests at the same time over one
+connection that stays open for hours. One connection means one decision: the whole client lands on
+one backend, and new backends you add receive nothing.
 
-**HTTP/2** works differently, and it needs the four steps.
+A layer 7 balancer terminates the connection, reads each request and picks a backend for each one,
+so the load spreads evenly whatever the clients do with their connections. It pays for that with
+decryption and reading on every request. The
+[layer 4 vs layer 7 page](/traffic/proxy-lb-gateway-layers/) runs this on a small pool step by step,
+with a simulation, and shows how the largest sites spread traffic across many balancers.
 
-- **What it is.** HTTP/2 lets one connection carry many requests at the same time.
-- **Why it exists.** Waiting for each answer before sending the next request wastes time, and
-  opening six connections wastes setup round trips.
-- **Example.** Asha's app needs her orders, her profile and the menu. Over HTTP/2 it sends all three
-  requests at once on its one connection, and the three answers come back on that same connection,
-  in whatever order they are ready.
-- **The precise version.** HTTP/2 **multiplexes**: it cuts every request and answer into small
-  pieces called frames, labels each frame with a **stream** number (one stream per request), and
-  mixes frames of many streams on one connection. Servers commonly allow 100 or more streams at once
-  ([RFC 9113, section 6.5.2](https://www.rfc-editor.org/rfc/rfc9113#section-6.5.2) recommends no
-  fewer than 100), so a client has no reason to open a second connection.
+#### Which copy gets it: the picking rules
 
-**gRPC** is a common way for one service to call a function on another over the network, and it
-sends every call as an HTTP/2 request. A gRPC client usually keeps one connection per server address
-for as long as its process runs
-([gRPC load balancing design](https://github.com/grpc/grpc/blob/master/doc/load-balancing.md)).
-
-Now put those together. Per-connection balancing works when connections are short and numerous,
-as with HTTP/1.1 browsers. It breaks when they are long-lived and carry many requests. A gRPC
-client that sends 60 requests a second for an hour sends 60 × 3,600 s = 216,000 requests on one
-connection, and the layer 4 balancer made one decision for all 216,000. The whole client lands on
-one backend, and the balancer cannot move individual requests, because it cannot see them.
-
-This is why gRPC behind a plain Kubernetes Service is famously uneven. **Kubernetes** is a system
-that runs many copies of your program across machines; each running copy is a **pod**. Pods come
-and go and change addresses, so Kubernetes gives a set of pods one fixed address, called a
-**Service**. A component on every machine, kube-proxy, writes rules that pick one pod for each
-*new connection* to that address
-([Kubernetes: virtual IPs and service proxies](https://kubernetes.io/docs/reference/networking/virtual-ips/)).
-That is a layer 4 mechanism, so one gRPC client sticks to one pod for life.
-
-A **layer 7 balancer** fixes this. It is a reverse proxy with a pool behind it: it terminates the
-client's connections, keeps its own connections open to every backend, and picks a backend for each
-request. That costs decryption and reading on every request, and buys the right unit of balancing.
-
-#### Per request: which copy gets it
-
-Once each request is a separate decision, the rule for choosing matters. Two terms carry the rest
-of this section; both are covered in depth on the [latency vs throughput page](/foundations/latency-vs-throughput/).
-
-A request is **in flight** (also called **outstanding**) from the moment the balancer sends it to a
-backend until the answer comes back. Meanwhile it is either being worked on or waiting in that
-backend's **queue**, the line of requests waiting their turn. If a backend has 1 request being
-worked on and 3 waiting, it has 4 in flight.
-
-**Utilisation** is how busy a backend is: the rate requests arrive divided by the rate it can finish
-them. A backend that finishes 100 requests a second and receives 60 is at 60 ÷ 100 = 60%, and
-requests rarely wait. What happens past 100% needs the working:
-
-- It receives 120 a second and finishes 100, so 120 − 100 = 20 more arrive each second than leave.
-- After 10 s, 20 × 10 = 200 requests are waiting. A new request waits for all 200 to finish first:
-  200 ÷ 100 per second = 2 s.
-- After a minute, 20 × 60 = 1,200 are waiting, and a new request waits 1,200 ÷ 100 = 12 s.
-
-The queue never settles at a new level; it grows for as long as arrivals exceed what the backend can
-finish. Even below 100%, requests arrive in random clumps, so short queues form, and waits rise
-steeply as utilisation nears 100%.
-
-The common rules for picking a backend:
-
-- **Round robin**: each backend in turn, as in Part 1. nginx's default. Fair only if every backend is
-  equally fast.
-- **Least connections** or **least outstanding requests**: the backend with the fewest in flight. A
-  slow backend collects in-flight requests, because it finishes them slowly, so it gets fewer new
-  ones without anyone telling the balancer it is slow.
-- **Power of two choices**: pick two backends at random and send to the one with fewer in flight.
-  Envoy's least-request rule works this way
-  ([Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers)).
-- **Hashing** the client's address or a key, when the same client must always reach the same backend.
-  A **hash function** turns any input into a number in a fixed way, so the same input always gives
-  the same number, and therefore the same backend.
-
-Why are two random picks enough? Finding the least loaded of *all* backends means reading every
-backend's count on every request. Worse, when many balancer copies see the same "least loaded"
-backend at the same moment, they all send to it together and overload it. Two random picks avoid
-both problems and still dodge bad backends almost every time. With 10 backends of which 3 are
-overloaded:
-
-- With one random pick, the chance of landing on an overloaded one is 3 out of 10: 30%.
-- With two picks, you lose only if both are overloaded. The first is overloaded 3 times out of 10.
-  The second is picked from the 9 left, of which 2 are overloaded: 2 out of 9.
-- Both happen 3/10 × 2/9 = 6/90 of the time, which is about 0.067, or about 7%.
-
-So the second pick cuts the bad outcome from 30% to about 7%.
-
-The sim below reports **p95 latency**, which needs its own four steps.
-
-- **What it is.** p95 is the response time that 95 out of every 100 requests match or beat.
-- **Why it exists.** An average hides the few users who waited a long time; p95 shows them.
-- **Example.** Of 100 requests, 94 take 20 ms and 6 take 2,000 ms. The average is
-  (94 × 20 + 6 × 2,000) ÷ 100 = (1,880 + 12,000) ÷ 100 = 13,880 ÷ 100, about 140 ms, which matches
-  nobody's experience. Sorted from fastest to slowest, the 95th request is one of the six slow ones,
-  so p95 is 2,000 ms.
-- **The precise version.** Sort the response times in a recent window and read the value at the
-  95% mark. p50, the middle value, is the **median**: here 20 ms. The slow end of the list is called
-  the **tail**.
-
-The tail matters more than it looks. A page that makes 20 backend calls waits for the slowest one.
-If each call has a 5% chance of being slow, the chance that one call is fast is 95%, or 0.95. The
-chance that all 20 are fast is 0.95 multiplied by itself 20 times, which is about 0.36. So about
-1 − 0.36 = 0.64 of page loads, or 64%, hit at least one slow call.
-
-Now all of it at once, on the same traffic: four long-lived connections, each sending 60 requests a
-second (4 × 60 = 240 a second in total), and six backends that can each finish 100 a second (600 a
-second of capacity). Three lanes run side by side: layer 4, layer 7 with round robin, and layer 7
-with least outstanding requests.
-
-<BalancerSim />
-
-Three effects to take away.
-
-- **Per-connection balancing leaves backends idle.** Four connections spread over six backends
-  leave two backends with no connection at all, and nothing the balancer can do moves requests
-  onto them.
-- **Round robin is blind to a slow backend.** At a third of normal speed, backend 1 finishes
-  100 ÷ 3, about 33 requests a second. Round robin still sends it its equal share: 240 ÷ 6 = 40 a
-  second. So its queue gains about 40 − 33 = 7 requests every second, and the requests stuck there
-  become the tail.
-- **Least outstanding requests reacts with no health check at all.** The slow backend's growing
-  in-flight count is the signal, so it gets fewer new requests.
-
-One trap in the other direction. A freshly started backend has nothing in flight, so least
-outstanding requests (and least connections) send it a burst of traffic at the moment it is
-slowest. Its **caches**, copies of recent data kept in memory, are empty. Its connection pools to
-the database are not open yet. And on runtimes such as Java's, the code runs slowly for its first
-minute because its busiest parts have not been compiled into fast machine code yet. The fix is
-**slow start**: raise a new backend's share gradually over 30 to 60 seconds. Envoy has a slow start
-mode for its round robin and least-request rules; check that whatever you run has one before you
-let new copies start automatically.
+Once each request is a separate decision, the balancer needs a rule for which copy gets it: in
+turn (round robin, as in Part 1), to the copy with the fewest unanswered requests, or to the better
+of two picked at random. The [layers page](/traffic/proxy-lb-gateway-layers/) runs two of them in a
+simulation, and the [load balancing page](/traffic/load-balancing/) teaches every rule from zero.
 
 #### Health checks: noticing a dead copy
 
 In Part 1, nginx noticed that copy 3 had crashed. That is a **health check**: the balancer finding
-out whether each backend can serve, and removing the ones that cannot.
+out whether each backend can serve, and removing the ones that cannot. There are two ways to find
+out. Picture a kitchen manager who wants to know whether a cook has gone home ill: they can walk
+round every few minutes and look, or they can notice when an order comes back not done.
 
-**Active** checks call each backend on a timer, for example `GET /healthz` every few seconds, and
-mark it down only after several failures in a row, so one lost packet does not throw out a healthy
-server. That makes them slow by design. With a check every 5 s and 3 failures needed, a crashed
-backend stays in the pool for up to 5 × 3 = 15 s. At 100 requests a second, that is
-15 × 100 = 1,500 requests sent to a dead server.
+| In the kitchen | In the balancer |
+|---|---|
+| Walking round on a timer to look at each cook | An **active** check: calling `GET /healthz` on each backend every few seconds |
+| Noticing an order that came back not done | A **passive** check: watching real requests fail |
+| Taking the cook off the rota for a while | Marking the backend down, so it gets no new work |
 
-**Passive** checks watch real traffic instead and react to the failures themselves. In open-source
-nginx, one failed attempt takes a backend out for 10 s by default (`max_fails=1`, `fail_timeout=10s`
-in the [upstream module](https://nginx.org/en/docs/http/ngx_http_upstream_module.html), as of
-November 2026). **Draining** is the polite version for deploys: stop sending new work to a backend,
-let its in-flight requests finish, then stop it.
+One small setup for both: **three copies of orders, each getting 100 requests a second, and copy 3
+crashes at 12:00:00.**
+
+An active check marks a backend down only after several failures in a row, so one lost packet does
+not throw out a healthy server. Say it checks every 5 s and needs 3 failures. The crash can happen
+right after a successful check, so the three failed checks come about 5 s, 10 s and 15 s after it.
+Copy 3 stays in the pool for up to 5 × 3 = 15 s, and at 100 requests a second it is sent
+15 × 100 = 1,500 requests that fail.
+
+A passive check uses the failures themselves. In open-source nginx, one failed attempt takes a
+backend out for 10 s by default (`max_fails=1`, `fail_timeout=10s` in the
+[upstream module](https://nginx.org/en/docs/http/ngx_http_upstream_module.html), as of November 2026).
+By default nginx also tries the failed request again on the next backend
+(`proxy_next_upstream error timeout`, in the
+[proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)), so the client of that
+first request still gets an answer. After the 10 s, nginx lets one real request through to copy 3
+to test it; if that fails too, copy 3 is out for another 10 s.
+
+Here is the same crash under both settings.
+
+| | Active: every 5 s, down after 3 failures | Passive: nginx `max_fails=1 fail_timeout=10s` |
+|---|---|---|
+| How it finds out | its own test calls fail | a real request fails |
+| Time until copy 3 gets no new requests | up to 5 × 3 = 15 s | the first failed request |
+| Requests sent to the dead copy | up to 15 × 100 = 1,500 | 1, then 1 every 10 s as a test |
+| What it misses | a copy that passes the check but cannot do real work | a copy nobody sends requests to is never tested |
+
+Notice the last row: each kind misses what the other sees, which is why real systems often run
+both. Open-source nginx has only the passive kind; active checks come with its paid version, NGINX
+Plus (as of November 2026).
+
+Here is that nginx line decoded, since you will meet it in real configs.
+
+```nginx
+server 127.0.0.1:9002 max_fails=1 fail_timeout=10s;
+```
+
+| Part | What it means |
+|---|---|
+| `server 127.0.0.1:9002` | one copy in the pool, at this address and port |
+| `max_fails=1` | how many failed attempts mark it down: one |
+| `fail_timeout=10s` | two things at once: the window in which those failures must happen, and how long the copy then stays out |
+
+One thing beginners often confuse: `fail_timeout` is **not** how long nginx waits for a slow answer.
+It never cuts off a slow request. The wait for an answer is a separate setting,
+`proxy_read_timeout`, 60 s by default. A backend that answers every request in 50 s is, to this
+check, perfectly healthy.
+
+**Draining** is the polite version of marking a backend down, used for deploys: stop sending new work
+to a backend, let its unanswered requests finish, then stop it.
 
 <Figure caption="A load balancer in front of three copies of the same app. Its decisions are which copy gets each connection or request, and which copies to skip. Here the middle one failed its health check and gets nothing.">
   <Role kind="lb" />
 </Figure>
 
-#### Where layer 4 still wins
-
-Layer 4 still earns its place, because not reading is cheap. Google's 2016 Maglev paper reported one
-ordinary Linux machine filling a 10 Gbit/s network link with small packets, kept here as history
-([Maglev, 2016](https://research.google/pubs/maglev-a-fast-and-reliable-software-network-load-balancer/)).
-Cloudflare's [Unimog (2020)](https://blog.cloudflare.com/unimog-cloudflares-edge-load-balancer/)
-spreads connections across every server in each of its data centres using **XDP**, a Linux hook that
-runs the balancer's code on each packet as the network card's driver receives it, before the rest of
-the operating system touches the packet.
-
-**Reach for layer 4** for traffic that is not HTTP (databases, UDP game protocols, MQTT, a messaging protocol for small devices),
-for fixed IP addresses that partners can add to their firewall allow-lists, for passing TLS through
-to the backend unread, and in front of your layer 7 tier to spread load over its copies. **Reach for
-layer 7** whenever connections are long-lived, routing depends on the request, or backends differ in
-speed.
-
-#### Who balances the load balancer?
-
-One layer 4 machine is a **single point of failure**: if it dies, everything behind it is
-unreachable. So large sites run several and spread traffic over them one layer lower, in the
-**routers**, the network devices that forward packets towards their destination address.
-
-A router learns where to send packets from **route announcements**: a machine tells it "send packets
-for 203.0.113.10 to me". On the internet this is done with **BGP**, the protocol networks use to tell
-each other which addresses they can reach. If four balancers all announce 203.0.113.10, the router has
-four equally good next steps. **ECMP** (equal-cost multi-path routing) then picks one for each packet
-by hashing the packet's addresses, ports and protocol. Every packet of one connection carries the
-same values, so it hashes the same way: a connection from 198.51.100.7, port 51234, keeps reaching,
-say, balancer 3.
-
-Adding or removing a balancer changes the set that hash picks from, so some connections start
-arriving at a balancer that never saw them. Maglev answers with two mechanisms.
-
-- **Consistent hashing.** Every Maglev machine picks a backend from the same lookup table, so
-  whichever machine a packet reaches, it goes to the same backend. "Consistent" means that when a
-  backend joins or leaves, most connections keep their backend. A plain `hash mod N`, the remainder
-  after dividing the hash by the number of backends N, would not. Take hash values 0 to 11 and go
-  from 4 backends to 3. A value keeps its backend only if its remainder after dividing by 4 equals its
-  remainder after dividing by 3, which is true only for 0, 1 and 2. That is 3 values out of 12 staying
-  put, so 9 out of 12, three quarters, move.
-- **Connection tracking.** Each machine keeps a table of the connections it already forwards, so
-  those stay on their backend even while the backend set changes.
-
-Across regions, the same announcement trick runs on the whole internet. With **anycast**, every data
-centre announces the same address, and each network on the way delivers packets to the announcement
-it sees as nearest. A user in Mumbai connecting to Cloudflare's DNS resolver at 1.1.1.1 reaches a data
-centre near Mumbai; a user in Frankfurt reaches one in Frankfurt, at the same address. "Nearest" is in
-routing terms (fewest networks to cross, adjusted by each network's own policies), not in kilometres.
-DNS-based balancing (the [DNS page](/networking/dns/)) instead hands out different addresses per
-region. It is load balancing all the way down; only the layer, and what each layer can read, changes.
-
 **Typical tools:** layer 4: AWS Network Load Balancer, Google Cloud network load balancers, HAProxy
-in TCP mode, Linux IPVS. Layer 7: AWS Application Load Balancer, nginx, HAProxy, Envoy.
+in TCP mode, Linux IPVS. Layer 7: AWS Application Load Balancer, nginx, HAProxy, Envoy. One sentence
+to remember: **a load balancer is only as good as what it knows about which copies are alive and how
+busy each one is.**
 
 ### API gateway
 
@@ -536,9 +536,21 @@ in TCP mode, Linux IPVS. Layer 7: AWS Application Load Balancer, nginx, HAProxy,
 decide about the **caller** before any service sees the call. It sees everything a reverse proxy
 sees, plus who is calling and on which plan.
 
+Here is the gateway from Part 1 handling four calls, with Asha on the free plan of 100 calls a
+minute. Read the last column: only two of the four calls reach a service at all.
+
+| Call | Key sent | What the gateway finds | Answer | Reaches a service? |
+|---|---|---|---|---|
+| `GET /orders/42` | none | no caller | `401` at once | no |
+| `GET /orders/42` | `key-asha`, her 50th call this minute | `asha`, 50 of her 100 | forwarded to an orders copy | yes |
+| `GET /orders/42` | `key-asha`, her 101st call this minute | `asha`, over her 100 | `429` at once | no |
+| `GET /users/asha` | `key-asha`, her 51st call in a later minute | `asha`, 51 of 100; the path starts with `/users` | forwarded to the users service | yes |
+
+The full list of gateway jobs:
+
 - **Authentication**: reject missing, unknown or expired keys and tokens with `401` at the front
   door, and pass the checked identity inward, ideally as a signed token rather than a plain header.
-- **Per-caller rate limits and quotas**: for example 100 calls a minute on the free plan, as in Part 1,
+- **Per-caller rate limits and quotas**: for example 100 calls a minute on the free plan, as above,
   2,000 a minute on the paid one, and a million a month in total.
 - **Routing** by path, version or header to different services.
 - **Transformation** between protocols, for example accepting JSON over HTTP from phones and calling
@@ -555,7 +567,8 @@ from three services.
 
 - Calling them one after another, the phone pays 3 × 150 = 450 ms.
 - With a gateway in the same data centre as the services, the phone makes one call: 150 ms. The
-  gateway makes the three calls nearby, about 1 ms each, so 3 × 1 = 3 ms. Total: about 153 ms.
+  gateway makes the three calls nearby, about 1 ms each, so 3 × 1 = 3 ms. Total: 150 + 3 = 153 ms,
+  about a third of the 450 ms.
 
 One small gateway per kind of client (one for the phone app, one for the website) is the **backends
 for frontends** pattern
@@ -569,7 +582,8 @@ for frontends** pattern
 services: Amazon API Gateway, Azure API Management, Google Apigee. **Reach for it** when callers you
 do not control (partners, outside developers, mobile apps you cannot update quickly) reach several
 services as one API. With one service and your own website as the only caller, a gateway mostly adds
-a hop.
+a hop. One sentence to remember: **the gateway is where a call is turned away cheaply, before any
+service spends work on it.**
 
 ## How they overlap
 
@@ -585,11 +599,12 @@ a pool behind it is a layer 7 load balancer. A reverse proxy that also knows the
 gateway. The layer 4 balancer is the only different kind of thing, and it shares exactly one job
 with the rest.
 
-When you look at a product, ignore its name and ask three questions. Does it terminate HTTP, or only
-forward bytes? Does it know who the caller is, or only what the request is? Does it decide per
-connection or per request? A "load balancer" that routes by path and checks logins is doing gateway
-work. A Kubernetes "Gateway" (the [Gateway API](https://gateway-api.sigs.k8s.io/)'s `Gateway` and
-`HTTPRoute` objects) mostly describes routing and balancing, which is the reverse-proxy role.
+When you look at a product, ignore its name and ask the three questions from "Going deeper". Does it
+terminate HTTP, or only forward bytes? Does it decide per connection or per request? Does it know who
+the caller is, or only what the request is? A "load balancer" that routes by path and checks logins
+is doing gateway work. A Kubernetes "Gateway" (the [Gateway API](https://gateway-api.sigs.k8s.io/)'s
+`Gateway` and `HTTPRoute` objects) mostly describes routing and balancing, which is the reverse-proxy
+role.
 
 ## Side by side
 
@@ -751,9 +766,6 @@ The demo is deliberately small. It has no TLS, no active health checks and no ti
 client side, and its rate limiter is a fixed window that the [rate limiting
 page](/resilience/rate-limiting/) explains how to improve. Do not put it in production; put nginx
 there. Here are the same three roles in one nginx configuration, trimmed to the parts that matter.
-The `upstream` block is the pool, `map` turns a key into a caller name, and `limit_req_zone` sets
-each caller's limit: `18r/m` is 18 requests a minute, which is 18 ÷ 6 = 3 every 10 seconds, the
-demo's limit.
 
 ```nginx title="nginx.conf (trimmed)"
 upstream orders {                          # load balancer: a pool, round robin by default
@@ -778,12 +790,30 @@ server {
 }
 ```
 
+Each line, decoded, with the role it plays:
+
+| Line | Role | What it does |
+|---|---|---|
+| `upstream orders { ... }` | load balancer | names a pool of two copies; round robin is the default rule |
+| `max_fails=1 fail_timeout=10s` | load balancer | the passive health check decoded earlier |
+| `map $http_x_api_key $api_user` | gateway | looks up the `X-Api-Key` header in the table below it and sets `$api_user` to the caller's name, or to an empty string for an unknown key |
+| `limit_req_zone ... rate=18r/m` | gateway | one counter per caller name, kept in 1 MB of shared memory, allowing 18 requests a minute: one every 60 ÷ 18 = 3.3 s |
+| `proxy_set_header X-Forwarded-For $remote_addr` | reverse proxy | replaces the header with the address the connection really came from |
+| `proxy_set_header X-User $api_user` | gateway | tells the service who the caller is |
+| `if ($api_user = "") { return 401; }` | gateway | no known key: refuse before any service sees the call |
+| `limit_req zone=per_user burst=2 nodelay` | gateway | applies the counter; `burst=2 nodelay` lets 2 extra requests through at once, so a caller can make 3 calls together and then one every 3.3 s |
+| `proxy_pass http://orders` | reverse proxy and load balancer | forwards the request to one copy in the pool |
+
+The rate works out the same as the demo's on average: one call every 3.3 s is 10 ÷ 3.3 = 3 calls in
+10 seconds. The [rate limiting algorithms page](/resilience/rate-limiting-algorithms/#nginx-limit_req-decoded)
+takes `rate`, `burst` and `nodelay` apart in full.
+
 Full code, the nginx test script and run instructions: [`examples/proxy-lb-gateway/`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/proxy-lb-gateway).
 
 ## How real stacks combine them
 
-Large systems run the roles as separate tiers, each doing what it is best at. Each arrow in this
-figure is a separate connection.
+Large systems run the roles as separate tiers, each doing what it is best at. Read this figure from
+the top; each arrow is a separate connection.
 
 <Figure caption="A common production stack. The edge ends TLS and absorbs attacks, the layer 4 balancer gives fixed addresses and spreads connections over the gateways, and the gateways check callers and balance over each service's copies. Every arrow is a separate connection.">
   <RealStack />
@@ -796,9 +826,10 @@ path. Traffic between your own services, **east-west** traffic, usually skips th
 through internal layer 7 balancing or a **service mesh**: a small proxy such as Envoy running next to
 every service and handling its calls to other services.
 
-Published systems follow the same pattern. Cloudflare layers Unimog (layer 4) under Pingora, its HTTP
-proxy written in Rust, which replaced nginx in 2022 and serves over a trillion requests a day with
-about a third of the CPU and memory nginx needed
+Published systems follow the same pattern. Cloudflare layers
+[Unimog (2020)](https://blog.cloudflare.com/unimog-cloudflares-edge-load-balancer/), its layer 4
+balancer, under Pingora, its HTTP proxy written in Rust, which replaced nginx in 2022 and serves over
+a trillion requests a day with about a third of the CPU and memory nginx needed
 ([Cloudflare, 2022](https://blog.cloudflare.com/how-we-built-pingora-the-proxy-that-connects-cloudflare-to-the-internet/)).
 In Kubernetes, the community `ingress-nginx` controller, for years the usual front door of a cluster,
 was retired in March 2026, and the project points to the Gateway API instead
@@ -807,25 +838,49 @@ November 2026).
 
 ### What every extra hop costs
 
-**Timeouts must shrink as you go inward, and only one hop should retry.** Every hop has a timeout for
-the hop behind it. When a caller gives up, the work behind it does not stop: the service keeps
-running a request whose answer nobody will read. A **retry** is the caller sending the same request
-again after a failure or a timeout.
+Each arrow in that stack is a hop, in the sense from "Going deeper". Every hop brings
+three things with it: a timeout and maybe retries, a pool of idle connections, and a health check.
+Each causes a classic failure when the hops disagree.
 
-Picture a service that needs 1.2 s. The gateway in front of it gives up after 1 s and retries. The
-client in front of the gateway gives up after 1.5 s and also retries. Most gateway attempts time out
-before the service can answer, and one click turns into several runs of the same expensive request,
-most of them for nobody.
+#### Timeouts and retries: one click, many runs
 
-The count multiplies rather than adds.
+A picture first. A question is passed along a corridor: from the person at the door, to a person in
+the middle, to an expert at the far end who works out the answer. Each of the two people holding the
+question has a watch and a rule: if no answer comes back in time, give up and ask again. Nobody tells
+the expert to stop when someone gives up.
 
-- A hop that makes one attempt plus two retries sends up to 3 attempts to the hop behind it.
-- If the client makes 3 attempts, and each one reaches a gateway that makes 3 of its own, the service
-  can run the request 3 × 3 = 9 times.
-- Add a third hop that retries the same way and it is 3 × 3 × 3 = 27.
+| In the corridor | In the system |
+|---|---|
+| The person at the door | The client, for example a phone app |
+| The person in the middle | The gateway |
+| The expert at the far end | The service that does the work |
+| How long each person waits before giving up | That hop's timeout |
+| Asking again after giving up | A **retry**: sending the same request again after a failure or a timeout |
+| The expert still working for someone who left | Work done for nobody |
 
-Every retry at an outer hop restarts the whole chain inside it. The sim shows one click at a time on
-a timeline:
+Now one small setup: **the gateway waits 1 s for the service, and the client waits 1.5 s for the
+gateway.** Each scenario changes one thing.
+
+1. **A normal day.** The service answers in 0.2 s. The gateway gets the answer at 0.2 s and passes it
+   on; the client has it at 0.2 s. One click, one run of the request.
+2. **The edge: the service slows to 1.2 s, and nobody retries.** At 1 s the gateway gives up and
+   sends the client an error. The service keeps working and finishes at 1.2 s, for nobody: when a
+   caller gives up, the work behind it does not stop. One click, one run, and it was wasted.
+3. **Over the edge: the same slow service, and each hop retries twice.** Each gateway attempt gives up
+   at 1 s, before the 1.2 s answer can arrive, so the gateway tries again, and again. Meanwhile the
+   client gives up at 1.5 s and starts the whole chain over with a fresh gateway request.
+
+Scenario 3 multiplies rather than adds. A hop that makes one attempt plus two retries sends up to 3
+attempts to the hop behind it, and every attempt from an outer hop restarts the whole chain inside
+it.
+
+| Hops that retry twice | Attempts at each hop | Runs of the request on the service, at most |
+|---|---|---|
+| The client only | 3 | 3 |
+| The client and the gateway | 3, and 3 for each of those | 3 × 3 = 9 |
+| The client, the gateway and one more proxy | 3, 3 and 3 | 3 × 3 × 3 = 27 |
+
+The sim shows one click at a time on a timeline, with scenario 3's settings as its defaults:
 
 <TimeoutSim />
 
@@ -839,7 +894,19 @@ service slower still, which causes more timeouts, which cause more retries. That
 Three rules follow. The client waits longest, and each hop inward waits a little less. Retry at one
 layer only, usually the outermost one that knows whether the request is safe to repeat, and give it a
 budget. And pass a **deadline** inward, the time by which the answer is no longer wanted, so the
-service can stop work nobody will read.
+service can stop work nobody will read. Here is the same slow service under the sim's defaults and
+under settings that follow the first two rules:
+
+| | The sim's defaults | Timeouts that shrink inward, no retries |
+|---|---|---|
+| Gateway waits | 1,000 ms | 2,800 ms |
+| Client waits | 1,500 ms | 3,000 ms |
+| Retries at each hop | 2 | 0 |
+| Runs on the service per click | about 6 on average, up to 9 | 1 |
+| Clicks answered | about half | more than 80% |
+
+The clicks that still fail are the calls that really are slow, and each costs the service one run
+instead of up to nine.
 
 Safe to repeat means **idempotent**: running the request twice leaves the same result as running it
 once. Reading an order, or setting its status to "shipped", is idempotent. A `POST /payments` that
@@ -849,34 +916,61 @@ charges ₹500 is not: two runs charge ₹500 + ₹500 = ₹1,000, unless the re
 A **retry budget** caps retries as a share of normal traffic, for example at most 10% extra. With
 1,000 requests a second, that allows at most 1,000 × 0.10 = 100 retries a second, enough to cover the
 odd failure but not enough to multiply load during an outage. gRPC builds this in as retry throttling
-([gRPC retry guide](https://grpc.io/docs/guides/retry/)).
+([gRPC retry guide](https://grpc.io/docs/guides/retry/)). The [timeouts](/resilience/timeouts/) and
+[retries](/resilience/retries-and-backoff/) pages take each rule apart. One sentence to remember:
+**the outer hop waits longest, and only one hop retries.**
 
-**Idle connections must be closed from the outside first.** Part 1 showed why connections are kept
-open between requests: keep-alive saves the setup round trips. A proxy keeps a pool of such
-connections to each backend. But an open connection holds memory and a **file descriptor**, one of
-a limited number of slots the operating system gives each program for open files and connections.
-So each side also has an **idle timeout**: close the connection if nothing has been sent on it for
-that long. The two sides set their idle timeouts independently, and a close is a message that takes
-time to arrive.
+#### Idle connections: who hangs up first
 
-Here is the race that follows.
+Part 1 showed why connections are kept open between requests: keep-alive saves the setup round
+trips. A balancer keeps a pool of such connections to each backend. But an open connection holds
+memory and a **file descriptor**, one of a limited number of slots the operating system gives each
+program for open files and connections. So each side also has an **idle timeout**: close the
+connection if nothing has been sent on it for that long. The two sides set their idle timeouts
+independently, and a close is a message that takes time to arrive.
 
-1. The backend's idle timeout is shorter, so the backend closes an idle connection.
-2. Its close message is on its way to the balancer.
-3. In that same instant, the balancer picks that connection for a new request and sends it.
-4. The request reaches a connection that is already closed. The client gets a `502 Bad Gateway`, and
-   the app's logs show nothing, because the app never received the request.
+A picture first. Two people are on a phone call that nobody is using right now, and each will hang
+up if nobody speaks for a while. One waits 60 seconds; the other waits only 5. The one who waits 5
+hangs up, and at that very moment the other starts talking, into a dead line.
 
-AWS's Application Load Balancer keeps idle connections for 60 s by default, while Node.js's HTTP
-server closes them after 5 s and Gunicorn after 2 s (as of November 2026). With those defaults, Node
-closes every pooled connection that sits idle for 5 s, and each close is a chance for that race. AWS's
-guidance is to set the application's keep-alive timeout longer than the load balancer's idle timeout
-([ALB docs](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html)),
-so the balancer always closes first and never sends on a connection the other side closed.
+| On the phone | Between balancer and backend |
+|---|---|
+| The open, silent call | A kept-alive connection with no request on it |
+| How long each waits before hanging up | Each side's idle timeout |
+| Starting to talk at the moment the other hangs up | Sending a request on a connection the backend has closed a moment before |
+| Talking into a dead line | The request is lost, and the client gets `502 Bad Gateway` |
 
-**Health checks must mean "I can do my job".** The layer 4 balancer checks the gateways; the gateways
-check the services. A gateway health check that returns 200 while the gateway cannot reach any
-service keeps traffic flowing into a dead end.
+Now real defaults (as of November 2026). AWS's Application Load Balancer keeps idle connections for
+60 s, while Node.js's HTTP server closes them after 5 s and Gunicorn after 2 s. Here is the race,
+step by step, with a Node backend behind the balancer:
+
+| Time | Backend (Node, idle timeout 5 s) | Balancer (idle timeout 60 s) |
+|---|---|---|
+| 0 s | answers a request; the connection goes quiet | puts the connection back in its pool |
+| 5 s | nothing for 5 s, so it closes the connection and sends a close message | has not received the close yet |
+| 5 s plus a fraction of a millisecond | | picks this connection for a new request and sends it |
+| a moment later | the request arrives on a closed connection and is dropped | sees the connection fail, answers the client `502 Bad Gateway` |
+
+The application's logs show nothing, because the application never received the request. Now the
+same traffic with Node's keep-alive timeout raised above the balancer's:
+
+| | Node closes after 5 s (default) | Node set to 65 s |
+|---|---|---|
+| Who closes an idle connection first | the backend, after 5 s | the balancer, after 60 s |
+| Can the balancer send on a connection the other side closed? | yes, in the gap before the close arrives | no: the side that closes never sends on that connection again |
+| `502`s from this race | possible on every connection left idle for 5 s | none |
+
+That is AWS's own guidance: set the application's keep-alive timeout longer than the load balancer's
+idle timeout
+([ALB docs](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html)).
+One sentence to remember: **the side that reuses the connection must be the side that hangs up
+first.**
+
+#### Health checks must mean "I can do my job"
+
+The layer 4 balancer checks the gateways; the gateways check the services. A gateway health check
+that returns 200 while the gateway cannot reach any service keeps traffic flowing into a dead end.
+A useful check does a small piece of real work on the path a request takes.
 
 ## Common confusions
 
@@ -926,62 +1020,69 @@ gradually, and keep its work cheap and bounded.
 
 **"Sticky sessions are a feature to turn on."** Sticky sessions send a client to the same backend
 every time, which hides the problem of per-user data kept in one server's memory. They make load
-uneven (the layer 4 problem, chosen on purpose) and still lose that data when the server dies. Keep
-session data in a shared store such as Redis, and keep stickiness for cases that need it, such as
-WebSocket connections that stay open for a long time.
+uneven (a busy client stays on one copy, however busy that copy gets) and still lose that data when
+the server dies. Keep session data in a shared store such as Redis, and keep stickiness for cases
+that need it, such as WebSocket connections that stay open for a long time.
 
 ## Interview corner
 
-**"Reverse proxy vs load balancer vs API gateway?"** Strong answers start with roles and the layer 4
-versus layer 7 line: what each box can read, and per-connection versus per-request decisions. Then:
-one product can play all three. Follow-up: *"When would you run separate products?"* A layer 4 tier
-for fixed addresses and to spread load over the layer 7 tier; a dedicated gateway when there are
-outside developers, plans and quotas, or a separate team owning the front door.
+**"Reverse proxy vs load balancer vs API gateway?"** Strong answers start with roles and the three
+questions: what each box can read, whether it decides per connection or per request, and whether it
+knows the caller. Then: one product can play all three. Follow-up: *"When would you run separate
+products?"* A layer 4 tier for fixed addresses and to spread load over the layer 7 tier; a dedicated
+gateway when there are outside developers, plans and quotas, or a separate team owning the front
+door.
 
-**"Your gRPC service behind a Kubernetes Service has some pods at 90% CPU and some idle. Why?"**
-kube-proxy balances connections, and each gRPC client holds one long-lived HTTP/2 connection. Fixes:
-a layer 7 proxy or mesh that balances per request; balancing in the client over all pod addresses (a
-"headless" Service hands the client every pod's address); or closing connections periodically so
-clients reconnect and get a new pick. Follow-up: *"Which rule would you use?"* Least outstanding
-requests or power of two choices, so slow pods get less.
+**"Users see a few `502` errors a minute behind your cloud load balancer, and the application logs
+show no errors at all. Where do you look?"** At the idle timeouts. A backend that closes idle
+connections sooner than the balancer races the balancer's reuse of them, and the lost requests never
+reach the application, so its logs stay clean. Raise the application's keep-alive timeout above the
+balancer's idle timeout. Follow-up: *"How would you confirm it?"* The `502`s come on connections that
+sat idle a little longer than the backend's timeout, and they stop once the timeout is raised.
 
 **"Isn't the gateway a single point of failure and a bottleneck?"** Not if it runs as several copies
-that keep no data of their own, behind a layer 4 balancer in more than one data centre, with shared data (rate-limit
-counters) in a store like Redis, and a deliberate choice of what happens when that store is down:
-let calls through, or refuse them. It becomes a bottleneck when it holds slow logic, so keep it to
-cheap checks, with timeouts shorter than the client's.
+that keep no data of their own, behind a layer 4 balancer in more than one data centre, with shared
+data (rate-limit counters) in a store like Redis, and a deliberate choice of what happens when that
+store is down: let calls through, or refuse them. It becomes a bottleneck when it holds slow logic, so
+keep it to cheap checks, with timeouts shorter than the client's.
+
+The favourite follow-on question, uneven gRPC load behind a Kubernetes Service, is on the
+[layers page](/traffic/proxy-lb-gateway-layers/#interview-corner).
 
 ## Check yourself
 
 <details>
-<summary>1. You move a gRPC service from 4 to 12 pods behind a layer 4 balancer to fix latency. Nothing improves. Why, and what do you change?</summary>
+<summary>1. A Flask app runs on 4 Gunicorn sync workers, with no proxy in front. On a normal day it serves 200 requests a second; during a festival sale, when most users are on crowded mobile networks, it serves about 2. The code did not change. Which role do you add, and why does it help?</summary>
 
-Each client holds one long-lived connection, and the layer 4 balancer assigned each connection to
-one pod when it opened. New pods get no existing connections, so they sit idle. Balance per request
-with a layer 7 proxy or mesh, or balance in the client over all pod addresses.
-
-</details>
-
-<details>
-<summary>2. Six identical backends behind round robin; one gets slowed down by another program on its machine and becomes 3× slower. p50 latency is fine but p99 is seconds. Why does round robin cause this, and what fixes it without a health check?</summary>
-
-Round robin keeps sending the slow backend one sixth of the traffic, more than it can now finish, so
-a queue builds there and every request that lands on it waits. Only one request in six goes there,
-so the median stays fast while the slowest 1% (p99) is all queue. Least outstanding requests (or
-power of two choices) sends new requests to backends with fewer in flight; the slow one collects
-in-flight requests and so receives fewer, which needs no health check.
+A reverse proxy such as nginx. Each sync worker is tied up from the moment it accepts a connection,
+so phones that take 2 s to send their request keep every worker waiting: 4 workers × 0.5 requests a
+second = 2 a second. nginx waits for the slow bytes itself and hands each worker a complete request,
+so each request ties up a worker for only its 20 ms of work again, back to 200 a second.
 
 </details>
 
 <details>
-<summary>3. The gateway times out a backend after 30 s and retries twice; the mobile app times out after 10 s and retries three times. The backend slows to 12 s. What happens?</summary>
+<summary>2. Your balancer's active health check runs every 10 s and marks a copy down after 3 failures in a row. A copy that gets 50 requests a second crashes. At most how many requests are sent to it before it is marked down, and how would a passive check change that?</summary>
 
-Every app attempt times out at 10 s while the gateway is still waiting, so the app retries and starts
-another gateway request, which may itself retry. The app makes up to 1 + 3 = 4 attempts, and each
-starts gateway work that can make up to 1 + 2 = 3 backend calls, so one tap can become up to
-4 × 3 = 12 backend calls. Nearly all of that work is for callers that already gave up, which slows
-the backend further. Make timeouts shrink inward (the gateway's under the app's), retry at one layer
-with a budget, and pass deadlines inward.
+The three failed checks can take up to 10 × 3 = 30 s, and at 50 requests a second that is
+30 × 50 = 1,500 requests sent to a dead copy. A passive check marks it down after the first real
+request fails, and a balancer like nginx retries that request on another copy, so about one attempt
+fails instead of 1,500. Keep the active check too: it catches a copy that is broken but gets no
+traffic.
+
+</details>
+
+<details>
+<summary>3. The gateway times out a backend after 4 s and retries twice; the mobile app times out after 10 s and retries three times. The backend slows to 12 s. What happens?</summary>
+
+No backend call can succeed: each one needs 12 s, and the gateway gives up on it after 4 s. So for
+each app attempt the gateway calls the backend at 0 s, gives up at 4 s and calls again, gives up at
+8 s and calls a third time: 1 + 2 = 3 backend calls, all started before the app itself gives up at
+10 s. The app then retries, up to 1 + 3 = 4 attempts in all, and each starts the same 3 calls, so
+one tap becomes 4 × 3 = 12 backend calls, every one of them for nobody. That extra work slows the backend further. Retry at one layer only, with a
+budget, pass deadlines inward so the backend can stop work nobody will read, and keep each hop's
+timeout under its caller's (the gateway's 4 s under the app's 10 s is right; the retries are the
+problem).
 
 </details>
 
@@ -997,23 +1098,24 @@ limit at the edge or the gateway, which knows the caller's identity, not only th
 
 ## Recap
 
-- What separates the roles is what a box can read and how often it decides: a layer 4 box decides
-  once per connection and cannot read requests; a layer 7 box decides per request.
-- Long-lived HTTP/2 and gRPC connections carry thousands of requests each, so they need layer 7
-  balancing to spread evenly.
-- Round robin is blind to a slow backend; least outstanding requests and power of two choices react
-  to it without a health check. Give new backends a slow start.
-- Every box is a hop: timeouts shrink inward, only one hop retries, with a budget, and the outer side
-  closes idle connections first.
+- Three questions tell the roles apart whatever a product is called: what the box can read, whether
+  it decides per connection or per request, and whether it knows the caller.
+- A reverse proxy does the waiting for slow clients, so a few workers serve a hundred times more.
+- A load balancer needs an up-to-date list of live copies: passive checks react to the first
+  failure, active checks catch copies that get no traffic, and the two work best together.
+- A gateway turns callers away before any service spends work on them, and must not become the home
+  of business logic.
+- Every box is a hop: timeouts shrink inward, only one hop retries, with a budget, and the side that
+  reuses a connection hangs up first.
 - Add roles to boxes you already have before adding boxes.
 
 ## Where to go next
 
 <NextTopics items={[
+  { slug: 'proxy-lb-gateway-layers', why: 'Layer 4 vs layer 7 balancing step by step: why gRPC piles onto a few backends, round robin vs least outstanding requests in a simulation, and how big sites balance the balancers.' },
   { slug: 'reverse-proxies', why: 'Buffering, TLS termination, caching and the headers a proxy must get right.' },
-  { slug: 'load-balancing', why: 'The picking rules in depth: why least loaded herds on stale data, why least request goes blind behind many sidecars, subsetting, zones and outlier ejection.' },
+  { slug: 'load-balancing', why: 'The picking rules in depth: why least loaded herds on stale data, two random choices, and latency-aware balancing.' },
   { slug: 'api-gateways', why: 'Auth, per-caller limits, routing and backends for frontends.' },
-  { slug: 'latency-vs-throughput', why: 'Why a backend queue explodes near capacity, why one shared queue beats round robin, and Little\'s law for sizing pools.' },
   { slug: 'timeouts', why: 'Deadlines that shrink inward, and how to pass them between services.' },
   { slug: 'retries-and-backoff', why: 'Retry budgets and jitter, so one slow service does not become a retry storm.' },
 ]} />
@@ -1024,20 +1126,17 @@ limit at the edge or the gateway, which knows the caller's identity, not only th
 
 - [RFC 9110, section 3.7 (2022)](https://www.rfc-editor.org/rfc/rfc9110#section-3.7) — proxies, gateways and tunnels, and why "gateway" first meant reverse proxy.
 - [RFC 7239, Forwarded (2014, current standard)](https://www.rfc-editor.org/rfc/rfc7239) and [MDN: X-Forwarded-For (current)](https://developer.mozilla.org/docs/Web/HTTP/Headers/X-Forwarded-For) — the client address behind proxies, and which entries to trust.
-- [RFC 9113, HTTP/2 (2022)](https://www.rfc-editor.org/rfc/rfc9113) — streams and multiplexing, and the recommended minimum of 100 streams at once.
 - [HAProxy: the PROXY protocol (3.1 docs, 2024)](https://www.haproxy.org/download/3.1/doc/proxy-protocol.txt) — the client address through a layer 4 hop.
-- [nginx upstream module](https://nginx.org/en/docs/http/ngx_http_upstream_module.html) and [proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) (current docs) — round robin, passive health checks, buffering.
-- [Envoy: load balancers (current docs)](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers) — round robin, least request with power of two choices, ring hash, slow start.
-- [Kubernetes: virtual IPs and service proxies (current docs)](https://kubernetes.io/docs/reference/networking/virtual-ips/) — how a Service picks a pod per connection.
-- [gRPC: load balancing design (repository doc, updated 2021)](https://github.com/grpc/grpc/blob/master/doc/load-balancing.md) and [gRPC retry guide (current)](https://grpc.io/docs/guides/retry/) — per-call balancing in gRPC clients, and retry throttling.
+- [nginx upstream module](https://nginx.org/en/docs/http/ngx_http_upstream_module.html) and [proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) (current docs) — round robin, `max_fails` and `fail_timeout`, request buffering, `proxy_next_upstream` and `proxy_read_timeout`.
+- [Envoy: load balancers (current docs)](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers) — least request with power of two choices.
+- [gRPC retry guide (current)](https://grpc.io/docs/guides/retry/) — retry throttling, a built-in retry budget.
 - [AWS: Network Load Balancer](https://aws.amazon.com/elasticloadbalancing/network-load-balancer/) and [ALB attributes](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html) (current docs) — managed layer 4 and layer 7 balancers, and the idle timeout.
 - [Amazon API Gateway quotas (current)](https://docs.aws.amazon.com/apigateway/latest/developerguide/limits.html) and [the timeout change (June 2024)](https://aws.amazon.com/about-aws/whats-new/2024/06/amazon-api-gateway-integration-timeout-limit-29-seconds/) — the 29-second limit.
 - [Kubernetes Gateway API (current)](https://gateway-api.sigs.k8s.io/) and [the ingress-nginx retirement (2025)](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/) — the current front door of a cluster.
 - [Kong Gateway docs (current)](https://developer.konghq.com/gateway/) — a gateway built from nginx plus plugins.
 
-**Engineering blogs & papers**
+**Engineering blogs**
 
-- [Google: Maglev (NSDI 2016, kept as history)](https://research.google/pubs/maglev-a-fast-and-reliable-software-network-load-balancer/) — software layer 4 balancing with consistent hashing and connection tracking.
 - [Cloudflare: Unimog (2020)](https://blog.cloudflare.com/unimog-cloudflares-edge-load-balancer/) and [Pingora (2022)](https://blog.cloudflare.com/how-we-built-pingora-the-proxy-that-connects-cloudflare-to-the-internet/) — layer 4 and layer 7 stacked inside each data centre.
 - [Cloudflare: the July 2, 2019 outage (2019, kept as history)](https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/) — one rule, every request.
 - [Marc Brooker: Fixing retries with token buckets and circuit breakers (2022)](https://brooker.co.za/blog/2022/02/28/retries.html) — how retries add load to a struggling service, and how a retry budget caps it.

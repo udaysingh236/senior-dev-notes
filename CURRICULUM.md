@@ -69,7 +69,8 @@ function-calling-and-tools → eval-driven-development
 | 2 | Load balancing | load-balancing | 8 | published (2026-12-01) |
 | 3 | Load balancer filters: subsets, zones and ejection | load-balancing-filters | new | published (2026-12-01) |
 | 4 | API gateways | api-gateways | 9 | planned |
-| 5 | Reverse proxy vs load balancer vs API gateway | proxy-lb-gateway | new | published (2026-10-22) |
+| 5 | Reverse proxy vs load balancer vs API gateway | proxy-lb-gateway | new | published (2026-12-01) |
+| 5 | Layer 4 vs layer 7 load balancing | proxy-lb-gateway-layers | new | published (2026-12-01) |
 | 6 | CDNs and edge caching | cdn-and-edge-caching | 84, 85 | planned |
 | 7 | Service discovery | service-discovery | 64 | planned |
 | 8 | Consistent hashing | consistent-hashing | new | planned |
