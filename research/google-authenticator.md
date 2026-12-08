@@ -124,3 +124,13 @@ fourth Base32 group made concrete, "most significant byte", how 4 bytes become o
 remainder step, drift arithmetic, the exact odds (shown with the first chance rule), the KMS
 paragraph needing "encryption" first, "something you have", why envelope encryption uses two keys,
 check-yourself 1 (the 15-second boundary was stated as "half") and 4 (working shown). List is empty.
+
+## Newbie-read fixes (2026-12-01)
+
+- The verifier in "Build a piece of it" now has both limits: 100 failures in a row (NIST) and a
+  budget of 100 failures per 30 days that a correct code does not reset. Example section 11 runs the
+  patient attacker against it: 8,910 wrong guesses checked in 30 days without the budget, 99 with it.
+- HMAC-SHA-1 of 8 bytes timed on one core of our container (December 2026): about 1.2 microseconds
+  in Python `hmac`, 1.6 in Node `crypto` (200,000 runs each). Used only for "a million codes a minute
+  is under a tenth of one core".
+- Working added for 10,512,000 pages, 2^160 having 49 digits, and the 2,148 vs 2,147 code bias.

@@ -60,13 +60,23 @@ export function verifyWindow(secret, code, now, window = 1) {
   return false;
 }
 
-const MAX_FAILURES = 10;
+const MAX_FAILURES = 100; // in a row (NIST SP 800-63B-4)
+let BUDGET = 100; // per 30 days, so resets by the real user's logins do not help a guesser
+const BUDGET_PERIOD = 30 * 86400; // 30 days, in seconds
 
 /** What the server keeps per user. In a database: one row, secret encrypted at rest. */
-export const enrollment = (secret) => ({ secret, lastStep: -1, drift: 0, failures: 0 });
+export const enrollment = (secret, budgetStart = 0) => ({
+  secret,
+  lastStep: -1, // highest step ever accepted: the replay guard
+  drift: 0, // learned offset of the phone's clock, in steps
+  failures: 0, // failed attempts in a row; a correct code resets it
+  budgetUsed: 0, // failures in the current 30-day block; a correct code does NOT reset it
+  budgetStart, // when the current 30-day block began (Unix time)
+});
 
 export function verify(e, code, now, window = 1, fallback = true) {
-  if (e.failures >= MAX_FAILURES) return 'locked';
+  if (now - e.budgetStart >= BUDGET_PERIOD) Object.assign(e, { budgetStart: now, budgetUsed: 0 }); // a new block
+  if (e.failures >= MAX_FAILURES || e.budgetUsed >= BUDGET) return 'locked'; // unlock only after a password reset
   const serverStep = Math.floor(now / STEP);
   const centre = serverStep + e.drift;
   const steps = new Set();
@@ -84,6 +94,7 @@ export function verify(e, code, now, window = 1, fallback = true) {
     }
   }
   e.failures += 1;
+  e.budgetUsed += 1;
   return 'rejected';
 }
 
@@ -248,3 +259,23 @@ console.log(
   `  phone step ${Math.floor(phone / STEP)} shows ${code}; server step ${Math.floor(now / STEP)} ` +
     `accepts ${accepts} -> ${verifyWindow(demo, code, now) ? 'ok' : 'REJECTED'}`,
 );
+
+section("11. The verifier's two limits against a patient attacker, over 30 days");
+for (const [budget, label] of [[1e9, 'in a row only  '], [100, 'plus 100/30 days']]) {
+  BUDGET = budget;
+  const e = enrollment(demo, now);
+  let checked = 0;
+  let ashaOk = 0;
+  for (let day = 0; day < 30; day++) {
+    for (let login = 0; login < 3; login++) { // Asha logs in 3 times a day; before each, the attacker guesses
+      const t = now + day * 86400 + login * 28800;
+      while (e.failures < MAX_FAILURES - 1 && e.budgetUsed < BUDGET - 1) {
+        verify(e, 'xxxxxx', t); // a wrong guess: the attacker stops one short of a lock
+        checked++;
+      }
+      ashaOk += verify(e, totp(demo, t + 60), t + 60) === 'ok';
+    }
+  }
+  console.log(`  ${label}: wrong guesses checked ${n(checked).padStart(5)}, Asha's logins ok ${ashaOk} of 90`);
+}
+BUDGET = 100;

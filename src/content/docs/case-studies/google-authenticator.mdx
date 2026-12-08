@@ -57,7 +57,8 @@ if your watch is wrong, you open the wrong page.
 
 An authenticator app is that book, with one clever change: the book is never printed. It would be
 far too big. A day has 24 × 60 = 1,440 minutes, which is 2 × 1,440 = 2,880 half-minutes; a year has
-365 × 2,880 = 1,051,200 of them; ten years would need over ten million pages. Instead, both sides
+365 × 2,880 = 1,051,200 of them; ten years would need 10 × 1,051,200 = 10,512,000 pages, over ten
+million. Instead, both sides
 keep one short **secret**, 32 random letters and digits, and a fixed **recipe** that produces any
 page on demand: put in the secret and the page's label, and six digits come out.
 
@@ -229,8 +230,10 @@ the digits `0` to `9` and then `a` to `f` for 10 to 15. One hex digit stands for
 is always two hex digits: 115 is `73` in hex, because 7 × 16 + 3 = 115.
 
 **The technical version.** Asha's secret is 20 bytes, which is 20 × 8 = 160 bits. Since every bit
-doubles the count, 160 bits give 2 multiplied by itself 160 times, written 2<sup>160</sup>: a number
-with 49 digits. Nobody guesses a secret like that; the attacks on this system go after the code, the
+doubles the count, 160 bits give 2 multiplied by itself 160 times, written 2<sup>160</sup>. Every
+10 doublings multiply by 2<sup>10</sup> = 1,024, a little more than 1,000, which adds three zeros. 160
+bits are 16 lots of 10 doublings, so about 16 × 3 = 48 zeros: a number with 49 digits, about
+1,000,000 multiplied by itself eight times. Nobody guesses a secret like that; the attacks on this system go after the code, the
 moment the secret travels, or the place it is stored.
 
 ### A shared secret
@@ -342,8 +345,12 @@ factor.
 | Network calls the app makes to show a code | 0 |
 | Work to verify one code | 3 HMAC computations for a ±1 window: microseconds |
 
-There is no performance problem here: no hot database row, no queue, no traffic spike. A verifier
-that checks a million codes a minute is one small service. The hard parts are elsewhere: two
+There is no performance problem here: no hot database row, no queue, no traffic spike. Take a
+million codes a minute: 1,000,000 ÷ 60 ≈ 16,700 checks a second. With a ±1 window each check is 3
+HMACs, so 3 × 16,700 ≈ 50,000 HMACs a second. One HMAC-SHA-1 of 8 bytes took about 1.2 microseconds
+in Python and 1.6 in Node when we timed it on one CPU core, so 50,000 × 1.6 = 80,000 microseconds,
+which is 0.08 s of work per second: under a tenth of one core. A verifier that checks a million
+codes a minute is one small service. The hard parts are elsewhere: two
 machines agreeing on a number without talking, clocks that are never exactly the same, and a secret
 that the server must keep in a form it can use.
 
@@ -612,8 +619,8 @@ Three details people get wrong:
   them.
 - **The codes are almost perfectly even.** After clearing the top bit, the number is below
   2<sup>31</sup> = 2,147,483,648. That is 2,147 full millions plus 483,648 left over, so the
-  remainders 0 to 483,647 come up 2,148 times each and the rest 2,147 times each. Codes below
-  `483648` are about one time in 2,000 more likely, far too small a difference to help a guesser.
+  remainders 0 to 483,647 come up 2,148 times each and the rest 2,147 times each. So a code below
+  `483648` has one extra chance in 2,147, about one time in 2,000 more often than the rest, far too small a difference to help a guesser.
 
 To remember: HOTP is "HMAC the number, let the last byte pick four bytes, keep six digits", and it
 gives the same six characters in every language.
@@ -1121,7 +1128,9 @@ exactly as designed. The second factor had quietly come to depend on the first.
 ## Build a piece of it
 
 The verifier, production-shaped: a window around the learned drift plus a fallback window around the
-server's clock, the replay guard, an attempt limit, and a **constant-time comparison**. A normal
+server's clock, the replay guard, both attempt limits from "Guessing and the attempt limit" (100
+failures in a row, NIST's cap, and a budget of 100 failures per 30 days that a correct code does not
+reset), and a **constant-time comparison**. A normal
 string comparison stops at the first different character, so it answers slightly faster when the
 first digit is wrong than when only the last one is; an attacker timing thousands of requests could
 learn digits one at a time. A constant-time comparison always takes the same time.
@@ -1134,15 +1143,21 @@ learn digits one at a time. A constant-time comparison always takes the same tim
 class Enrollment:
     """What the server keeps per user. In a database: one row, secret encrypted at rest."""
     secret: bytes
-    last_step: int = -1  # highest step ever accepted: the replay guard
-    drift: int = 0       # learned offset of the phone's clock, in steps
-    failures: int = 0    # consecutive failed attempts
+    last_step: int = -1       # highest step ever accepted: the replay guard
+    drift: int = 0            # learned offset of the phone's clock, in steps
+    failures: int = 0         # failed attempts in a row; a correct code resets it
+    budget_used: int = 0      # failures in the current 30-day block; a correct code does NOT reset it
+    budget_start: float = 0.0 # when the current 30-day block began (Unix time)
 
-MAX_FAILURES = 10
+MAX_FAILURES = 100            # in a row (NIST SP 800-63B-4)
+BUDGET = 100                  # per 30 days, so resets by the real user's logins do not help a guesser
+BUDGET_PERIOD = 30 * 86400    # 30 days, in seconds
 
 def verify(e: Enrollment, code: str, now: float, window: int = 1, fallback: bool = True) -> str:
-    if e.failures >= MAX_FAILURES:
-        return "locked"
+    if now - e.budget_start >= BUDGET_PERIOD:
+        e.budget_start, e.budget_used = now, 0  # a new 30-day block
+    if e.failures >= MAX_FAILURES or e.budget_used >= BUDGET:
+        return "locked"  # unlock only after a password reset: someone else knows the password
     server_step = int(now // STEP)
     centre = server_step + e.drift
     steps = {centre + k for k in range(-window, window + 1)}
@@ -1156,6 +1171,7 @@ def verify(e: Enrollment, code: str, now: float, window: int = 1, fallback: bool
             e.last_step, e.drift, e.failures = step, step - server_step, 0
             return "ok"
     e.failures += 1
+    e.budget_used += 1
     return "rejected"
 ```
   </TabItem>
@@ -1165,13 +1181,23 @@ def verify(e: Enrollment, code: str, now: float, window: int = 1, fallback: bool
 /** Constant-time compare: the time taken does not depend on where the codes differ. */
 const same = (a, b) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
-const MAX_FAILURES = 10;
+const MAX_FAILURES = 100; // in a row (NIST SP 800-63B-4)
+let BUDGET = 100; // per 30 days, so resets by the real user's logins do not help a guesser
+const BUDGET_PERIOD = 30 * 86400; // 30 days, in seconds
 
 /** What the server keeps per user. In a database: one row, secret encrypted at rest. */
-export const enrollment = (secret) => ({ secret, lastStep: -1, drift: 0, failures: 0 });
+export const enrollment = (secret, budgetStart = 0) => ({
+  secret,
+  lastStep: -1, // highest step ever accepted: the replay guard
+  drift: 0, // learned offset of the phone's clock, in steps
+  failures: 0, // failed attempts in a row; a correct code resets it
+  budgetUsed: 0, // failures in the current 30-day block; a correct code does NOT reset it
+  budgetStart, // when the current 30-day block began (Unix time)
+});
 
 export function verify(e, code, now, window = 1, fallback = true) {
-  if (e.failures >= MAX_FAILURES) return 'locked';
+  if (now - e.budgetStart >= BUDGET_PERIOD) Object.assign(e, { budgetStart: now, budgetUsed: 0 }); // a new block
+  if (e.failures >= MAX_FAILURES || e.budgetUsed >= BUDGET) return 'locked'; // unlock only after a password reset
   const serverStep = Math.floor(now / STEP);
   const centre = serverStep + e.drift;
   const steps = new Set();
@@ -1189,6 +1215,7 @@ export function verify(e, code, now, window = 1, fallback = true) {
     }
   }
   e.failures += 1;
+  e.budgetUsed += 1;
   return 'rejected';
 }
 ```
@@ -1198,8 +1225,22 @@ export function verify(e, code, now, window = 1, fallback = true) {
 Read it in the order a code is checked: refuse if the user is locked; work out the server's step and
 the centre of the window (the server's step plus the learned drift); collect the steps to try, around
 the centre and, as a fallback, around the server's own step; try the most likely step first; skip
-any step at or before `last_step`; on a match, record the step, the new drift, and reset the failure
-count.
+any step at or before `last_step`; on a match, record the step, the new drift, and reset the count of
+failures in a row, but not the 30-day budget. When either limit is reached, the code check stays
+locked for the real user too, until a password reset: by then the password is clearly known to
+someone else.
+
+The example runs the patient attacker from Scenario C against this verifier for 30 days: Asha logs
+in 3 times a day, and before each login the attacker guesses until one short of a lock.
+
+```text
+in a row only  : wrong guesses checked 8,910, Asha's logins ok 90 of 90
+plus 100/30 days: wrong guesses checked    99, Asha's logins ok 90 of 90
+```
+
+Where 8,910 comes from: 99 guesses before each login, 3 logins a day, for 30 days, is
+99 × 3 × 30 = 8,910. With the budget, the attacker gets 99 guesses in the whole 30 days, and Asha
+never notices a lock.
 
 Both files first check themselves against the RFC 4226 and RFC 6238 test values, then run every
 experiment quoted on this page, so every table above with "from our example program" can be

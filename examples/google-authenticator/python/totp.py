@@ -14,6 +14,7 @@ Sections:
   8. The replay guard, one login at a time
   9. Attempt limits: what an attacker gets in a day, a week and a year
  10. A phone clock set 5 minutes fast
+ 11. The verifier's two limits against a patient attacker, over 30 days
 
 The clock is passed in as a number, so nothing here sleeps.
 """
@@ -69,15 +70,21 @@ def verify_window(secret: bytes, code: str, now: float, window: int = 1) -> bool
 class Enrollment:
     """What the server keeps per user. In a database: one row, secret encrypted at rest."""
     secret: bytes
-    last_step: int = -1  # highest step ever accepted: the replay guard
-    drift: int = 0       # learned offset of the phone's clock, in steps
-    failures: int = 0    # consecutive failed attempts
+    last_step: int = -1       # highest step ever accepted: the replay guard
+    drift: int = 0            # learned offset of the phone's clock, in steps
+    failures: int = 0         # failed attempts in a row; a correct code resets it
+    budget_used: int = 0      # failures in the current 30-day block; a correct code does NOT reset it
+    budget_start: float = 0.0 # when the current 30-day block began (Unix time)
 
-MAX_FAILURES = 10
+MAX_FAILURES = 100            # in a row (NIST SP 800-63B-4)
+BUDGET = 100                  # per 30 days, so resets by the real user's logins do not help a guesser
+BUDGET_PERIOD = 30 * 86400    # 30 days, in seconds
 
 def verify(e: Enrollment, code: str, now: float, window: int = 1, fallback: bool = True) -> str:
-    if e.failures >= MAX_FAILURES:
-        return "locked"
+    if now - e.budget_start >= BUDGET_PERIOD:
+        e.budget_start, e.budget_used = now, 0  # a new 30-day block
+    if e.failures >= MAX_FAILURES or e.budget_used >= BUDGET:
+        return "locked"  # unlock only after a password reset: someone else knows the password
     server_step = int(now // STEP)
     centre = server_step + e.drift
     steps = {centre + k for k in range(-window, window + 1)}
@@ -91,6 +98,7 @@ def verify(e: Enrollment, code: str, now: float, window: int = 1, fallback: bool
             e.last_step, e.drift, e.failures = step, step - server_step, 0
             return "ok"
     e.failures += 1
+    e.budget_used += 1
     return "rejected"
 
 
@@ -235,6 +243,22 @@ def main() -> None:
     print(f"  phone step {phone // STEP} shows {code}; server step {now // STEP} "
           f"accepts {', '.join(hotp(demo, now // STEP + k) for k in (-1, 0, 1))} -> "
           f"{'ok' if verify_window(demo, code, now) else 'REJECTED'}")
+
+    section("11. The verifier's two limits against a patient attacker, over 30 days")
+    global BUDGET
+    for budget, label in ((10**9, "in a row only  "), (100, "plus 100/30 days")):
+        BUDGET = budget
+        e = Enrollment(demo, budget_start=now)
+        checked = asha_ok = 0
+        for day in range(30):
+            for login in range(3):  # Asha logs in 3 times a day; before each, the attacker guesses
+                t = now + day * 86400 + login * 28800
+                while e.failures < MAX_FAILURES - 1 and e.budget_used < BUDGET - 1:
+                    verify(e, "xxxxxx", t)  # a wrong guess: the attacker stops one short of a lock
+                    checked += 1
+                asha_ok += verify(e, totp(demo, t + 60), t + 60) == "ok"
+        print(f"  {label}: wrong guesses checked {checked:>5,}, Asha's logins ok {asha_ok} of 90")
+    BUDGET = 100
 
 
 if __name__ == "__main__":
