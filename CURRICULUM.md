@@ -88,7 +88,7 @@ function-calling-and-tools → eval-driven-development
 | 8 | N+1 queries | n-plus-one-queries | 5 | published (2026-12-01) |
 | 9 | Connection pooling | connection-pooling | 4 | published (2026-12-01) |
 | 10 | External connection poolers | connection-pooling-external-poolers | new | published (2026-12-01) |
-| 11 | Replication | replication | 30 | published (2026-11-20) |
+| 11 | Replication | replication | 30 | published (2026-12-01) |
 | 12 | Read replicas | read-replicas | 22 | planned |
 | 13 | Partitioning and sharding | partitioning-and-sharding | 28, 29 | planned |
 | 14 | Schema migrations and versioning | schema-migrations | 23, 24 | planned |
