@@ -6,7 +6,7 @@ difficulty: intermediate
 track: resilience
 prerequisites: [timeouts, rest-api-design, latency-vs-throughput]
 next: [circuit-breakers, idempotency-keys, load-shedding, logging]
-lastReviewed: 2026-11-09
+lastReviewed: 2026-12-07
 sidebar:
   order: 2
 ---
@@ -39,73 +39,208 @@ only failures a second try can fix, they wait a growing and random time before e
 
 ## The idea in plain words
 
-Follow one pair of services through one bad minute. An order service calls a stock service to ask
-"is item 42 in stock?". The stock service runs on one server.
+### The picture: a help line with one agent
 
-1. **What the server can carry.** The stock server can answer at most 100 requests a second. That
-   is its **capacity**. Each answer takes 1,000 ms ÷ 100 = 10 ms of its time.
-2. **A normal day.** The order service sends 70 requests a second. That is 70 × 10 ms = 700 ms of
-   work in every 1,000 ms, so the server is busy 70% of the time. Requests that arrive while it is
-   busy wait in a short line in front of it, and every answer comes back within a few milliseconds.
-3. **The rule in the caller.** The order service waits at most 1 second for an answer. If none
-   comes, it gives up on that try and sends the same request again, up to 3 more times. On a normal
-   day this rule fixes the rare failure, such as a dropped connection, and nobody notices.
-4. **A six-second slowdown.** A new version of the stock service is being rolled out, and for 6
-   seconds the server runs at half speed: 50 answers a second. Requests still arrive at 70 a second,
-   so the line grows by 70 − 50 = 20 requests every second. After 6 seconds, 6 × 20 = 120 requests
-   are waiting, and that is before counting a single retry.
-5. **Back to full speed, but too late.** The server is healthy again and answers 100 a second. A new
-   request joins the back of a line of 120. It waits for the 120 ahead of it: 120 ÷ 100 = 1.2
-   seconds. That is longer than the 1 second its caller waits, so the caller gives up and retries.
-6. **The server does not know the caller left.** The request that was given up on stays in the line.
-   When the server reaches it, it spends its 10 ms working out an answer that nobody reads. The retry
-   joins the back of the line and waits more than a second too.
-7. **The line feeds itself.** Now every request waits more than a second, so every try fails, so
-   every request is sent 4 times: once plus 3 retries. 70 requests a second become 70 × 4 = 280
-   attempts a second, against a server that finishes 100. The line grows by 280 − 100 = 180 every
-   second. The server is at full speed and busy all the time, and every answer it sends goes to a
-   caller that already gave up. It stays like this until a person steps in.
-8. **A shorter slowdown would have healed.** Had the slowdown lasted 2 seconds, the line would hold
-   2 × 20 = 40 requests, a wait of 40 ÷ 100 = 0.4 seconds at full speed. That is under 1 second, so
-   nobody gives up, nobody retries, and the line clears.
+Picture a customer help line answered by one agent. Callers wait on hold, in the order they called.
+Nobody holds for ever: a caller who has waited one minute hangs up and dials again.
+
+**A normal day.** Two or three people are on hold, and the agent picks each one up within seconds.
+Once in a while a call drops because of a bad line; that caller dials again and gets through. Dialling
+again fixed it.
+
+**A slow ten minutes.** The agent's computer freezes now and then, and each call takes twice as long.
+The hold line grows, and people start to wait more than a minute. They hang up and dial again, and
+every new dial joins the back of the line.
+
+**The strange part.** Imagine the phone system does not notice when a caller hangs up, and keeps the
+call in the line. The agent picks up each abandoned call, hears silence, and moves on. Even after the
+computer is fixed, the agent spends most of the day on empty calls, the real callers still wait more
+than a minute, hang up and dial again, and the line never gets shorter.
+
+**Three habits that would save the agent.** Callers could wait before dialling again, and wait longer
+each time: 1 minute, then 2, then 4. Callers cut off together could each pick a random moment to dial
+again, so they do not all ring in the same second. And the callers could share one rule: for every
+ten new calls they make between them, at most one call may be dialled again.
+
+Each part of the picture is a real part of a system that retries:
+
+| In the picture | In your system |
+|---|---|
+| The agent | The server you call: in our example, a stock service |
+| The people calling | Another service calling it: in our example, an order service |
+| Waiting on hold | Waiting in a line (a queue) in front of the server |
+| Hanging up after one minute | The caller's **timeout**: it stops waiting after 1 second |
+| Dialling again | A **retry**: sending the same request again |
+| The agent answering silence | The server working on a request whose caller has already given up |
+| Waiting longer before each new dial | **Exponential backoff** |
+| Each caller picking a random moment | **Jitter** |
+| One new dial for every ten new calls | A **retry budget** |
+
+The picture stops working in one place. A real phone system knows when a caller hangs up and drops
+the call. A server usually does not know that its caller gave up, so the wasted work really does
+pile up. That one fact drives most of this page.
+
+### One small setup: an order service and a stock server
+
+Here are the numbers, fixed once for the rest of Part 1. An order service asks a stock service "is
+item 42 in stock?". The stock service runs on one server.
+
+- **What the server can carry.** The stock server answers at most 100 requests a second. That is its
+  **capacity**. Each answer takes 1,000 ms ÷ 100 = 10 ms of its time.
+- **The normal load.** The order service sends 70 new requests a second. That is 70 × 10 ms = 700 ms
+  of work in every 1,000 ms, so the server is busy 70% of the time.
+- **The line.** Requests that arrive while the server is busy wait in a line and are served in the
+  order they came.
+- **The caller's rule.** The order service waits at most 1 second for an answer. If none comes, it
+  gives up on that try and sends the same request again at once, up to 3 more times. So one request
+  can cost up to 1 + 3 = 4 tries.
+
+We run this setup through six scenarios. Each changes one thing from the one before.
+
+**Scenario 1: a normal day, one dropped connection.** Follow one request:
+
+| Time | What happens |
+|---|---|
+| 0 ms | The order service sends `GET /stock/42` |
+| 3 ms | The connection breaks on the way; the order service gets an error |
+| 3 ms | It sends the same request again, on a new connection |
+| 14 ms | The answer arrives: the line was almost empty, and the work took 10 ms |
+
+One request, two tries. At most one extra request reached the server that second, and nobody
+noticed. This is what retries are for.
+
+**Scenario 2: the edge, a 2-second slowdown.** A new version of the stock service is being rolled
+out, and for 2 seconds the server runs at half speed: 50 answers a second. Requests still arrive at
+70 a second. Each row is one second; the last column is how long a request arriving at the end of
+that second would wait in the line.
+
+| Second | Server speed | Arrived | Finished | Line at the end | A new request waits |
+|---|---|---|---|---|---|
+| 0 to 1 | half | 70 | 50 | 70 − 50 = 20 | 20 ÷ 50 a second = 0.4 s |
+| 1 to 2 | half | 70 | 50 | 20 + 20 = 40 | 40 ÷ 50 a second = 0.8 s |
+| 2 to 3 | full | 70 | 100 | 40 + 70 − 100 = 10 | 10 ÷ 100 a second = 0.1 s |
+
+What to notice: no request ever waits a whole second, so nobody gives up and nobody retries. Back
+at full speed the line shrinks by 100 − 70 = 30 a second and is empty within a few tenths of a
+second more.
+
+**Scenario 3: over the edge, a 6-second slowdown.** The same half speed, for 6 seconds instead of 2.
+This table, and those for scenarios 4 and 5, come from a short program that runs this setup
+millisecond by millisecond (`slowdown.py` in the examples folder). The "Retries" column counts
+requests sent again because their caller gave up; each row's line is the previous line, plus
+everything that arrived, minus what the server finished.
+
+| Second | Speed | New | Retries | Finished | Line at the end | A new request would wait, at this speed |
+|---|---|---|---|---|---|---|
+| 0 to 1 | half | 70 | 0 | 50 | 0 + 70 − 50 = 20 | 20 ÷ 50 a second = 0.4 s |
+| 1 to 2 | half | 70 | 0 | 50 | 20 + 70 − 50 = 40 | 40 ÷ 50 = 0.8 s |
+| 2 to 3 | half | 70 | 0 | 50 | 40 + 70 − 50 = 60 | 60 ÷ 50 = 1.2 s |
+| 3 to 4 | half | 70 | 38 | 50 | 60 + 70 + 38 − 50 = 118 | 118 ÷ 50 = 2.4 s |
+| 4 to 5 | half | 70 | 108 | 50 | 118 + 70 + 108 − 50 = 246 | 246 ÷ 50 = 4.9 s |
+| 5 to 6 | half | 70 | 178 | 50 | 246 + 70 + 178 − 50 = 444 | 444 ÷ 50 = 8.9 s |
+| 6 to 7 | full | 70 | 210 | 100 | 444 + 70 + 210 − 100 = 624 | 624 ÷ 100 = 6.2 s |
+| 7 to 8 | full | 70 | 210 | 100 | 624 + 70 + 210 − 100 = 804 | 804 ÷ 100 = 8.0 s |
+| 8 to 9 | full | 70 | 210 | 100 | 804 + 70 + 210 − 100 = 984 | 984 ÷ 100 = 9.8 s |
+
+Read it from the top. Around the third second the first requests have waited a full second: their
+callers give up and send them again, 38 retries in that second. The retries make the line longer, so
+more callers give up: 108 retries, then 178. From the seventh second every try times out and every
+request uses all 3 retries: 70 × 3 = 210 retries, so 70 + 210 = 280 tries a second against a server
+that finishes 100.
+
+The given-up tries stay in the line, so from the fourth second almost every answer goes to a caller
+that has left. The slowdown ends at 6 seconds, but the line keeps growing by 280 − 100 = 180 a second.
+The slowdown is over, and the outage is not; it lasts until a person steps in.
+
+Here is that loop as one picture. The rest of Part 1 changes one piece of it at a time.
 
 <Figure caption="Callers send 70 new requests a second into a line in front of a server that finishes at most 100. A caller that gets no answer in 1 s gives up, waits, and sends the request again into the same line. With no limit, each request can be sent 4 times; with a retry budget, retries can add only 10% of the 70.">
   <MentalModel />
 </Figure>
 
-The picture shows the loop: a retry goes back into the same line that made the first try too slow.
-It also shows the fix. The order service needs a limit on how many retries all its requests may
-add together, not only on how many each request may send.
+A retry goes back into the same line that made the first try too slow. Waiting between retries
+(scenario 4) leaves this loop in place; a limit on the total (scenario 5) cuts it.
 
-**Waiting longer between retries does not fix it.** Suppose the order service waits 0.1 s before
-the first retry, 0.2 s before the second and 0.4 s before the third. Each request still sends 4
-attempts; they arrive a little later. Meanwhile new requests keep arriving at 70 a second, because
-the people placing orders do not know the stock server is struggling. After a second or two the
-server again receives about 280 attempts a second.
+**Scenario 4: the same slowdown, but wait before each retry.** Change one thing: the order service
+now waits 0.1 s before its first retry, 0.2 s before the second and 0.4 s before the third. One
+request whose every try times out now sends its tries at 0, 1.1, 2.3 and 3.7 s instead of 0, 1, 2
+and 3 s: each wait is added to the 1 s timeout, so 1 + 0.1 = 1.1 s, then 1.1 + 1 + 0.2 = 2.3 s, then
+2.3 + 1 + 0.4 = 3.7 s. Here is the same 6-second slowdown under both rules, side by side:
 
-**A limit on the total does fix it.** Say retries may add at most 10% of normal traffic: 10% of 70
-is 7 retries a second. The server then receives at most 70 + 7 = 77 attempts a second. It finishes
-100, so the line shrinks by 100 − 77 = 23 every second. The 120 requests left by the slowdown are
-gone in about 120 ÷ 23 ≈ 5 seconds. Requests that are refused a retry fail at once with an error,
-which is the price: a few seconds of errors instead of an outage.
+| Second | Retries, at once | Retries, with waits | Line at the end, at once | Line at the end, with waits |
+|---|---|---|---|---|
+| 3 to 4 | 38 | 31 | 118 | 111 |
+| 4 to 5 | 108 | 87 | 246 | 218 |
+| 5 to 6 | 178 | 140 | 444 | 378 |
+| 6 to 7 | 210 | 199 | 624 | 547 |
+| 7 to 8 | 210 | 210 | 804 | 727 |
+| 8 to 9 | 210 | 210 | 984 | 907 |
 
-**And the retries must be spread out.** If the server restarts and drops the whole line, 120
-callers see the failure in the same millisecond. If each waits exactly 0.1 s, all 120 retries
-arrive together, 0.1 s later: 120 attempts in one instant, more than the 100 the server finishes in
-a whole second.
-Each caller should wait a random time instead, so the retries spread over the interval.
+What to notice: the waits hold each retry back by a fraction of a second, so the line is a little
+shorter. But from the eighth second the server receives the same 70 + 210 = 280 tries a second, and
+the line grows by the same 180 a second. Every request still sends 4 tries, and the people placing
+orders keep sending 70 new requests a second because they do not know the stock server is struggling.
 
-An everyday picture: a customer care line with one agent. Callers who wait on hold longer than a
-minute hang up and call again. If the phone system kept every abandoned call in the hold queue, the
-agent would spend the day picking up calls where nobody is on the line, while the real callers keep
-hanging up and redialling. The picture stops working in one place: a phone system knows when a
-caller hangs up and drops the call. A server usually does not know, and that is why the wasted work
-piles up.
+**Scenario 5: the same slowdown, with a limit on the total.** Change one thing again: retries may add
+at most 10% of normal traffic. 10% of 70 is 70 × 0.1 = 7 retries a second, plus a small reserve of 10
+saved up while all was well. A request that is refused a retry fails at once with an error and adds
+no load.
+
+| Second | Speed | New | Retries sent | Refused a retry | Finished | Line at the end | A new request would wait |
+|---|---|---|---|---|---|---|---|
+| 3 to 4 | half | 70 | 13 | 25 | 50 | 60 + 70 + 13 − 50 = 93 | 93 ÷ 50 = 1.9 s |
+| 4 to 5 | half | 70 | 7 | 76 | 50 | 93 + 70 + 7 − 50 = 120 | 120 ÷ 50 = 2.4 s |
+| 5 to 6 | half | 70 | 7 | 70 | 50 | 120 + 70 + 7 − 50 = 147 | 147 ÷ 50 = 2.9 s |
+| 6 to 7 | full | 70 | 7 | 70 | 100 | 147 + 70 + 7 − 100 = 124 | 124 ÷ 100 = 1.2 s |
+| 7 to 8 | full | 70 | 7 | 70 | 100 | 124 + 70 + 7 − 100 = 101 | 101 ÷ 100 = 1.0 s |
+| 8 to 9 | full | 70 | 7 | 70 | 100 | 101 + 70 + 7 − 100 = 78 | 78 ÷ 100 = 0.8 s |
+| 9 to 10 | full | 70 | 1 | 7 | 100 | 78 + 70 + 1 − 100 = 49 | 49 ÷ 100 = 0.5 s |
+| 10 to 11 | full | 70 | 0 | 0 | 100 | 49 + 70 − 100 = 19 | 19 ÷ 100 = 0.2 s |
+
+What to notice: once the slowdown ends, at most 70 + 7 = 77 tries arrive each second, the server
+finishes 100, and the line shrinks by 100 − 77 = 23 a second. By the ninth second the wait is under
+1 second, callers stop giving up, and retries stop. The price is real: for about six seconds most
+requests fail with an error. But they fail without adding load, and a few seconds after the slowdown
+the service works again, where scenario 3 never recovered.
+
+**Scenario 6: callers that fail at the same instant.** One more change. The stock server crashes and
+restarts in an instant, and the 120 requests in its line are lost. All 120 callers get an error in
+the same millisecond, while 70 new requests a second keep arriving. Compare two rules for the wait
+before their retry (`crash.py` in the examples folder runs both):
+
+| | Each waits exactly 0.1 s | Each waits a random time between 0 and 1 s |
+|---|---|---|
+| How the 120 retries arrive | all 120 in the same millisecond | spread over a whole second, about 12 in each tenth of a second |
+| Tries arriving in the first second, counting the 70 new requests | 120 + 70 = 190 | 120 + 70 = 190 |
+| What the server does in that second | finishes 100 of the 120 retries, while the new requests wait behind them | finishes 100 tries as they come in |
+| Still waiting after a full second | 120 − 100 = 20 retries, whose callers give up | nobody: at the end of the second 190 − 100 = 90 are in line, a wait of 90 × 10 ms = 0.9 s |
+| Callers who give up in the first 2 s | the 20 retries, plus 47 new requests stuck behind the 120 (worked out below): 20 + 47 = 67 | 0 |
+
+Where the 47 comes from. The 120 retries take the server 120 × 10 ms = 1,200 ms = 1.2 s, so a new
+request that arrives with them, at 0.1 s, waits 1.2 s. New requests keep arriving at 70 a second, and
+each one takes 10 ms, so every second of new arrivals adds 70 × 10 ms = 0.7 s of work in front of the
+next one. A request that arrives 1 s later is therefore served only 0.7 s later: it waits
+1 − 0.7 = 0.3 s less. The wait starts at 1.2 s and must
+fall to 1 s, a drop of 1.2 − 1 = 0.2 s, which takes 0.2 ÷ 0.3 ≈ 0.67 s of arrivals. In those 0.67 s,
+0.67 s × 70 a second ≈ 47 new requests arrive, and each of them waits more than 1 s.
+
+What to notice: the server receives the same 190 tries either way. The random waits change only
+*when* they arrive, and that alone decides whether 67 callers give up together, and come back
+together, or none do.
+
+### One thing beginners often confuse
+
+"Exponential backoff protects the server." It does not, on its own: it decides *when* each retry is
+sent, not *how many*, as scenario 4 showed. Only a limit on the total lowers the load.
+
+The second wrong idea is "the outage ends when the slowdown ends". In scenario 3 the slowdown lasted
+6 seconds and the server ran at full speed afterwards, yet it stayed overloaded, because the retries
+themselves kept the line too long. Fixing the original cause did not fix the outage.
 
 ## The building blocks
 
-Eight ideas carry the rest of the page. Each gets a plain sentence, the reason it exists, a small
-example, and then its precise version.
+The scenarios used eight ideas in plain words. Each gets its precise version here, in four steps: a
+plain sentence, why it exists, a small example, and then the technical detail.
 
 ### A timeout and a deadline
 
@@ -130,9 +265,8 @@ along).
 **Why it exists.** Many failures go away on their own within a second. A failure like that is called
 **transient**, and for a transient failure, trying again is the cheapest fix there is.
 
-**Example.** At 10:00:00.000 a call fails because the connection was closed by a server that was
-restarting. The retry, 100 ms later, reaches the restarted server and succeeds. One request, two
-attempts, one retry.
+**Example.** Scenario 1: the connection broke, and the second attempt, on a new connection, worked.
+One request, two attempts, one retry.
 
 **The technical version.** Typical transient failures: a timeout, a connection reset (the other side
 closed the connection in the middle of a call), `503 Service Unavailable` and `429 Too Many Requests`.
@@ -179,12 +313,11 @@ through the queue whether or not each caller is still waiting.
 **What it is.** **Amplification** is how many attempts the server receives for each request the
 callers wanted.
 
-**Why it exists as a measure.** It is the multiplier retries put on the server's load. A server
-sized for 70 requests a second has to survive 70 times the amplification.
+**Why it exists as a measure.** It is the multiplier retries put on the server's load.
 
 **Example.** The order service wants 1,000 answers. 100 of the first attempts fail and are retried
 once, and those retries succeed. The server received 1,000 + 100 = 1,100 attempts for 1,000
-requests: 1,100 ÷ 1,000 = 1.1. In the outage, every request was sent 4 times: 4,000 ÷ 1,000 = 4.
+requests: 1,100 ÷ 1,000 = 1.1. In scenario 3, every request was sent 4 times: 4,000 ÷ 1,000 = 4.
 
 **The technical version.** Amplification = attempts ÷ requests. With no retries it is exactly 1. With
 up to *N* retries per request it can reach 1 + *N*, and it does so exactly when every attempt fails.
@@ -195,11 +328,11 @@ Part 2 works out the value in between.
 **What it is.** **Backoff** is a wait before each retry. **Exponential** backoff doubles the wait
 each time, up to a maximum.
 
-**Why it exists.** Retrying the instant something fails hits the same problem again: the restarting
+**Why it exists.** Retrying the instant something fails hits the same problem again: a restarting
 server is still restarting. Waiting gives it time, and doubling the wait gives more time to a problem
 that is lasting longer.
 
-**Example.** Start at 100 ms: wait 100 ms before the first retry, 200 ms before the second and 400 ms
+**Example.** Scenario 4's waits: 100 ms before the first retry, 200 ms before the second and 400 ms
 before the third. In total the three waits add up to 100 + 200 + 400 = 700 ms.
 
 **The technical version.** The wait before retry *k* is the **base** wait doubled *k* − 1 times,
@@ -213,9 +346,8 @@ so the base is doubled twice: 100 ms × 2 × 2 = 400 ms.
 **Why it exists.** Callers that fail at the same moment and use the same formula compute the same
 wait, so they retry at the same moment and fail together again.
 
-**Example.** 120 callers fail at 10:00:06.000. With waits of exactly 100 ms, all 120 retries land at
-10:00:06.100, in the same millisecond. With a random wait anywhere between 0 and 100 ms, they arrive
-spread over those 100 ms: 120 ÷ 100 = about 1.2 retries per millisecond.
+**Example.** Scenario 6: 120 callers with a fixed 0.1 s wait arrive in the same millisecond; with a
+random wait between 0 and 1 s they arrive about 12 in each tenth of a second.
 
 **The technical version.** The most common form is **full jitter**: wait a random time between 0 and
 the exponential wait *d*, written random(0, *d*). Part 2 compares it with the other forms.
@@ -225,18 +357,15 @@ the exponential wait *d*, written random(0, *d*). Part 2 compares it with the ot
 **What it is.** A **retry budget** is a limit on retries as a share of normal traffic, for example
 "retries may add at most 10%".
 
-**Why it exists.** Backoff and jitter decide *when* retries are sent. Neither changes *how many* are
-sent. A budget does.
+**Why it exists.** Of the three habits in the picture, it is the only one that lowers the load.
 
-**Example.** The order service sends 70 new requests a second. A 10% budget allows 70 × 0.1 = 7
-retries a second, however many attempts fail. On a normal day it needs fewer than that, so every
-retry is sent; in the outage, 7 retries a second are sent and the rest of the failed requests fail
-at once.
+**Example.** Scenario 5: 70 new requests a second and a 10% budget allow 70 × 0.1 = 7 retries a
+second, however many attempts fail.
 
-**The technical version.** The usual way to build one is a **token bucket**. A **token** is
-permission to send one retry; the bucket holds a limited number of them. Every new request adds 0.1
-token, every retry spends 1, and a retry that finds no whole token is not sent. 70 new requests a
-second add 70 × 0.1 = 7 tokens a second, which pays for 7 retries a second.
+**The technical version.** Code keeps the budget as a counter of permissions, called **tokens**: one
+token is permission to send one retry. Every new request adds 0.1 token, every retry spends a whole
+one, and a retry that finds no whole token is not sent. This counter is a **token bucket**; Part 2
+runs it step by step.
 
 :::tip[If you stop here]
 - Retrying fixes **transient** failures, but only retry requests that are safe to repeat, and only
@@ -254,7 +383,8 @@ second add 70 × 0.1 = 7 tokens a second, which pays for 7 retries a second.
 Part 1's stock server stayed down because each request was sent four times. The callers in that
 story are what most guides recommend, and the obvious repair, exponential backoff with jitter, did
 not save it. Why does waiting longer between retries not reduce the load? A retry policy adds 11% to
-the load when 10% of attempts fail, and 300% when all of them fail: why is the extra load largest
+the load when 10% of attempts fail, and 300% when all of them fail (both worked out below): why is
+the extra load largest
 exactly when the server can least take it? And what decides whether a slowdown heals itself or tips
 the server into a state it cannot leave on its own?
 
@@ -300,31 +430,25 @@ It has three faults, and each fails in a different way.
    how long they take. Four attempts with a 2 s timeout each take 4 × 2 = 8 s, perhaps long after
    the caller stopped waiting.
 
-**"Then add exponential backoff."** Waiting 100 ms, 200 ms, 400 ms between tries fixes the second
-fault for one client, and it helps a **dependency** (any service your code calls) that is
-restarting. It does not fix the third. Each
-request still sends up to four attempts; backoff only moves them later. Marc Brooker's 2022 analysis
-of backoff makes the same point: when the number of clients has no limit, as in an open system,
-per-request backoff barely changes how much retries amplify a long overload, because new clients
-keep arriving and do not know the others are waiting.
+**"Then add exponential backoff."** It fixes the second fault, and helps a **dependency** (any
+service your code calls) that is restarting, but not the third: scenario 4 still sent 280 tries a
+second. Marc Brooker's 2022 analysis reaches the same result in general: with no limit on the number
+of clients, as in an open system, per-request backoff barely changes how much retries amplify a long
+overload.
 
-Retries sit next to five ideas they get confused with:
+So a retry policy is not one setting but several, each answering its own question. Here is the
+whole map; the sections below take the rows in this order, from the question every retry loop
+already asks to the cleverest tool.
 
-- **Idempotency keys** (from Part 1) make a repeated write safe. They decide *whether* you may retry,
-  not how much.
-- A **circuit breaker** is a switch in the client that stops calling a dependency that keeps failing,
-  first attempts included, for a while, and then tests whether it has recovered.
-- **Rate limiting** is a server capping how many requests one client may send per second.
-- **Load shedding** is a server refusing work it cannot finish in time, so that it can finish the
-  rest.
-- **Hedging**, covered below, sends a second copy of a request for speed, before any failure.
-
-So a retry policy has to decide three things, separately. **Whether**: only failures a second
-attempt can fix, only requests that are safe to repeat, and only while the deadline leaves time for
-another answer. **How much**: cap the extra load with a retry budget, so retries help when a few
-attempts fail and stop when most fail. **When**: back off and add jitter, so that clients that
-failed together do not retry together. Most retry storms come from a policy that only answered
-"when".
+| Question | The piece that answers it | What goes wrong without it |
+|---|---|---|
+| Should this failure be retried at all? | Classifying failures, and the deadline | bugs retried, payments charged twice |
+| How much load can retries add? | The arithmetic of amplification | a slowdown tips into an outage |
+| How long to wait before a retry? | Exponential backoff, with a cap | retries hit a server that is still restarting |
+| How to keep callers from retrying together? | Jitter | waves of retries that fail together |
+| How many retries may all requests send in total? | A retry budget | the 4× load of scenario 3 |
+| What does the server want? | `Retry-After` and pushback | clients guessing what the server already knows |
+| What if the answer is only slow, not failed? | Hedged requests | a slow tail that retries never touch |
 
 ## How it works, piece by piece
 
@@ -336,25 +460,15 @@ ambiguous failure. A timeout tells you nothing about whether the server did the 
 `POST` without an idempotency key must not be retried.
 
 The third question is the one libraries answer for you: **did the request reach the application at
-all?** If it never did, repeating it is always safe. To see how a library can tell, take gRPC as the
-example.
+all?** If it never did, repeating it is always safe. gRPC, Google's framework for calls between
+services, shows how far a library can take this. A call that never left the client, or that the
+server's networking code refused before any of the service's code ran, gRPC sends again on its own,
+without counting it against your retry policy (it calls these **transparent retries**). Once the
+server has started answering, it never sends the call again, whatever your policy says.
 
-**gRPC** is a framework for calls between services, made by Google. It sends each call as a stream
-inside an HTTP/2 connection. HTTP/2 is the version of HTTP that carries many requests, called
-**streams**, over one connection at the same time.
-
-gRPC knows three stages of a call, and treats each differently:
-
-- **The call never left the client.** gRPC retries it on its own, as often as the deadline allows.
-- **The call reached the server's HTTP/2 layer but not the application.** The server's networking
-  code refused it before any of the service's code ran: it reset the stream with `REFUSED_STREAM`,
-  or it was closing the connection and said so with a `GOAWAY` message naming the last stream it
-  would handle. gRPC retries this once, at once.
-- **The server has started answering.** Once the response headers arrive, gRPC will not send the
-  call again, whatever your policy says. gRPC calls this the **commit point**.
-
-The first two are **transparent retries**: they do not count against your retry policy, because they
-cannot cause the work to happen twice.
+The whole decision fits in one table. Two codes in it need a word first: `502 Bad Gateway` and
+`504 Gateway Timeout` come from a **proxy** in front of the server, a program that forwards
+requests. They say the proxy could not get an answer, not that the request was wrong.
 
 | Failure | Retry? | Why |
 |---|---|---|
@@ -364,15 +478,6 @@ cannot cause the work to happen twice.
 | `503`, `429` | yes, after `Retry-After` if given | the server says "not now", not "no" |
 | `400`, `401`, `403`, `404`, `422` | no | the same request fails the same way |
 | Your own `TypeError`, a bug | no | retrying a bug only delays the error |
-
-`502 Bad Gateway` and `504 Gateway Timeout` come from a proxy in front of the server, a program that
-forwards requests: they say the proxy could not get an answer, not that the request was wrong.
-
-AWS's **SDKs**, the libraries AWS ships for calling its services from each language, make this list
-concrete. Their standard mode retries `500`, `502`, `503` and `504`, connection errors, two timeout
-error codes and fourteen **throttling** codes (errors meaning "you are sending faster than your
-limit"), from `Throttling` and `TooManyRequestsException` to `SlowDown` from S3, AWS's file
-storage, and nothing else ([aws-sdk-go-v2 source](https://github.com/aws/aws-sdk-go-v2/blob/main/aws/retry/standard.go), November 2026).
 
 ### How retries multiply load
 
@@ -432,9 +537,8 @@ pushed it there has gone.
 What keeps the system down is something the bad state itself produces, here the retries, and fixing
 the cause does nothing.
 
-**Example.** The stock server in Part 1. The rollout ended after 6 seconds, and the server ran at
-full speed afterwards, yet it answered nobody in time, because 280 attempts a second kept the queue
-wait above 1 second.
+**Example.** Part 1's scenario 3: the rollout ended after 6 seconds, yet the server, at full speed,
+answered nobody in time.
 
 **The precise version.** Bronson and others (HotOS 2021) describe three states. A **stable** system
 absorbs a bad moment and recovers. A **vulnerable** system is healthy, but has too little spare
@@ -449,16 +553,45 @@ its capacity:
 - With 3 retries and no budget: 70 × 4 = 280 attempts a second, above 100. Vulnerable.
 - With a 10% budget: 70 × 1.1 = 77 attempts a second, below 100. Stable.
 
-A vulnerable system tips over when the trigger pushes the queue wait past the clients' timeout. With
-the stock server, a 1 s wait at full speed means 1 × 100 = 100 attempts in the queue. At half speed,
-the queue grows by 70 − 50 = 20 a second, so it reaches 100 after 100 ÷ 20 = 5 seconds. Any slowdown
-of about 5 seconds or more tips it; shorter ones heal. The sim agrees: at the defaults, a 4 s trigger
-recovers and a 5 s one does not.
+How long must a slowdown last to tip the stock server over? Part 1's scenario 3 holds the answer:
+the loop starts the moment the first caller gives up, and that can happen *during* the slowdown.
+Work it out for callers that retry at once:
+
+1. During the slowdown, the line grows by 70 − 50 = 20 a second, and the server works through it at
+   50 a second.
+2. A request waits a full second if 1 s × 50 a second = 50 requests are ahead of it and the slowdown
+   lasts until it is served.
+3. The line reaches 50 after 50 ÷ 20 = 2.5 seconds.
+4. That request has to wait one more second at half speed before its caller gives up: 2.5 + 1 = 3.5
+   seconds. A slowdown shorter than that ends first, the rest of the line is served at full speed,
+   and every caller gets its answer in time.
+5. Once callers give up, each one puts a retry into the line. At full speed the server has only
+   100 − 70 = 30 a second to spare, and the retries soon pass that.
+
+The same program as Part 1, run with a 3 s and a 4 s slowdown, shows both sides of that edge:
+
+| Second | 3 s slowdown: retries | 3 s slowdown: line at the end | 4 s slowdown: retries | 4 s slowdown: line at the end |
+|---|---|---|---|---|
+| 2 to 3 | 0 | 60 | 0 | 60 |
+| 3 to 4 | 0 | 60 + 70 − 100 = 30 | 38 | 60 + 70 + 38 − 50 = 118 |
+| 4 to 5 | 0 | 30 + 70 − 100 = 0 | 92 | 118 + 70 + 92 − 100 = 180 |
+| 5 to 6 | 0 | 0 | 162 | 180 + 70 + 162 − 100 = 312 |
+| 6 to 7 | 0 | 0 | 198 | 312 + 70 + 198 − 100 = 480 |
+| 7 to 8 | 0 | 0 | 210 | 480 + 70 + 210 − 100 = 660 |
+
+What to notice: one extra second of slowdown is the whole difference. With 3 s, nobody ever waits a
+full second, so no retry is sent and the line drains. With 4 s, 38 callers give up before the
+slowdown ends, their retries make the line longer, more callers give up, and by the eighth second it
+is scenario 3 again: 210 retries a second and a line growing by 180 a second. In the program, 3.6 s
+still heals with a handful of retries and 3.8 s tips.
+
+The sim tells the same story with random arrivals. Retrying at once, a 3 s trigger recovers and a 4 s
+one does not. Its default policy, backoff with jitter, spreads the first retries out and moves the edge
+by about a second: 4 s recovers and 5 s does not. Either way a 6 s trigger tips it, as in Part 1.
 
 The same arithmetic shows why spare capacity matters. At 50% load, the half-speed server still
-finishes 50 a second, as many as arrive, so the queue does not grow at all, and in the sim even a
-10 s trigger heals. At 80% load, the queue grows by 80 − 50 = 30 a second and reaches 100 after
-100 ÷ 30 ≈ 3.3 seconds.
+finishes 50 a second, as many as arrive, so the line does not grow at all, and in the sim even a
+10 s trigger heals. The less spare capacity a server has, the shorter the slowdown that tips it.
 
 The figure below draws the loop that keeps the system down.
 
@@ -468,6 +601,9 @@ The figure below draws the loop that keeps the system down.
 
 The loop has no step that depends on the trigger, so ending the trigger cannot end the loop. Getting
 out needs the load to fall below capacity: fewer retries, load shed at the server, or more capacity.
+
+One sentence to remember: a retry policy is safe when the server could carry the normal load even if
+every request used all of its retries, or when a budget caps the retries below that line.
 
 This is not a thought experiment. Huang and others studied 22 metastable failures at 11
 organisations (OSDI 2022) and found the retry policy was the sustaining effect in more than half of
@@ -480,14 +616,32 @@ covers that case and why only one layer should retry.
 
 ### Exponential backoff: what it is for
 
-Part 1 gave the doubling. The **cap** matters because doubling grows fast. With a base of 100 ms and
-no cap, the seventh wait is 100 ms doubled six times: 100 → 200 → 400 → 800 → 1,600 → 3,200 → 6,400
-ms, or 6.4 s. The tenth wait, doubled three more times, is 51,200 ms, about 51 s, long after anyone
-wants the answer. With a cap of 2 s, the waits are 100, 200, 400, 800 ms, 1.6 s, and then 2 s for
-every retry after that.
+Part 1 gave the doubling. This section answers three questions about it: how the base wait decides
+whether a retry succeeds, why the waits need a cap, and how they fit inside the caller's deadline.
 
-The waits come out of the caller's deadline, along with the attempts themselves. Take a 2 s deadline,
-a 500 ms timeout per attempt, and the waits above:
+**Same failure, three settings.** A stock server restarts, and for 1.5 s every connection to it is
+refused within a millisecond. One request fails at 0 s and has 3 retries. Here is when each retry is
+sent, under three settings, counting from the first failure:
+
+| | Retry at once | Backoff from 100 ms | Backoff from 400 ms |
+|---|---|---|---|
+| Waits before retries 1, 2, 3 | 0, 0, 0 | 100, 200, 400 ms | 400, 800, 1,600 ms |
+| Retry 1 is sent at | about 0 s | 0.1 s | 0.4 s |
+| Retry 2 is sent at | about 0 s | 0.1 + 0.2 = 0.3 s | 0.4 + 0.8 = 1.2 s |
+| Retry 3 is sent at | about 0 s | 0.3 + 0.4 = 0.7 s | 1.2 + 1.6 = 2.8 s |
+| Outcome | all 4 tries refused | all 4 tries refused | retry 3 arrives after 1.5 s and succeeds |
+
+What to notice: the retries only help if the waits, added up, outlast the problem. Retrying at once
+spends all three retries in the same instant. The base wait should match how long the failures you
+want to ride out usually last.
+
+**Why a cap.** Doubling grows fast. With a base of 100 ms and no cap, the seventh wait is 100 ms
+doubled six times: 100 → 200 → 400 → 800 → 1,600 → 3,200 → 6,400 ms, or 6.4 s. The tenth wait, doubled
+three more times, is 51,200 ms, about 51 s, long after anyone wants the answer. With a cap of 2 s,
+the waits are 100, 200, 400, 800 ms, 1.6 s, and then 2 s for every retry after that.
+
+**The deadline.** The waits come out of the caller's deadline, along with the attempts themselves.
+Take a 2 s deadline, a 500 ms timeout per attempt, and the waits above:
 
 1. Three attempts can take 3 × 500 ms = 1,500 ms.
 2. The two waits between them take up to 100 + 200 = 300 ms.
@@ -498,90 +652,196 @@ a 500 ms timeout per attempt, and the waits above:
 A policy that checks the deadline before each wait fails at once in that case, instead of sending an
 attempt whose answer nobody will read.
 
-**Envoy** works this way by design. Envoy is a **proxy**: a program that runs next to your services
-and forwards their requests, applying rules such as retries along the way. Its **route timeout**, the
-time limit for one request through Envoy, includes all retries. A request with a 3 s route timeout that
-spends 2.7 s on its first try has 3 − 2.7 = 0.3 s left for every retry and wait together.
+**Envoy** works this way by design. Envoy is a proxy that runs next to your services and forwards
+their requests, applying rules such as retries along the way. Its **route timeout**, the time limit
+for one request through Envoy, includes all retries. A request with a 3 s route timeout that spends
+2.7 s on its first try has 3 − 2.7 = 0.3 s left for every retry and wait together.
 
-What backoff buys:
+**Decoding a setting you may already run.** In Python, the `requests` library retries nothing by
+default, and teams that want retries usually hand it a `Retry` object from urllib3, the HTTP library
+underneath it:
 
-- **Time for a dependency to come back.** A restarting server, or a **cache** (a store of recent
-  answers kept in memory) that is empty after a restart and has to fill again: a retry 100 ms later
-  fails, a retry 1.6 s later succeeds.
-- **Less load in a closed system.** A batch worker that waits sends nothing meanwhile.
-- **Smaller bursts.** Retries spread over seconds instead of arriving in the same instant.
+```python title="urllib3_retry.py"
+# runnable version: examples/retries-and-backoff/python/urllib3_retry.py (urllib3 2.x)
+retry = Retry(
+    total=3,                           # at most 3 retries, so up to 4 attempts
+    backoff_factor=0.1,                # the waits grow from 0.1 s, doubling
+    backoff_jitter=0.0,                # no randomness (the default)
+    status_forcelist=[502, 503, 504],  # retry these status codes
+    allowed_methods=["GET"],           # retry only GET requests
+)
+session.mount("https://", HTTPAdapter(max_retries=retry))
+# before retry 1: sleep 0.0 s
+# before retry 2: sleep 0.2 s
+# before retry 3: sleep 0.4 s
+```
 
-What it does not buy, in an open system: fewer attempts. During an outage each request still sends
-1 + *N* attempts; backoff delays the 4× by a second or two. In the sim at 70% load, "retry at once"
-tips over with a 4 s trigger, and backoff with jitter with a 5 s trigger: one second later, the
-same outcome. With no retries at all, even a 10 s trigger heals. Brooker's 2022 conclusion is the
-one to keep: backoff is a good idea for short spikes and does not reduce the total work or the
-amplification of retries. Something else has to do that.
+| Line | What it means |
+|---|---|
+| `total=3` | 3 retries at most, of any kind, so 1 + 3 = 4 attempts |
+| `backoff_factor=0.1` | wait 0.1 s × 2<sup>*k*−1</sup> before retry *k*, with one surprise: urllib3 sends the first retry at once, so the waits are 0, 0.1 × 2 = 0.2 s and 0.1 × 4 = 0.4 s, as the run printed |
+| `backoff_jitter=0.0` | no randomness. Set it to 0.1 and urllib3 adds a random 0 to 0.1 s to each wait |
+| (not set) `backoff_max` | the cap: 120 s by default |
+| `status_forcelist=[502, 503, 504]` | retry these status codes. Without it, urllib3 retries a status only when the server sent `Retry-After` on a `413`, `429` or `503` |
+| `allowed_methods=["GET"]` | retry only `GET`. The default list is the idempotent methods: `HEAD`, `GET`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`; `POST` is never on it |
+
+When the server sends `Retry-After`, urllib3 sleeps exactly that long instead of the backoff, with no
+randomness added.
+
+So backoff buys time for a dependency to come back, less load in a closed system, and smaller
+bursts. What it does not buy, in an open system, is fewer attempts: in the sim it moved the edge from
+between 3 and 4 s of slowdown to between 4 and 5 s, while with no retries at all even a 10 s trigger heals.
+
+One sentence to remember: backoff decides *when* a retry goes out, so it can wait out a short
+problem, but only a budget decides *how many* go out.
 
 ### Jitter: why clients that fail together retry together
 
-Failures are shared in time. When a deploy closes 600 connections, all 600 clients see the error in
-the same millisecond. With the same backoff formula and no randomness, they compute the same wait,
-say 500 ms, and send 600 retries in the same millisecond. Suppose the server can take 60 of them. The
-other 600 − 60 = 540 fail together, wait together and return together. The clients stay in step for
-as long as they keep retrying.
+Failures are shared in time. Take a server that completes 60 attempts in each 100 ms, which is
+60 × 10 = 600 a second. A deploy closes 600 connections, and all 600 clients send their request
+again in the same 100 ms. The server completes 60; the other 600 − 60 = 540 fail together. With the
+same backoff formula and no randomness, they compute the same wait, say 500 ms, and come back
+together, so again only 60 get through. The clients stay in step for as long as they keep retrying.
 
-There are several ways to add randomness. In the table, *d* is the capped exponential wait from Part
-1, before any randomness: *d* = min(cap, base × 2<sup>*k*−1</sup>) before retry *k*. For the third
-retry with a 100 ms base, *d* = 100 × 2 × 2 = 400 ms. **random(a, b)** means a number picked at
-random between a and b, each value equally likely.
+There are five common ways to set the wait, from no randomness at all to the cleverest. Here is
+the map first; then each one, in that order, on the same input.
 
-| Variant | Wait before retry *k* | Third retry, *d* = 400 ms | Who uses it |
-|---|---|---|---|
-| None | *d* | exactly 400 ms | urllib3 (jitter is off by default) |
-| ±20% | *d* × random(0.8, 1.2) | 400 × 0.8 = 320 to 400 × 1.2 = 480 ms | gRPC |
-| Equal | *d* ÷ 2 + random(0, *d* ÷ 2) | 200 + (0 to 200) = 200 to 400 ms | |
-| Full | random(0, *d*) | 0 to 400 ms | AWS SDKs, Envoy |
-| Decorrelated | drawn from a range set by the *previous* wait | varies | Polly (.NET), when jitter is on |
+- **None:** every client waits exactly the backoff wait.
+- **±20%:** the backoff wait, nudged a little up or down.
+- **Equal jitter:** half the wait is fixed, half is random.
+- **Full jitter:** the whole wait is random, from zero up to the backoff wait.
+- **Decorrelated jitter:** each wait is random, in a range that depends on the previous wait.
 
-urllib3 is a Python HTTP library (the one `requests` is built on); Polly is a library for retries and
-similar policies in .NET.
+The same input for all of them: the third retry with a 100 ms base. Before any randomness, the capped
+exponential wait from Part 1 is *d* = min(cap, base × 2<sup>*k*−1</sup>); for *k* = 3 that is
+*d* = 100 × 2 × 2 = 400 ms. **random(a, b)** means a number picked at random between a and b, each
+value equally likely.
 
-The diagram runs the deploy example with three of these variants: none, ±20% and full. 600 clients fail at once against a
-server that completes 60 attempts in each 100 ms, which is 60 × 10 = 600 a second. They retry with a
-500 ms base, up to 6 times. Each bar is how many attempts arrive in one 100 ms slot; look at how tall
-and how wide each burst is.
+Taken in that order:
 
-<Figure caption="With no jitter, the 540 clients that fail together retry together, and each burst is as large as the last: after 8.5 s only 300 of the 600 have succeeded. Full jitter spreads the first retries over half a second, and every client is done by 2.5 s with 1,435 attempts instead of 2,400.">
+- **None** waits exactly 400 ms, for every client. urllib3 does this unless you set `backoff_jitter`,
+  and it is the setting that keeps clients in step.
+- **±20%**, which gRPC uses, waits *d* × random(0.8, 1.2): from 400 × 0.8 = 320 ms to 400 × 1.2 =
+  480 ms. Clients no longer match to the millisecond, but all land in a band 480 − 320 = 160 ms wide.
+- **Equal jitter** waits *d* ÷ 2 + random(0, *d* ÷ 2): a fixed 200 ms plus a random 0 to 200 ms. Every
+  client waits at least half the backoff.
+- **Full jitter**, which the AWS SDKs and Envoy use, waits random(0, *d*): anywhere from 0 to 400 ms,
+  the widest fixed spread of the five. (Decorrelated jitter's range changes from wait to wait, so it
+  has no fixed spread to compare.)
+- **Decorrelated jitter** draws each wait at random from a range that grows from the *previous* wait,
+  not from the retry number, so each client's waits wander on their own path. Polly, a .NET retry
+  library, uses a form of it; the exact formula differs between libraries, and you rarely need it.
+
+| Variant | Wait before retry *k* | Third retry, *d* = 400 ms | Spread | Who uses it |
+|---|---|---|---|---|
+| None | *d* | exactly 400 ms | 0 ms | urllib3 (by default) |
+| ±20% | *d* × random(0.8, 1.2) | 320 to 480 ms | 160 ms | gRPC |
+| Equal | *d* ÷ 2 + random(0, *d* ÷ 2) | 200 to 400 ms | 200 ms | |
+| Full | random(0, *d*) | 0 to 400 ms | 400 ms | AWS SDKs, Envoy |
+| Decorrelated | random, from a range set by the previous wait | varies | varies | Polly (.NET) |
+
+What to notice: the wider the spread, the more the clients that failed together are pulled apart.
+
+The diagram runs this deploy example with three of the variants: none, ±20% and full. The 600 clients
+retry with a 500 ms base, up to 6 times, so each client makes at most 1 + 6 = 7 attempts. Each bar is
+how many attempts arrive in one 100 ms slot; look at how tall and how wide each burst is. The drawing
+shows the first 8.5 s, but the numbers under each row count the whole run, until every client has
+succeeded or used up its 6 retries.
+
+<Figure caption="With no jitter, the clients that fail together retry together: bursts of 540, 480, 420 and 360 attempts, each only 60 smaller than the last. In the end 420 of the 600 succeed and 180 give up, after 2,940 attempts. Full jitter spreads the first retries over half a second, and every client is done by 2.5 s with 1,435 attempts.">
   <Jitter />
 </Figure>
 
-Full jitter needed 2,400 − 1,435 = 965 fewer attempts than no jitter, and 965 ÷ 2,400 ≈ 0.4: 40%
-fewer. It wins because it spreads each round of retries over the whole interval, from 0 to *d*. The
-540 first retries land across five 100 ms slots, about 540 ÷ 5 = 108 per slot, instead of all 540 in
-one. The ±20% that gRPC uses stops the clients from matching to the millisecond, but leaves each round in a band only
-480 − 320 = 160 ms wide when *d* is 400 ms, so the server still sees humps. Full jitter's one cost is
-that some waits are close to zero; the cap and the budget handle that.
+**Why exactly 420 succeed with no jitter.** Every round, all the clients still trying arrive in the
+same 100 ms slot, and the server completes 60 of them. So each round takes 60 clients out: 600, then
+540, then 480, and so on. A client has 7 attempts, so there are 7 rounds, and 7 × 60 = 420 clients
+succeed. The other 600 − 420 = 180 are still failing after their sixth retry and give up. The waits
+double each round (0.5, 1, 2, 4, 8, 16 s), so the seventh round arrives about 32 s after the deploy;
+only the first wave of 600 and the next four bursts (540, 480, 420 and 360) fit in the 8.5 s drawn.
 
-Jitter is not only for retries. Anything that many machines schedule with the same timer falls into
-step the same way: cache entries written together that expire together, scheduled jobs that all run
-at the top of the hour, connections that are all closed after the same lifetime. The
-[load balancing page](/traffic/load-balancing/) shows gRPC adding ±10% to connection lifetimes for
-exactly this reason.
+**Whole run against whole run.** No jitter: 2,940 attempts, 420 of 600 succeed, the last one 32 s
+after the deploy. Full jitter: 1,435 attempts, all 600 succeed, the last one at 2.5 s. Full jitter
+needed 2,940 − 1,435 = 1,505 fewer attempts, and 1,505 ÷ 2,940 ≈ 0.51: about half as many, while
+every client got through. It wins because it spreads each round of retries over the whole interval,
+from 0 to *d*. The 540 first retries land across five 100 ms slots, about 540 ÷ 5 = 108 per slot,
+instead of all 540 in one. The ±20% band is narrower, so the server still sees humps: 1,697 attempts,
+done by 4.2 s. Full jitter's one cost is that some waits are close to zero; the cap and the budget
+handle that.
+
+One thing beginners often confuse: jitter does not cap the number of retries, and it is not about
+fairness between clients. It only moves retries in time. It saved about half the attempts here because
+retries that do not arrive in one burst do not fail in one burst.
+
+A one-line way to remember each: **none** keeps the clients in step; **±20%** blurs them;
+**equal** spreads them but keeps a floor under the wait; **full** spreads them the most; **decorrelated**
+lets each client drift on its own path.
 
 ### Retry budgets: capping the extra load
 
-Part 1 built the budget as a token bucket. The bucket also has a size, and the size decides how many
-retries can go out in a burst before the ratio takes over.
+**The picture: a jar of coupons.** Picture a jar by the office phone. Each time someone makes a new
+call, a tenth of a coupon drops into the jar. Dialling again after a failed call costs one whole
+coupon. If the jar has no whole coupon, nobody may dial again: that call is reported as failed. The jar
+holds at most 10 coupons, and it starts full.
 
-A small example: a bucket that holds at most 10 tokens and starts full.
+| In the picture | In the code |
+|---|---|
+| A coupon | A **token**: permission for one retry |
+| A tenth of a coupon per new call | The **ratio**: 0.1 token earned per new request |
+| One coupon per new dial | One token spent per retry |
+| The jar holds at most 10 | The bucket's **size**, `max_tokens` |
+| The jar starts full | Tokens available the moment the client starts |
+| No whole coupon left | The retry is refused and the request fails at once |
 
-1. Twenty new requests each add 0.1 token: 20 × 0.1 = 2 tokens. The bucket is already at its cap of
-   10, so it stays at 10.
-2. Three of them fail and retry: 10 − 3 = 7 tokens left.
-3. Now every request starts failing. The 7 tokens pay for 7 retries in a burst.
-4. After that, every 10 new requests earn 10 × 0.1 = 1 token: one retry.
+**One small setup.** A client with this bucket: size 10, starts full, +0.1 per new request, −1 per
+retry. It sends 10 new requests in each tick. To keep the arithmetic simple, each row spends tokens
+on the tick's retries first, then adds the tick's earnings, never going above 10. We run three
+scenarios, each a step worse.
 
-The ratio of 0.1 means retries cannot stay above about 10% of first attempts for long. The size of
-the bucket only decides how big the first burst can be.
+**Scenario A: a normal day, 1 in 10 requests fails once.**
 
-The figure shows two days for a client sending 100 new requests a second with up to 3 retries per
-request. The bucket earns 100 × 0.1 = 10 tokens a second either way.
+| Tick | Earned | Retries wanted | Retries sent | Tokens at the end |
+|---|---|---|---|---|
+| 1 | 10 × 0.1 = 1 | 1 | 1 | 10 − 1 + 1 = 10 |
+| 2 | 1 | 1 | 1 | 10 |
+| 3 | 1 | 1 | 1 | 10 |
+
+The bucket earns as much as retries spend, stays full, and every retry is sent. On a normal day the
+budget is invisible.
+
+**Scenario B: the edge, a short burst of failures.** In tick 2, 6 requests fail instead of 1:
+
+| Tick | Earned | Retries wanted | Retries sent | Tokens at the end |
+|---|---|---|---|---|
+| 1 | 1 | 1 | 1 | 10 |
+| 2 | 1 | 6 | 6 | 10 − 6 + 1 = 5 |
+| 3 | 1 | 1 | 1 | 5 − 1 + 1 = 5 |
+
+The saved tokens paid for the burst. Every retry was still sent; the bucket is half empty and refills
+only when retries are rarer than 1 in 10.
+
+**Scenario C: over the edge, everything fails.** All 10 requests in every tick fail, and each would
+like 3 retries, so 10 × 3 = 30 retries a tick are wanted:
+
+| Tick | Earned | Retries wanted | Retries sent | Tokens at the end |
+|---|---|---|---|---|
+| 1 | 1 | 30 | 10 | 10 − 10 + 1 = 1 |
+| 2 | 1 | 30 | 1 | 1 − 1 + 1 = 1 |
+| 3 | 1 | 30 | 1 | 1 − 1 + 1 = 1 |
+
+In tick 1 the 10 saved tokens pay for 10 retries; after that, each tick earns 1 token and sends 1
+retry. The client now sends 10 first attempts and 1 retry per tick, which is 11 attempts for 10
+requests: 11 ÷ 10 = 1.1 attempts per request instead of 4. The other 30 − 1 = 29 wanted retries fail at
+once.
+
+What to notice: the **ratio** sets the long-run limit, about 10% extra; the **size** only decides how
+big the first burst can be (scenario B's 6, scenario C's 10).
+
+One thing beginners often confuse: a budget is not "3 retries per request". It is shared by all the
+requests of one client to one dependency. A request may be refused its very first retry because other
+requests used up the tokens.
+
+The figure shows scenarios A and C at a real client's size: 100 new requests a second, up to 3
+retries per request. The bucket earns 100 × 0.1 = 10 tokens a second either way.
 
 <Figure caption="On a normal day the bucket earns more than retries spend, stays full, and every retry is sent. In an outage, 3 retries per request would mean 300 retries a second; the budget lets 10 through, and the other requests fail at once without adding load.">
   <Budget />
@@ -614,8 +874,10 @@ Real budgets, as of November 2026:
   successes add as much as failures take away. With a share *f* of calls failing, that is
   0.1 × (1 − *f*) = *f*. Multiply out the left side: 0.1 − 0.1*f* = *f*. Add 0.1*f* to both sides:
   0.1 = 1.1*f*. Divide by 1.1: *f* = 0.1 ÷ 1.1 ≈ 0.091, a failure rate of about 9.1%. Above that,
-  the count falls to 10 ÷ 2 = 5, and retries stop until successes refill it.
-- **AWS SDKs** (standard mode) give each client a 500-token quota. A retry costs 5 tokens, a retry
+  the count falls to 10 ÷ 2 = 5, and retries stop until successes refill it. Note the difference
+  from our jar: gRPC's count goes down on every *failure* and up on every *success*, not up on every
+  request and down on every retry. It reacts to the failure rate rather than counting retries.
+- **AWS SDKs**, the libraries AWS ships for calling its services, in their standard mode give each client a 500-token quota. A retry costs 5 tokens, a retry
   after a timeout 10, and a first attempt that succeeds adds 1. A full quota pays for 500 ÷ 5 = 100
   retries in a burst. After that, it takes 5 successful requests, adding 1 token each, to pay for one
   more retry.
@@ -623,51 +885,46 @@ Real budgets, as of November 2026:
   servers it forwards one service's requests to). By default at most 3 retries are in progress at
   once (`max_retries`, in the settings Envoy calls circuit breakers). With a `retry_budget`, retries
   in progress may be at most 20% of the active and waiting requests, but never fewer than 3.
-- **Finagle**, Twitter's library for calls between services on the Java platform, allows by default
-  about 20% of requests to be retried, on top of 10 retries a second so that a new or quiet client
-  can still retry at all.
 
 The floor matters more than it looks. A pure 10% ratio gives a client that sends 2 requests a minute
-2 × 0.1 = 0.2 tokens a minute, so it needs 1 ÷ 0.2 = 5 minutes to earn one retry. So budgets add a floor: Finagle's
-10 a second, Envoy's 3 at once, a bucket that starts full.
+2 × 0.1 = 0.2 tokens a minute, so it needs 1 ÷ 0.2 = 5 minutes to earn one retry. So budgets add a floor: Envoy's
+3 retries at once, or a bucket that starts full.
 
 :::caution[A budget per process is a budget per process]
 The bucket lives in each client process, each running copy of the client program. **Serverless
 functions**, code that the cloud starts on demand in short-lived copies, often create a fresh SDK
 client per run. A fleet of 2,000 such copies,
 each with a full 500-token quota, can send 2,000 × 100 = 200,000 retries before any bucket runs dry.
-Brooker's 2022 comparison found the same: a token bucket that starts full, in short-lived clients,
+Published simulations show the same: a token bucket that starts full, in short-lived clients,
 behaves almost like plain *N* retries. Keep clients alive across requests, share one per process,
 and give short-lived workers small buckets.
 :::
 
-A circuit breaker is the other way to stop retrying a failing dependency: it watches the failure
-rate and stops all calls, first attempts included, for a while. A budget only removes retries, so
-first attempts keep testing the dependency and its recovery is seen at once. The
-[circuit breakers page](/resilience/circuit-breakers/) covers when you want the stronger tool.
+One sentence to remember: a budget lets retries help when a few attempts fail and switches them off
+when most do.
 
 ### Listening to the server
 
 The server knows things the client does not: whether it is overloaded, when a limit resets, and
-whether the request can ever succeed. There are three common ways for it to say so:
+whether the request can ever succeed. There are two common ways for it to say so:
 
 - **`Retry-After`** on a `429` or `503`, as a number of seconds or a date. A client waits at least
   that long, plus jitter, so that clients told the same time do not return in the same second (the
   [rate limiting page](/resilience/rate-limiting/#429-retry-after-and-the-client-on-the-other-side)
-  measures the difference). urllib3 honours it on `413`, `429` and `503` by default. Envoy can read
-  `Retry-After` or `X-RateLimit-Reset` with `rate_limited_retry_back_off`.
+  measures the difference). Envoy can read `Retry-After` or `X-RateLimit-Reset` with
+  `rate_limited_retry_back_off`.
 - **gRPC pushback**: the server sets `grpc-retry-pushback-ms` in its response **metadata**, the
   key-value pairs gRPC sends alongside a response, like HTTP headers. A value of zero or more means
   "retry after exactly this many milliseconds", and the backoff starts again from the base after it;
   a negative value means "do not retry". It is the only way a gRPC server can switch its clients'
   retries off during an incident without changing every client's configuration.
-- **Throttling errors get a longer base.** In the 2026 update to the AWS SDKs, a throttling error
-  backs off from a 1 s base and other transient errors from 50 ms. A throttle means "you are over
-  your limit", and the limit will still be there in 50 ms.
 
 On the server side, the same thinking says: when you are overloaded, answer quickly with `503` and
 `Retry-After` instead of slowly with a timeout. A fast refusal costs the server microseconds; a
 timeout costs it the whole request, and the client retries either way.
+
+One sentence to remember: when the server says when to come back, that beats any formula the client
+can compute.
 
 ### Hedged requests: retrying for speed
 
@@ -692,6 +949,10 @@ another machine) and uses whichever answer arrives first, cancelling the other. 
 when the slowness comes from one replica, such as a slow disk or a program that pauses, rather than from the
 request itself.
 
+One thing beginners often confuse: a hedge is not a faster retry. A retry follows a failure and
+replaces the attempt that failed; a hedge runs *beside* an attempt that may still succeed, and both
+copies do the work.
+
 The figure follows one read with illustrative numbers: a p95 of 40 ms, and a first copy stuck behind
 a slow disk.
 
@@ -699,17 +960,49 @@ a slow disk.
   <Hedging />
 </Figure>
 
-The costs follow from the mechanism. A hedge sends a duplicate, so the request must be safe to run
-twice: reads, or writes with an idempotency key. On a normal day only requests slower than the p95
-send a copy, which is 5% of them by the definition of the p95. On a bad day, when every replica is
-slow, every request passes the p95, every request sends a copy, and the extra load is up to 100%.
-That is why gRPC throttles hedges with the same token count as retries: once failures pass the
-threshold, only first attempts are sent.
+**A small scenario.** The same 100 reads, a hedge sent at 40 ms, on two days. The numbers are
+illustrative: one slow replica on the first day; on the second, every replica is slow and each read
+takes 150 ms wherever it goes.
+
+| | Normal day: one slow replica | Bad day: every replica slow |
+|---|---|---|
+| Reads still waiting at 40 ms | 5 | all 100 |
+| Second copies sent | 5 | 100 |
+| Extra load | 5 ÷ 100 = 5% | 100 ÷ 100 = 100% |
+| The slowest read, without hedging | 180 ms | 150 ms |
+| The slowest read, with hedging | the copy answers at 40 + 12 = 52 ms | the first copy at 150 ms; the hedge would take 40 + 150 = 190 ms, so it never wins |
+
+What to notice: on the normal day the hedge cuts the slowest read from 180 ms to 52 ms for 5% more
+load. On the bad day it doubles the load and gains nothing, exactly when the servers can least afford
+it. That is why gRPC throttles hedges with the same token count as retries: once failures pass the
+threshold, only first attempts are sent. And because a hedge sends a duplicate, the request must be
+safe to run twice: reads, or writes with an idempotency key.
 
 gRPC's `hedgingPolicy` sets `maxAttempts` (5 at most), `hedgingDelay`, and `nonFatalStatusCodes`,
 the errors that send the next copy at once. A method has a retry policy or a hedging policy, never
-both. Hedging is supported in gRPC's Java, .NET and Node implementations, not in Go or in C-core (the C library that gRPC's C++,
-Python and Ruby versions are built on), according to gRPC's design document.
+both.
+
+### Neighbours: what a retry policy is not
+
+Now that every piece is on the table, here are the five ideas retries are most often confused with.
+Each one does a different job.
+
+- **Idempotency keys** make a repeated write safe. They decide *whether* you may retry a `POST`, not
+  how often (the [idempotency keys page](/messaging/idempotency-keys/) builds one).
+- A **circuit breaker** is a switch in the client that stops *all* calls to a dependency that keeps
+  failing, first attempts included, for a while, and then tests whether it has recovered. A budget
+  only removes retries, so first attempts keep testing the dependency and its recovery is seen at once;
+  a breaker removes more load but notices recovery later (the
+  [circuit breakers page](/resilience/circuit-breakers/) covers when you want the stronger tool).
+- **Rate limiting** is the *server* capping how many requests one client may send per second. A budget
+  is the *client* capping its own retries.
+- **Load shedding** is the server refusing work it cannot finish in time, so that it can finish the
+  rest. It is the server-side way out of scenario 3.
+- **Hedging** sends a second copy for speed, before any failure; a retry waits for a failure.
+
+A one-line way to remember each: the idempotency key says *may I*, the budget says *how many*, the
+breaker says *not now, for anyone*, the rate limiter says *not you, not this fast*, load shedding says
+*not this one, I am full*, and the hedge says *whoever answers first*.
 
 ## Choosing between them
 
@@ -731,6 +1024,9 @@ worse than none; then full jitter on a capped exponential; then a budget sized f
 you want to survive, 10% to 20%. Retry at one layer: the one closest to the caller that still
 knows whether the request is safe to repeat. Add hedging only after you have measured a tail it would
 fix.
+
+The sentence to remember from the whole page: decide *whether* to retry, cap *how many* retries all
+requests may add, and only then tune *when* they go out.
 
 ## Build it yourself
 
@@ -827,14 +1123,12 @@ export async function callWithRetries(fn, {
   </TabItem>
 </Tabs>
 
-Read it like this. `TransientError` marks the failures worth retrying; anything else, a permanent
-error or a bug, leaves the function on the first try. `backoff_delay` is full jitter: a random number
-between 0 and 1, times the capped exponential wait. Each time a transient error arrives, the function
-counts the retry, gives up if it has used them all, works out the wait (never shorter than the
-server's `Retry-After`), gives up if that wait would end past the deadline, asks the budget for a
-token, and only then sleeps and tries again. The `clock`, `sleep` and `rand` parameters exist so the
-example can swap in a pretend clock and a seeded random generator, which makes every run print the
-same numbers.
+Read it like this. Only a `TransientError` is retried; a permanent error or a bug leaves on the
+first try. On each transient error the function counts the retry, works out a full-jitter wait (never
+shorter than the server's `Retry-After`), gives up if the wait would end past the deadline, asks the
+budget for a token, and only then sleeps and tries again. The `clock`, `sleep` and `rand` parameters
+let the example use a pretend clock and a seeded random generator, so every run prints the same
+numbers.
 
 Two details carry most of the value. The deadline check happens *before* the wait, so a retry that
 cannot finish in time is never sent. And `Retry-After` sets a floor under the backoff rather than
@@ -904,17 +1198,16 @@ Both languages print the same table:
     100%  budget        0.00%              1.10
 ```
 
-Read it by column. Backoff changes nothing in the attempts column at any failure rate: it was never
-meant to. The budget changes nothing on a normal day. At 20% failing it lets
-99.84 − 87.58 = 12.26 more requests in every 100 fail. And it is the only policy that does not
-multiply the load by 4 in an outage. The jitter numbers in the diagram above come from `jitter_storm.py` and `jitter-storm.mjs`
-in the same folder.
+What to notice: backoff never changes the attempts column, and the budget is the only policy that
+does not multiply the load by 4 in an outage; the budget section above worked out its cost at 20%
+failing.
 
 ## How real systems do it
 
 **AWS SDKs** have three retry modes. *Standard* makes up to 3 attempts with full jitter, a 1 s base
 and a 20 s cap, under the 500-token quota described above. *Adaptive* adds a client-side rate limiter
-that can delay first attempts when throttled; AWS calls it experimental. *Legacy* is each SDK's older
+that can delay first attempts after **throttling** errors, AWS's errors meaning "you are sending
+faster than your limit"; AWS calls it experimental. *Legacy* is each SDK's older
 behaviour, with no quota, and it is still the default in some. botocore, the library under boto3
 (AWS's Python SDK), uses legacy, with 5 attempts, and 10 for AWS's DynamoDB database, unless you set
 `AWS_RETRY_MODE=standard`.
@@ -922,18 +1215,16 @@ behaviour, with no quota, and it is still the default in some. botocore, the lib
 A 2026 update changes standard mode. Transient errors back off from 50 ms and throttling errors from
 1 s; the cap applies before the jitter; and a retry costs 14 tokens (5 after a throttle), so a full
 quota pays for 500 ÷ 14 ≈ 35 retries rather than 100. As of November 2026 it is opt-in with
-`AWS_NEW_RETRIES_2026=true`. AWS's announcement (May 2026) says it becomes the default this month,
+`AWS_NEW_RETRIES_2026=true`. AWS's announcement (May 2026) says it becomes the default in November 2026,
 and that it moves botocore's default mode from legacy to standard. Check your SDK version before
 relying on either set of numbers.
 
 **gRPC** retries nothing unless the **service config** says so: a JSON document that tells gRPC
-clients how to call a service. A retry policy names `maxAttempts` (counting the first, at most 5),
-`initialBackoff`, `maxBackoff`, `backoffMultiplier` and the `retryableStatusCodes`, and the deadline
-covers all attempts. The service config can be delivered by the team that runs the service rather
-than compiled into every client, which puts the retry policy, and the throttling that stops it, under
-the control of the people who see the server struggling:
+clients how to call a service. The team that runs the service can deliver it, rather than compile it
+into every client, so the people who see the server struggling control the retries. The deadline
+covers all attempts. Here is one, decoded line by line:
 
-```json
+```json title="grpc-service-config.json"
 {
   "methodConfig": [{
     "name": [{ "service": "inventory.Stock" }],
@@ -949,9 +1240,19 @@ the control of the people who see the server struggling:
 }
 ```
 
-This config allows 3 attempts (one first try and two retries), waits of about 0.1 s and 0.2 s with
-gRPC's ±20% jitter, and retries only `UNAVAILABLE`, gRPC's code for "the server cannot take the call
-right now". The `retryThrottling` part is the 9.1% budget worked out above.
+| Line | What it means |
+|---|---|
+| `"service": "inventory.Stock"` | the policy applies to every method of the stock service |
+| `"maxAttempts": 3` | 3 attempts in all, counting the first: 1 first try and 2 retries. Values above 5 are treated as 5 |
+| `"initialBackoff": "0.1s"` | the base: the wait before retry 1 is about 0.1 s |
+| `"backoffMultiplier": 2` | each wait doubles, so retry 2 waits about 0.2 s |
+| `"maxBackoff": "1s"` | the cap: no wait above 1 s |
+| (built in) ±20% jitter | retry 1 waits 0.08 to 0.12 s, retry 2 waits 0.16 to 0.24 s |
+| `"retryableStatusCodes": ["UNAVAILABLE"]` | retry only `UNAVAILABLE`, gRPC's code for "the server cannot take the call right now" |
+| `"maxTokens": 10, "tokenRatio": 0.1` | the throttling count from the budget section: retries stop when it falls to 5, which happens once more than about 9.1% of calls fail |
+
+The ranges in the table are what `grpc_config.py` in the examples folder prints when it reads this file
+with gRPC's rules.
 
 **Envoy** retries only when a **route** (Envoy's rule for where one kind of request goes) has a
 retry policy, and then once by default (`num_retries`). Backoff is full jitter from a 25 ms base: retry *N* waits a random time below (2<sup>*N*</sup> − 1) ×
@@ -959,19 +1260,9 @@ retry policy, and then once by default (`num_retries`). Backoff is full jitter f
 75 ms, so 0–74 ms; for the third, (8 − 1) × 25 = 175 ms, so 0–174 ms. The cap is 10 times the base:
 10 × 25 = 250 ms.
 
-`retry_on` names the conditions (`5xx`, `gateway-error`, `reset`, `connect-failure`,
-`retriable-4xx`, `refused-stream`, gRPC status names). A rule such as `previous_hosts`
+`retry_on` names the conditions, such as `5xx` or `connect-failure`. A rule such as `previous_hosts`
 sends the retry to a different server from the one that failed, which is most of the value of a retry
-at a proxy. The route timeout includes every retry, and the cluster's `max_retries` or `retry_budget`
-caps them.
-
-:::note[From the trenches]
-The useful exercise is to list every retry between your user and your database: the mobile app,
-the API gateway (the proxy at the front door of your system), the service mesh sidecar (a proxy
-such as Envoy running beside each service), your code, the SDK, the database driver (the library
-your code uses to talk to the database). Teams that do it the first time usually find three or four,
-each configured by a different person who assumed the others did not retry.
-:::
+at a proxy.
 
 ## Gotchas and war stories
 
@@ -987,28 +1278,11 @@ failure. Plan how you will shed load or switch retries off before you need it.
 
 :::caution[Retries stacked in the libraries you did not write]
 Defaults as of November 2026: Python's `requests` retries nothing (`max_retries=0`), but urllib3 used
-directly retries 3 times with no backoff. AWS SDKs make 3 to 5 attempts. Polly (.NET) defaults to 3
-retries, 2 s apart with no jitter, on any exception. Envoy retries once when a policy exists. Your own
+directly retries 3 times with no backoff. AWS SDKs make 3 attempts in standard mode and 5 in
+botocore's legacy mode. Envoy retries once when a policy exists. Your own
 loop of 3 attempts around an SDK call of 3 attempts makes 3 × 3 = 9 attempts per request, before the
 gateway adds its own. Find the library defaults, turn retries off in all but one layer, and log
 attempt numbers so that a storm is visible.
-:::
-
-:::caution[Retrying a timeout duplicates work]
-A timed-out attempt is usually still running on the server (the
-[timeouts page](/resilience/timeouts/#a-timeout-stops-the-waiting-not-the-work) covers why). The
-retry starts a second copy of the same expensive query beside the first. That is exactly the wasted
-work in the sim. Pass the deadline to the server so it can stop, and do not retry a timeout on an
-endpoint you know is overloaded.
-:::
-
-:::caution[Retrying while holding a lock]
-A database transaction that changes a row holds a **lock** on it: other transactions that want the
-same row wait until this one commits or rolls back. A retry loop inside the transaction holds the
-lock through every backoff wait; so does a loop that holds a connection borrowed from a **pool** (a
-fixed set of open database connections shared by all requests). Three retries with waits of up to
-2 s each can keep a row locked for 3 × 2 = 6 s. Retry outside the transaction: roll back, wait, start
-again.
 :::
 
 :::caution[Budgets that hide failures]
@@ -1022,22 +1296,18 @@ rising count is the earliest signal that a dependency is in trouble.
 Every retry policy trades load for success. No retries puts the failure in front of the user at once
 and adds nothing to a struggling server. Unlimited retries hide every blip and turn a long failure
 into an overload. A budget sits between, and its ratio decides where: 10% survives blips and
-stops storms; 20%, Finagle's default, survives worse brownouts and adds more load during
+stops storms; 20% survives worse brownouts and adds more load during
 outages.
 
 Retries also cost latency. Each one adds a wait and another attempt to the request's time, and a
 request that succeeds on its third try took longer than the user wanted. For interactive paths with a
 tight deadline, one retry is often all that fits.
 
-Do not retry when:
+Beyond the failures that should never be retried, do not retry when:
 
 - **Someone else will.** A message queue (a service that holds tasks until a worker takes them)
   delivers a failed task again, a user taps again, a batch job reruns. Retrying inside a worker
   whose task the queue will also deliver again multiplies attempts, as stacked layers do.
-- **The request is not safe to repeat** and has no idempotency key.
-- **The server said no**: a `4xx` other than `408 Request Timeout`, `425 Too Early` and `429`, or a
-  gRPC pushback that says stop.
-- **The deadline cannot fit another attempt.**
 - **The dependency is known to be overloaded.** Then the server needs less load: shed it there, and
   let callers fail fast.
 
@@ -1048,14 +1318,8 @@ service is slow?" A strong answer covers four things: which failures you retry a
 is safe to repeat; that each layer's retries multiply and only one layer should retry; capped
 exponential backoff with full jitter; and a budget that caps retries during an outage, with numbers.
 
-Typical questions:
+Two questions that come up often, with the short answer:
 
-- *"Why add jitter to exponential backoff?"* Clients that fail together compute the same wait and
-  retry together, in bursts the size of the first failure. Full jitter spreads each round of
-  retries over the whole interval.
-- *"Does exponential backoff protect an overloaded server?"* Only from short spikes. In an open
-  system new requests keep arriving, and each request still sends up to 1 + *N* attempts. A budget
-  limits the extra load; backoff only delays it.
 - *"The service recovered, but errors stayed high for an hour. Why?"* A metastable failure:
   retries keep the queue wait past the clients' timeout, so every answer arrives late. Shed load or
   switch retries off; waiting does not help.
@@ -1084,27 +1348,19 @@ after the first few seconds. Only a budget, fewer retries or a circuit breaker r
 </details>
 
 <details>
-<summary>3. A gRPC client has retryThrottling with maxTokens 10 and tokenRatio 0.1. Roughly what failure rate stops its retries?</summary>
+<summary>3. Part 1's stock server normally runs at 80% load instead of 70%: 80 requests a second against a capacity of 100. With 3 retries and no budget, roughly how long a half-speed slowdown tips it over?</summary>
 
-The count is steady when successes add as much as failures take away. With a share *f* failing, that
-is 0.1 × (1 − *f*) = *f*, which works out to *f* = 0.1 ÷ 1.1 ≈ 9%. Above that, the count falls to half
-of `maxTokens`, 5, and retries stop while it stays there. First attempts keep going, and their
-successes refill the count.
-
-</details>
-
-<details>
-<summary>4. Part 1's stock server normally runs at 80% load instead of 70%: 80 requests a second against a capacity of 100. With 3 retries and no budget, roughly how long a half-speed slowdown tips it over?</summary>
-
-At half speed the server finishes 50 a second while 80 arrive, so the queue grows by 80 − 50 = 30 a
-second. Clients give up at 1 s, which at full speed is a queue of 1 × 100 = 100 attempts. The queue
-reaches 100 after 100 ÷ 30 ≈ 3.3 seconds. So a slowdown of about 3 to 4 seconds is enough; in the sim
-at 80% load, 3 s recovers and 4 s does not. Less spare capacity means a shorter trigger tips it.
+Follow the same steps as for 70%. At half speed the server finishes 50 a second while 80 arrive, so
+the line grows by 80 − 50 = 30 a second. A request waits a full second at half speed when 50 are ahead
+of it, and the line reaches 50 after 50 ÷ 30 ≈ 1.7 seconds. Its caller gives up one second later, so
+slowdowns longer than about 1.7 + 1 = 2.7 seconds start the retries, against only 100 − 80 = 20 a
+second of spare capacity. In the sim at 80% load, a 3 s trigger is right at the edge and recovers;
+4 s does not. At 70% the edge was about 3.5 s: less spare capacity means a shorter slowdown tips it.
 
 </details>
 
 <details>
-<summary>5. 2,000 serverless functions each create a new AWS SDK client per run and call a throttled API. Why does the SDK's retry quota not stop a retry storm?</summary>
+<summary>4. 2,000 serverless functions each create a new AWS SDK client per run and call a throttled API. Why does the SDK's retry quota not stop a retry storm?</summary>
 
 Each client has its own 500-token quota, full when it is created. A client that lives for one run
 never drains its bucket, so each behaves like plain "3 attempts". Create the client once per copy of
@@ -1144,7 +1400,6 @@ budget or a circuit breaker that is shared more widely.
 
 - [gRFC A6: gRPC client retries](https://github.com/grpc/proposal/blob/master/A6-client-retries.md) (implemented design, last updated 2024) — retry and hedging policies, the backoff formula, throttling, pushback, transparent retries and the commit point.
 - [Envoy: router filter](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/router_filter) and [circuit breaker thresholds](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/cluster/v3/circuit_breaker.proto) (living docs, checked November 2026) — retry conditions, jittered backoff, the route timeout over all retries, and retry budgets.
-- [Finagle: clients, retries](https://twitter.github.io/finagle/guide/Clients.html#retries) (living docs, checked November 2026) — the default retry budget and its floor.
 - [AWS SDKs and Tools: retry behavior](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html) (living docs, checked November 2026) — standard, adaptive and legacy modes and the retry quota.
 - [AWS Developer Tools Blog: Announcing updated retry behavior for AWS SDKs and tools](https://aws.amazon.com/blogs/developer/announcing-updated-retry-behavior-for-aws-sdks-and-tools/) (2026) — the new base delays and token costs, and the rollout.
 - [aws-sdk-go-v2 retry package](https://github.com/aws/aws-sdk-go-v2/tree/main/aws/retry) and [botocore retry configuration](https://github.com/boto/botocore/blob/develop/botocore/configprovider.py) (source, checked November 2026) — the defaults as code, including the 2026 switch.

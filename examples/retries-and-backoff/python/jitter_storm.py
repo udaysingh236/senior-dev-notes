@@ -1,8 +1,10 @@
 """600 clients fail at the same moment and retry with exponential backoff, with and without jitter.
 
 Retry k waits about 0.5 s × 2^(k-1), at most 6 retries. The server completes 60 attempts per
-100 ms slot; attempts beyond that in a slot fail and back off again. The same model draws the
-jitter diagram on the page, and js/jitter-storm.mjs prints the same numbers.
+100 ms slot; attempts beyond that in a slot fail and back off again. Each run goes on for 40 s,
+long enough for every client to succeed or use up its 6 retries, so the three rows compare whole
+runs. The same model draws the jitter diagram on the page, and js/jitter-storm.mjs prints the same
+numbers.
 
 Run: python3 jitter_storm.py
 """
@@ -11,7 +13,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-CLIENTS, PER_SLOT, SLOT_MS, BASE_MS, MAX_RETRIES, SLOTS = 600, 60, 100, 500, 6, 120
+CLIENTS, PER_SLOT, SLOT_MS, BASE_MS, MAX_RETRIES, SLOTS = 600, 60, 100, 500, 6, 400
 M32 = 0xFFFFFFFF
 
 
@@ -68,7 +70,7 @@ def storm(kind: str) -> tuple[int, int, float, int]:
 
 
 if __name__ == "__main__":
-    print("jitter   done in 12 s   last success   attempts   busiest retry slot")
+    print("jitter   succeeded   gave up   last success   attempts   busiest retry slot")
     for kind in WAITS:
         done, attempts, last, peak = storm(kind)
-        print(f"{kind:<8} {done:>6}/600 {f'{last:g} s':>12} {attempts:>10,} {peak:>14}")
+        print(f"{kind:<8} {done:>5}/600 {CLIENTS - done:>9} {f'{last:g} s':>14} {attempts:>10,} {peak:>14}")
