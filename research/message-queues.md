@@ -145,3 +145,45 @@ Read on 2026-11-20, top to bottom, as a final-year student. Items found and fixe
   the line. Moved.
 
 Open items: none.
+
+## Reframe, December 2026 (standing feedback 17)
+
+What changed, with no new facts added (every number is worked from figures already sourced above):
+
+- Part 1 now opens with one picture, a restaurant order rail with a "cooking" spike, a head chef's
+  30-minute rule and tally marks, and a table mapping each part to the queue. The picture's limit
+  (a queue cannot see inside a worker) is named, and it is the reason for duplicates.
+- One fixed setup (50 ms save, 0.5 s send, 10 ms enqueue, 40 orders/s, 50 workers, 30 s lease),
+  then a without/with-queue table, then five scenarios that change one thing each (normal, crash
+  before send, crash after send, poison message, one-minute outage), each with a state table.
+- Building-block examples now point back to the scenarios instead of repeating them.
+- Part 2 opens with a map of the seven edges. Same-input, two-settings tables added: short vs long
+  polling; prefetch 1 vs 300 (300 waiting, a second worker joining 1 s later); ack-first vs
+  ack-after under two crashes; a 45 s send under a 30 s lease with and without a heartbeat (from
+  run 4 of the example); limit 5 vs 10 receives under the same 3-minute outage.
+- Ordering race shown as a state table, with the version-number fix run on the same table.
+- "One thing beginners often confuse" asides: a queue adds no capacity; the lease is not a time
+  limit on the work; FIFO is the order of hand-out, not of finishing.
+- The neighbours (queue, pub/sub, log, task queue libraries, Kafka share groups) moved to the end of
+  "How it works", with a one-line-to-remember table; share groups introduced there before the
+  choosing table uses them.
+- The CloudFormation excerpt is decoded line by line; a lease/ack/limit name table across products.
+- Gotchas that repeated earlier sections (short lease, outage fills the DLQ, unread DLQ) cut.
+- "One sentence to remember" after each main mechanism and at the end.
+
+Arithmetic added in this reframe, checked by hand:
+- Prefetch 1: by 1 s worker 1 sent 2 (2 × 0.5 s), 298 left, 149 each, 149 × 0.5 = 74.5 s, done at
+  about 75.5 s. Prefetch 300: 300 × 0.5 = 150 s; crash at 10 s leaves 300 − 20 = 280 held.
+- Limit 10: last attempt 9 × 30 = 270 s after the first, longer than a 180 s outage; poison message
+  moved at 10 × 30 = 300 s.
+- Retention 1,209,600 s = 14 × 24 × 60 × 60 s.
+
+## Fresher read, 2026-12-08
+
+Read the assembled page top to bottom as a final-year student. Items found and fixed:
+- "Choosing between them" named `SKIP LOCKED` before it is built: added "built in the next section".
+- Kafka share groups appeared first in the choosing table: now introduced in the neighbours section.
+- Scenario 3 said the worker checks a record without saying when it is written: now "right after
+  sending", with the remaining small gap named and left to Part 2.
+
+Open items: none.
