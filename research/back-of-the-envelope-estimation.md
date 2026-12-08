@@ -132,3 +132,10 @@ Fresher read (December 2026), items found and fixed:
   machines, with the decoded server's 0.39 GB/s shown next to it.
 
 List now empty.
+
+Reviewer newbie read (December 2026), fixed: 4-core server count worked (480 req/s, about 100
+servers); 49 servers shown as 48,612 ÷ 1,000 = 48.6; 14%/16% worked; GiB 1.074 and TiB 10% and
+931 GB worked from powers of two; gotcha "2.6 times" worked from spreads 49 and 19; Part 1 "48
+become about 45"; 28 Tbit/s = 28,000 Gbit/s; naive 116 MB/s worked with a forward pointer;
+"a million a day ≈ 12 a second" cut to one full statement plus quiz and recap; Discord mentioned
+twice; Interview corner rewritten to not repeat the Recap. List empty.
