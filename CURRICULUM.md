@@ -36,7 +36,7 @@ function-calling-and-tools → eval-driven-development
 | 2 | Slow start, connection reuse and head-of-line blocking | how-the-web-works-connections | new | published (2026-12-01) |
 | 3 | Back-of-the-envelope estimation | back-of-the-envelope-estimation | new | published (2026-11-23) |
 | 4 | Latency vs throughput | latency-vs-throughput | 89, 90 | published (2026-12-01) |
-| 5 | Percentiles, P99 and tail latency | percentiles-and-tail-latency | 91, 92 | published (2026-11-23) |
+| 5 | Percentiles, P99 and tail latency | percentiles-and-tail-latency | 91, 92 | published (2026-12-01) |
 | 6 | Monolith vs microservices | monolith-vs-microservices | new | planned |
 
 ## 2. Networking & APIs — `networking`
