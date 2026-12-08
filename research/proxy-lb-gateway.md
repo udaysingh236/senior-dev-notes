@@ -164,3 +164,46 @@ ones, and as an API gateway it checks who is calling before choosing the right s
 three jobs, not three machines, so one nginx can do all of them. What really separates them is how
 much of the request a box reads: a layer 4 box sees only connections, a layer 7 box reads each
 request."
+
+## December 2026 reframe (standing feedback 17–19)
+
+Min read 49 → 53 for this page, plus a new sub-page `proxy-lb-gateway-layers` (32 min). The layer 4
+vs layer 7 depth (HTTP/2 and gRPC, Kubernetes Services, in flight and utilisation, p95, the picking
+rules with power of two choices and slow start, the balancer sim, where layer 4 wins, ECMP, Maglev
+consistent hashing and connection tracking, anycast) moved to the sub-page; research for it is in
+`research/proxy-lb-gateway-layers.md`. This page keeps a plain summary and links there.
+
+What changed here:
+- Part 1 opens with a picture (hotel reception) and a mapping table, then the shop story as
+  scenarios that each change one thing, with a state table, including an over-the-edge step (two
+  copies down, 80 extra a second, 8 s wait after 10 s). "One thing beginners often confuse" says
+  the names are jobs, not three machines. Layer 4 vs layer 7 gets the envelope picture and table.
+- Going deeper now asks the three questions (what it reads, how often it decides, does it know the
+  caller) and introduces "hop".
+- Reverse proxy: buffering taught with the restaurant picture, sync workers in four steps, four
+  scenarios and a same-input side-by-side table.
+- Load balancer: a map of the two decisions and the list; picking rules as a map with one line to
+  remember each; health checks with a picture, one setup, active vs passive side by side, and the
+  nginx `server ... max_fails fail_timeout` line decoded, naming the confusion that `fail_timeout`
+  is not a request timeout.
+- API gateway: four calls through the gateway in a table.
+- See it in action: the nginx config decoded line by line with the role each line plays.
+- Extra hops: the corridor picture for timeouts and retries, three scenarios, the multiplication
+  table, the sim, and a same-input table (sim defaults vs shrinking timeouts, no retries); the
+  phone-call picture for idle timeouts, a timeline table and Node 5 s vs 65 s side by side.
+- Interview: the gRPC/Kubernetes question moved to the sub-page; new question on 502s with clean
+  application logs. Check yourself: questions 1 and 2 moved to the sub-page; new ones on buffering
+  and health checks.
+
+New facts, each sourced:
+- nginx `proxy_next_upstream` defaults to `error timeout`, so a failed request is retried on the next
+  upstream: https://nginx.org/en/docs/http/ngx_http_proxy_module.html (current docs).
+- nginx `fail_timeout` sets both the window for `max_fails` and how long the server is considered
+  unavailable: https://nginx.org/en/docs/http/ngx_http_upstream_module.html (current docs).
+- nginx `proxy_read_timeout` defaults to 60 s (already in `research/timeouts.md`, same doc).
+- Active `health_check` is NGINX Plus only (already in the key facts above).
+
+## Fresher read (2026-12-08)
+
+Fixed: "hop" used in "Going deeper" before it was defined (now defined there); two uses of "just"
+removed. List is empty.
