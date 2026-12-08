@@ -67,7 +67,7 @@ const emails = []; // what the email provider actually sent
 const pad = (v, n) => String(v).padStart(n);
 
 function sendEmail(orderId, now) {
-  emails.push(`t=${pad(now, 5)}s confirmation for order ${orderId}`);
+  emails.push(`t=${pad(now.toFixed(1), 5)}s confirmation for order ${orderId}`);
 }
 
 function show(title, q) {
@@ -89,11 +89,11 @@ show('1. Ack on receive, worker crashes before sending', q);
 q = new Queue();
 q.send({ orderId: 1042 });
 got = q.receive(0);
-sendEmail(got.msg.body.orderId, 1);
+sendEmail(got.msg.body.orderId, 0.5);
 // ...worker A crashes here, before its ack. 30 s later the lease runs out.
-got = q.receive(31); // worker B
-sendEmail(got.msg.body.orderId, 32);
-q.ack(got.receipt, 32);
+got = q.receive(30); // worker B
+sendEmail(got.msg.body.orderId, 30.5);
+q.ack(got.receipt, 30.5);
 show('2. Ack after sending, worker A crashes between send and ack', q);
 
 // 3. Same crash, idempotent consumer: remember which orders were already emailed.
@@ -109,11 +109,11 @@ function handle(msg, now) {
 q = new Queue();
 q.send({ orderId: 1042 });
 got = q.receive(0);
-handle(got.msg, 1);
+handle(got.msg, 0.5);
 // ...worker A crashes before its ack
-got = q.receive(31);
-handle(got.msg, 32);
-q.ack(got.receipt, 32);
+got = q.receive(30);
+handle(got.msg, 30.5);
+q.ack(got.receipt, 30.5);
 show('3. Same crash, idempotent consumer', q);
 
 // 4. No crash at all, but the work takes 45 s and the lease is 30 s.
