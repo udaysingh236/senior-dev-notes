@@ -3,6 +3,7 @@
 Run: python3 percentiles.py
 """
 import math
+import statistics
 
 
 # ---- 1. The ten requests from the page -----------------------------------------------------
@@ -25,6 +26,23 @@ print("ten requests, sorted:", sorted(ten_ms))
 print(f"average  {average(ten_ms):7.1f} ms   <- nobody waited this long")
 for p in (50, 90, 100):
     print(f"p{p:<3}     {percentile(ten_ms, p):7.1f} ms")
+
+
+def percentile_interpolated(values: list[float], p: float) -> float:
+    """The other common method: a position between two values, and a straight-line guess."""
+    ordered = sorted(values)
+    position = p / 100 * (len(ordered) - 1)  # 0-based, can fall between two values
+    low = math.floor(position)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+print("\nsame ten requests, two methods   nearest rank   interpolation")
+for p in (50, 90, 99):
+    print(f"  p{p:<2}                          {percentile(ten_ms, p):8.1f} ms  {percentile_interpolated(ten_ms, p):9.1f} ms")
+# Python's own statistics module uses the interpolation method when asked for method="inclusive":
+deciles = statistics.quantiles(ten_ms, n=10, method="inclusive")  # p10, p20, ... p90
+assert [round(deciles[i], 6) for i in (4, 8)] == [round(percentile_interpolated(ten_ms, p), 6) for p in (50, 90)]
 
 
 # ---- 2. A seeded random generator, identical in the Python and JavaScript versions ----------

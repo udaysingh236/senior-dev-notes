@@ -235,3 +235,41 @@ it, like cash. With DPoP the app makes a key pair, keeps the private key, and th
 the public key's fingerprint into the token. Every request then carries the token plus a fresh note
 signed with the private key for that method, URL and moment, so a thief who copied only the token
 cannot sign the note and is rejected.
+
+## Reframe (2026-12-01, standing feedback 17-19)
+
+What changed, with no facts dropped:
+
+- Part 1 now opens with a picture (a signet ring sealing a note, a lounge pass with the ring's
+  pattern printed on it) and a table mapping each part of it to DPoP, with where the picture breaks.
+- One fixed setup (5-minute token, 60-second note window, note IDs used once) and five attempts of
+  growing difficulty in one table, run against a plain token and a DPoP token side by side, with the
+  API's memory after each step. A "beginners confuse" paragraph: DPoP hides nothing.
+- Part 2 opens "How it works" with a map of all seven pieces, taught from what Part 1 showed to the
+  new idea (server nonces). A real proof from our run is decoded field by field; the API request is
+  decoded line by line against a Bearer request; "DPoP is not client authentication" named as a
+  confusion.
+- Replay: a map of the three defences (window, `jti` store, nonce) and what each misses; a state
+  table for the window (including clock skew), a state table for the `jti` store showing why entries
+  live exactly as long as the window, per-instance vs shared store side by side, and the Redis
+  `SET ... NX EX 65` command decoded.
+- Nonces: a picture (the exam word on the board) with a mapping table, "the name misleads" (one nonce
+  serves many proofs; the `jti` is what is used once), and the 20 pre-signed proofs shown under both
+  settings in one table.
+- Neighbours (mTLS, token binding, HTTP Message Signatures, DBSC) moved from "the obvious fix" to the
+  end, with a one-line way to remember each. One-sentence takeaways end Part 1 and each mechanism.
+- Examples gained section 6 (one proof decoded); timings re-measured on this machine (54 µs to sign,
+  90 µs to check). Added source: Redis SET command docs
+  https://redis.io/docs/latest/commands/set/ (living, read December 2026) for NX, EX and the nil reply.
+- Not split: 59 minutes by the site's counter, and no part stands alone.
+
+## Fresher read (2026-12-01)
+
+Read top to bottom as a final-year student. Fixed: scenario times made chronological; the `ath` in
+the decoded proof explained as the hash of the example's stand-in token; Bluesky named before its
+section; "each check is a sharper version" corrected for the new nonce check; the time-and-reuse
+bridge corrected to the last three checks; timing working shown in µs and ms.
+
+Reviewer fixes: one sample token (RFC 9449's `Kz~8…`) used in the examples and on the page, so the decoded `ath` matches the RFC; the decoded proof's key is said to be freshly generated, not the RFC's `0ZcO…` key; 65 s window, IPv6, open banking and HS256 glossed.
+
+Open items: none.
