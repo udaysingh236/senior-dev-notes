@@ -248,9 +248,10 @@ it replays the log to finish any changes the tables had not received yet. That s
 perfect for replication. A follower that replays the leader's log, line by line, ends up with the
 leader's data, and its position says exactly how far it has got.
 
-**Example.** Follower B says "I have applied up to 1999". The leader knows B is 2 lines behind its
-own 2001, and it knows what to send next: lines 2000 and 2001. If B is disconnected for a minute,
-it reconnects and says "send me everything after 1999", and nothing is skipped or doubled.
+**Example.** In scenario 2 at 20 ms, follower B says "I have applied up to 2000". The leader is at
+2003, so it knows B is 3 lines behind and what to send next: 2001, 2002 and 2003. If B is
+disconnected for a minute, it reconnects and says "send me everything after 2000", and nothing is
+skipped or doubled.
 
 **The technical version.** PostgreSQL calls it the **write-ahead log** (WAL), and a position is a
 **log sequence number** (LSN): how many bytes into the log the change sits, written like
@@ -437,9 +438,6 @@ line 40 ms later.
 In practice I'd start with whatever the database does by default (physical in PostgreSQL, rows in
 MySQL), and reach for logical replication when the copy must differ from the original: a few
 tables, a newer version during an upgrade, or a different system.
-
-To remember: statements repeat the work and can get a different answer, row changes copy the
-answer, and disk changes copy the bytes.
 
 ### Keeping up: starting a follower, and when it falls off
 
@@ -642,15 +640,23 @@ worker. Here is an illustrative sale, with a follower that can apply 250 writes 
 What to notice: the network never changed, yet for over 13 minutes (10 of the sale plus 3 and a bit
 after it) readers on that follower saw old data, and the gap kept growing for the first 10.
 
-**Paused replay.** A long query on a PostgreSQL follower can block replay. PostgreSQL keeps the old version of a row
-for a while after an update, so queries that started earlier can still read it, and a cleanup job
-removes it later. Suppose a report reads a table for 5 minutes, and meanwhile the leader's cleanup
-removes old versions that the report is still reading; the removal reaches the follower through
-the log. The follower must either pause replay until the report finishes, or cancel the
-report. It pauses for up to `max_standby_streaming_delay`, 30 seconds by default, and then cancels
-the query with "canceling statement due to conflict with recovery". In those 30 seconds the shop
-writes 100 × 30 = 3,000 changes, so a follower that serves long reports can be 3,000 changes, or 30
-seconds, behind by design.
+**Paused replay.** A long query on a PostgreSQL follower can stop replay. It takes four steps to
+see why:
+
+1. **Old row versions.** When a row is updated, PostgreSQL keeps the old version for a while, so
+   queries that started earlier can still read the row as it was.
+2. **Cleanup on the leader.** A cleanup job on the leader later removes old versions that no
+   query *on the leader* needs. The removal is a change like any other, so it goes into the log
+   and travels to the followers.
+3. **A conflict on the follower.** A report has been reading a table on the follower for 5
+   minutes and still needs some of those old versions. The next log line says "remove them".
+   PostgreSQL calls this a conflict with recovery (replay is called recovery).
+4. **Pause or cancel.** The follower cannot do both. It pauses replay for up to
+   `max_standby_streaming_delay`, 30 seconds by default, hoping the report finishes; then it
+   cancels the report with "canceling statement due to conflict with recovery" and replays on.
+
+During that 30-second pause the shop writes 100 × 30 = 3,000 changes, so a follower that serves
+long reports can be 3,000 changes, or 30 seconds, behind by design.
 
 To remember: lag is travel plus the follower's own work, so a follower next door can still be
 minutes behind.
@@ -742,18 +748,25 @@ settings. Here are the ones that matter, with their defaults (Patroni docs, as o
 |---|---|---|
 | `ttl` | 30 s | how long the leader's **lease** (below) lasts without a renewal: after this, failover starts |
 | `loop_wait` | 10 s | how often Patroni wakes up to check, and the leader renews its lease |
-| `retry_timeout` | 10 s | how long Patroni keeps retrying a failed call before giving up |
+| `retry_timeout` | 10 s | how long Patroni keeps retrying a call that failed, to the lease store or to PostgreSQL, before giving up |
 | `maximum_lag_on_failover` | 1,048,576 bytes (1 MB) | how far behind a follower may be and still be promoted |
 | `synchronous_mode` | off | when on, only a follower known to be synchronous may be promoted |
 
 **1. Is the leader dead?** The watchdog can only see that the leader has stopped answering. A dead
 machine, a machine too busy to answer, and a machine on the far side of a broken network switch
 all look the same. So Patroni gives the leader a **lease**: permission to lead that runs out unless
-the leader renews it in time. The leader renews it every `loop_wait`; if `ttl` passes without a
-renewal, the followers may take over. The three timing settings must fit together: Patroni's docs
-ask for `loop_wait` + 2 × `retry_timeout` to be at most `ttl`, and with the defaults that is
-10 + 2 × 10 = 30 s, exactly the 30 s `ttl`. So a shorter `ttl` means shrinking the other two as
-well. Run the same two events through a short and a long `ttl` (the times are rough, for
+the leader renews it in time. The lease is kept in the **lease store**, a small separate database
+whose only job is to agree on who leads: etcd, Consul or ZooKeeper (Patroni's docs call it the
+DCS, short for distributed configuration store). The leader renews its lease there every
+`loop_wait`; if `ttl` passes without a renewal, the followers may take over.
+
+The three timing settings must fit together. A healthy leader wakes up every `loop_wait` and
+renews its lease, but a call to the lease store or to PostgreSQL can fail and be retried for up to
+`retry_timeout`. The lease must not run out while a healthy leader is still sleeping or retrying,
+or a leader that was only slow would lose its lease and cause a failover nobody needed. So
+Patroni's docs ask for `loop_wait` + 2 × `retry_timeout` to be at most `ttl`: one sleep plus room
+for two full retry periods. With the defaults that is 10 + 2 × 10 = 30 s, exactly the 30 s `ttl`,
+so a shorter `ttl` means shrinking the other two as well. Run the same two events through a short and a long `ttl` (the times are rough, for
 illustration):
 
 | Event | `ttl` = 10 s | `ttl` = 30 s (default) |
@@ -792,9 +805,8 @@ different changes, so when the network heals, neither can follow the other. Some
 the two histories by hand and decide what each conflicting change should become. The fix is to
 **fence** the old leader before promoting the new one: make sure it cannot accept writes, by
 cutting its power through a management interface, removing its network access, or having it stop
-itself when it loses contact with the majority. Patroni does the last. It keeps the lease in a
-small separate database whose only job is to agree on who leads (etcd, Consul or ZooKeeper), and a
-leader that cannot renew its lease there in time demotes itself, so by the time a follower is
+itself when it loses contact with the majority. Patroni does the last: a leader that cannot renew its lease in
+the lease store in time demotes itself, so by the time a follower is
 promoted, the old leader has already stopped writing.
 
 The best-known public example is from 2018 and is kept here as history. On 21 October 2018,
@@ -820,8 +832,6 @@ lagging. Know your number before the incident: it is your **recovery point objec
 amount of recent data you accept losing, covered on the backups and disaster recovery page (coming
 soon).
 :::
-
-To remember: failover is detect, choose, fence, and skipping the fence is how you get two leaders.
 
 ### Beyond one leader: several leaders, or none
 
@@ -875,10 +885,10 @@ and a read asks **r** copies and takes the newest value it gets back. Take n = 3
 1, 2 and 3. A write reaches copy 1 (if w = 1) or copies 1 and 2 (if w = 2). Now count, for every
 group of copies a read could ask, how many miss the write:
 
-| | r = 1: the read asks {1}, {2} or {3} | r = 2: it asks {1, 2}, {1, 3} or {2, 3} |
+| | r = 1: the read asks copy 1, copy 2 or copy 3 | r = 2: it asks copies 1 and 2, 1 and 3, or 2 and 3 |
 |---|---|---|
-| w = 1: the write is on copy 1 | {2} and {3} miss: 2 of 3 | {2, 3} misses: 1 of 3 |
-| w = 2: the write is on copies 1 and 2 | {3} misses: 1 of 3 | none miss: 0 of 3 |
+| w = 1: the write is on copy 1 | copy 2 and copy 3 miss: 2 of 3 | copies 2 and 3 miss: 1 of 3 |
+| w = 2: the write is on copies 1 and 2 | copy 3 misses: 1 of 3 | none miss: 0 of 3 |
 
 What to notice: only w = 2 with r = 2 is always safe. The write touched 2 of 3 copies, so only 1
 copy can have missed it, and a read that asks 2 copies cannot land only on that one.
@@ -898,9 +908,6 @@ quorums of 2, one copy can be down and both reads and writes carry on. The price
 overlap rule only says a read *reaches* the newest write; deciding which value is newest still
 relies on timestamps, so concurrent writes are settled by last writer wins, as above. Copies that
 missed a write are repaired in the background, or when a read notices they disagree.
-
-To remember: several leaders trade conflicts for local writes; no leader trades them for never
-failing over, and w + r greater than n is what makes its reads find the latest write.
 
 ## Choosing between them
 
@@ -1089,10 +1096,9 @@ A replica copies your mistakes as faithfully as your data. Run `DELETE FROM orde
 lets you go back to before the mistake.
 :::
 
-**An abandoned replication slot fills the leader's disk.** A follower is shut down for good, and
-nobody deletes its slot. The leader keeps every log line for it, day after day, until the disk is
-full and the leader stops accepting writes. Alert on the size of retained log
-(`pg_replication_slots` shows each slot's position) and set `max_slot_wal_keep_size`.
+**An abandoned replication slot fills the leader's disk**, as "Keeping up" showed. Alert on the size
+of retained log (`pg_replication_slots` shows each slot's position), drop slots of followers you
+retire, and set `max_slot_wal_keep_size`.
 
 **Semi-synchronous quietly becomes asynchronous.** A replica slows down, the 10-second timeout
 passes once, and MySQL carries on without waiting, with only a log message and a status counter to
