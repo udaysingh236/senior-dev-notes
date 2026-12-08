@@ -109,3 +109,47 @@ by the author. All arithmetic on the page was re-checked; none was wrong. Items 
   "nonlinear" used before defined, awkward 16-bit sentence.
 
 Open list: empty.
+
+## December 2026 reframe (standing feedback 17)
+
+Rewritten 2026-12-08 to the "teach a mechanism like a tutor" rules. The running example and its
+numbers are unchanged (6 links, 4 money words, unknown sender; weights 0.5, 0.8, −3; bias −4;
+score 2.2; 90% spam; rules 75%; one neuron 81%/84%; 8 hidden neurons 25 of 25).
+
+Added: a picture with a mapping table for the whole idea (mixing desk), gradient descent (foggy
+hill), ReLU (one-way door), log loss (weather forecaster), backpropagation (factory line), the
+training loop and overfitting (exam practice book), and GPUs (chef and helpers); one-neuron
+scenarios getting harder (spam, friend, a 0.5 coin toss, the hacked account that motivates layers);
+gradient-descent scenarios with a state table; same-input-two-settings tables for the learning
+rate; an activation-function map and a remedies map before the detail; a line-by-line decode of a
+PyTorch training script; "one thing beginners confuse" notes (neuron vs brain cell, chance vs
+decision, loss vs accuracy, backprop vs gradient descent, epoch vs step, parameters vs
+hyperparameters, validation vs test, BCEWithLogitsLoss takes a score).
+
+New numbers, all computed or run 2026-12-08:
+
+- Neuron [0.5, 0.8, −3], bias −4: [0, 5, 0] → score 0 → 0.50; hacked account [6, 4, 1] → −0.8 → 0.31.
+- Untrained neuron (0.2, 0.2, 0, −3), squared error, lr 0.1, updating links and money weights only:
+  step 0 0.200/0.200 score −1.00 guess 0.27 loss 0.53; step 1 0.373/0.315, 0.50, 0.62, 0.14;
+  step 2 0.479/0.386, 1.42, 0.81, 0.038; step 3 0.516/0.411, 1.74, 0.85, 0.022.
+  lr 0.01 after 3 steps: links 0.253, guess 0.37, loss 0.40.
+- `learning_rates.py` / `learning-rates.mjs` (one neuron, 75 emails, full batch): lr 0.005 ends at
+  0.470; lr 0.05 at 0.372; lr 1.0 jumps to 4.637 at epoch 3 and ends at 0.942.
+- `pytorch_network.py` (PyTorch 2.15.0+cpu, seed 0, SGD lr 0.2, batch 5, 1,000 epochs): 41
+  parameters; 95% training, 96% validation (24 of 25).
+
+New source:
+
+- PyTorch docs, BCEWithLogitsLoss (read December 2026): combines a sigmoid layer and BCELoss in one
+  class, more numerically stable than the two separately.
+  https://docs.pytorch.org/docs/stable/generated/torch.nn.BCEWithLogitsLoss.html
+- tanh as an activation from −1 to 1, sigmoid and ReLU side by side: D2L ch. 5.1 (already listed).
+
+Fresher read, 2026-12-08, by the author top to bottom. Fixed: double bolding of terms in the first
+mapping table; sigmoid working missing for −0.8 and −1.0; "fire" for a neuron; accuracy defined per
+email and per set; "all three learning rates" when the Part 1 and Part 2 rates differ; mixed
+station/machine wording in the factory picture; `xb`/`yb` undefined in the PyTorch decode; "SGD"
+explained; "standard library only" no longer true for the PyTorch example; hacked-account link to
+the rules' 16 mistakes made precise.
+
+Open list: empty.
