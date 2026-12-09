@@ -63,7 +63,7 @@ if __name__ == "__main__":
     merges = train(CORPUS, num_merges=5)
     # Vocabulary = 256 single bytes + one new entry per merge.
     print(f"vocabulary size: 256 + {len(merges)} = {256 + len(merges)}")
-    for word in ["reading", "bread", "ready", "thread", "पढ़ना"]:
+    for word in ["read", "reading", "red", "bread", "ready", "thread", "पढ़ना"]:
         pieces = encode(word, merges)
         shown = [show(p) for p in pieces]
         print(f"{word!r}: {len(word.encode('utf-8'))} bytes -> {len(pieces)} tokens {shown}")

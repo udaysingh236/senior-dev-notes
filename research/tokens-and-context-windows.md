@@ -95,6 +95,23 @@ Derived: Llama 3 8B memory per token for the model's notes (keys and values): 32
 - "If it fits, the model uses it all equally well." Lost in the middle, context rot.
 - "Characters ÷ 4" works for English only; non-Latin scripts cost more.
 - "Can't count letters in strawberry because it's dumb": it sees `str`+`aw`+`berry`, not letters.
+- "A token is the API key / login token." Different meaning: here a token is a piece of text.
+- "A word in the training text gets its own token." Only if its pairs win merges: in the toy
+  corpus "red" appears 3 times and still encodes as `re` + `d`.
+- "Encoding picks the longest matching piece." That is WordPiece; BPE replays merges in order.
+- "A byte is a character." Only in English; a Devanagari letter is 3 bytes in UTF-8.
+- "Summarising gives the model a longer memory." It gives it a shorter, lossy copy.
+- "The KV cache is the context window." The cache is the per-token working notes whose size makes
+  the window limit necessary.
+
+## Tokenizer algorithms (neighbours of BPE)
+
+Hugging Face LLM course, chapter 6.4 (2021–25), https://huggingface.co/learn/llm-course/chapter6/4:
+BPE (GPT-2 and others) starts small and merges the most frequent pair; WordPiece (BERT) starts small
+and merges by a score that compares the pair's frequency with its parts' frequencies, and encodes
+by longest match from the start of the word; Unigram (T5 and others) starts from a large vocabulary
+and removes the tokens whose removal hurts the corpus loss least, and encodes by the most likely
+split.
 
 ## How explainers structure it (and what they leave out)
 
@@ -126,6 +143,7 @@ Derived: Llama 3 8B memory per token for the model's notes (keys and values): 32
 16. Land & Bartolo — Fishing for Magikarp (EMNLP 2024)
 17. Hugging Face LLM course — Byte-Pair Encoding tokenization (2021+)
 18. Karpathy — Let's build the GPT Tokenizer, and minbpe (2024)
+19. Hugging Face LLM course — Normalization and pre-tokenization, chapter 6.4 (2021+)
 
 ## Fresher read
 
@@ -141,3 +159,18 @@ sizes, Claude window, 12345678, "remembers nothing"), and "Part 1/Part 2" refere
 headings.
 
 All fixed in the page. Second read by the publishing session: list empty.
+
+Reframe (2026-12-01, standing feedback 17): printing-shop picture with a mapping table opens Part 1;
+the context-window setup runs as a scenario table (normal, edge, over the edge); a map of all ways
+to cut text opens Part 2; BPE taught with a picture, mapping table, a training state table and an
+encoding table from familiar to unseen words, then WordPiece and Unigram as neighbours with one-line
+reminders; same-input-two-settings tables for the two OpenAI tokenizers, the API at the window edge
+and drop-oldest vs summarise; the Messages API token fields decoded; a desk picture for the KV
+cache; "one thing beginners often confuse" paragraphs and a sentence to remember per mechanism.
+
+Fresher read of the reframed page (2026-12-01), items found and fixed: "question number k"
+algebra in Part 1; "bytes" used in the Part 2 map before being explained; the average used without
+a refresher in the bill sum (replaced by counting pairs); 6,300 used without saying where it comes
+from; the messages example (16 exchanges) not matching the 6,700 input tokens; the fit_history
+check repeating the drop-vs-summarise table; the stop-reason warning said twice; "agent" defined
+twice; "compression" and "1M" unexplained in real systems. List now empty.
