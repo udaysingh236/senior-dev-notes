@@ -36,7 +36,7 @@ function-calling-and-tools → eval-driven-development
 | 2 | Slow start, connection reuse and head-of-line blocking | how-the-web-works-connections | new | published (2026-12-01) |
 | 3 | Back-of-the-envelope estimation | back-of-the-envelope-estimation | new | published (2026-12-01) |
 | 4 | Latency vs throughput | latency-vs-throughput | 89, 90 | published (2026-12-01) |
-| 5 | Percentiles, P99 and tail latency | percentiles-and-tail-latency | 91, 92 | published (2026-11-23) |
+| 5 | Percentiles, P99 and tail latency | percentiles-and-tail-latency | 91, 92 | published (2026-12-01) |
 | 6 | Monolith vs microservices | monolith-vs-microservices | new | planned |
 
 ## 2. Networking & APIs — `networking`
@@ -69,10 +69,11 @@ function-calling-and-tools → eval-driven-development
 | 2 | Load balancing | load-balancing | 8 | published (2026-12-01) |
 | 3 | Load balancer filters: subsets, zones and ejection | load-balancing-filters | new | published (2026-12-01) |
 | 4 | API gateways | api-gateways | 9 | planned |
-| 5 | Reverse proxy vs load balancer vs API gateway | proxy-lb-gateway | new | published (2026-10-22) |
-| 6 | CDNs and edge caching | cdn-and-edge-caching | 84, 85 | planned |
-| 7 | Service discovery | service-discovery | 64 | planned |
-| 8 | Consistent hashing | consistent-hashing | new | planned |
+| 5 | Reverse proxy vs load balancer vs API gateway | proxy-lb-gateway | new | published (2026-12-01) |
+| 6 | Layer 4 vs layer 7 load balancing | proxy-lb-gateway-layers | new | published (2026-12-01) |
+| 7 | CDNs and edge caching | cdn-and-edge-caching | 84, 85 | planned |
+| 8 | Service discovery | service-discovery | 64 | planned |
+| 9 | Consistent hashing | consistent-hashing | new | planned |
 
 ## 4. Databases — `databases`
 
@@ -169,7 +170,7 @@ function-calling-and-tools → eval-driven-development
 | 3 | Sessions vs tokens | sessions-vs-tokens | new | planned |
 | 4 | OAuth 2.0 and OpenID Connect | oauth-and-oidc | 46 | planned |
 | 5 | JWTs and key rotation | jwt-and-key-rotation | 47 | planned |
-| 6 | DPoP: sender-constrained tokens | dpop | new | published (2026-10-28) |
+| 6 | DPoP: sender-constrained tokens | dpop | new | published (2026-12-01) |
 | 7 | Passkeys and WebAuthn | passkeys | new | planned |
 | 8 | IAM and least privilege | iam-and-least-privilege | 48 | planned |
 | 9 | Secrets management | secrets-management | 19 | planned |
@@ -231,8 +232,8 @@ Small concepts are taught inside the page they belong to, as building blocks or 
 
 | # | Topic | Slug | Post # | Status |
 |---|---|---|---|---|
-| 1 | Neural networks for engineers | neural-networks-basics | reel | published (2026-11-12) |
-| 2 | Tokens, tokenization and context windows | tokens-and-context-windows | reel | published (2026-11-12) |
+| 1 | Neural networks for engineers | neural-networks-basics | reel | published (2026-12-01) |
+| 2 | Tokens, tokenization and context windows | tokens-and-context-windows | reel | published (2026-12-01) |
 | 3 | How an LLM writes: one token at a time | how-llms-generate-text | new | outline (2026-11-10) |
 | 4 | Embeddings: meaning as numbers | embeddings | reel | outline (2026-11-10) |
 | 5 | Transformers and self-attention | transformers-and-attention | reel | outline (2026-11-10) |
@@ -389,8 +390,9 @@ Each case study ties many concepts together and links back to their pages.
 | 6 | Design a payment system | payment-system | new | planned |
 | 7 | Design a distributed cache | distributed-cache | new | planned |
 | 8 | Design a web crawler | web-crawler | new | planned |
-| 9 | How IRCTC Tatkal booking works | irctc-tatkal-booking | new | published (2026-10-22) |
-| 10 | How Google Authenticator works (TOTP) | google-authenticator | new | published (2026-11-06) |
+| 9 | How IRCTC Tatkal booking works | irctc-tatkal-booking | new | published (2026-12-01) |
+| 10 | Four ways to lock a berth | irctc-tatkal-booking-locking | new | published (2026-12-01) |
+| 11 | How Google Authenticator works (TOTP) | google-authenticator | new | published (2026-12-01) |
 
 ## Inbox
 

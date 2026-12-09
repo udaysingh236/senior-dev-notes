@@ -1,0 +1,809 @@
+---
+title: Four Ways to Lock a Berth
+description: Four correct ways to write a train booking transaction so that no berth is sold twice when twelve people book in the same millisecond, locking the coach, a conditional update, SKIP LOCKED and one writer per train, each run on the same requests to show who waits, who retries and who is wrongly told "sold out".
+tagline: Four ways to stop two people getting the same berth, each run on the same twelve requests, so you can see who waits, who retries and who loses out.
+difficulty: intermediate
+track: case-studies
+prerequisites: [irctc-tatkal-booking, acid-and-isolation-levels, optimistic-vs-pessimistic-locking]
+next: [race-conditions, deadlocks, acid-and-isolation-levels, optimistic-vs-pessimistic-locking]
+lastReviewed: 2026-12-01
+sidebar:
+  order: 9.5
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Figure from '../../../components/Figure.astro';
+import NextTopics from '../../../components/NextTopics.astro';
+import TwoTransactions from '../../../components/diagrams/irctc-tatkal-booking/TwoTransactions.astro';
+import LockRaceSim from '../../../components/sims/irctc-tatkal-booking/LockRaceSim.astro';
+
+## The question
+
+Twelve people press "Book" in the same millisecond, all for the same journey, and the coach has
+eight free berths. Four different ways of writing the booking code all make sure no berth is sold
+twice. Yet with one of them the last person waits more than 100 ms while the others answer everyone in
+about 20 ms, with another the servers try again eleven times, with a third someone can be told "sold out" while a
+berth is about to come free, and the fourth needs no locks at all. What is each one doing?
+
+The short answer: every correct way makes "is this berth free?" and "take it" happen as one step
+for each berth. They differ in what a second request does when it arrives while the first is still
+deciding: it **waits** in line, it **tries again** after losing, it **skips** to a berth nobody is
+touching, or it **never meets** the first request at all, because one worker handles the train's
+bookings one after another.
+
+This page builds on [How IRCTC Tatkal Booking Works](/case-studies/irctc-tatkal-booking/). Read its
+Part 1 first; the next section repeats only the three facts this page needs.
+
+## The idea in plain words
+
+Three facts from the main page, in one line each. A berth is stored as one database row with a
+**bitmask**: one bit per segment of the route, 1 for sold. A journey fits a berth when none of its
+segments is sold, which the database checks with `mask & need = 0`. And a **row lock** makes any
+second transaction that wants to change a row wait until the first one commits.
+
+**The running example.** Coach B2 has 8 Tatkal berths that are free from Agra Cantt to Bhopal.
+At 10:00:00, 12 requests for that journey arrive within 4 ms of each other. Each booking does about
+15 ms of other work inside its transaction: working out the fare, checking the passengers' details,
+inserting their rows. The right outcome is always the same: 8 tickets, 4 people told "sold out", and
+no berth sold twice. The four ways reach it differently.
+
+**The picture.** Go back to the reservation office with a paper chart, one line per berth. Twelve
+clerks each have a customer, and all twelve want a line for AGC→BPL. Here are the ways the office
+could run, including the one that goes wrong:
+
+| The office rule | What happens | In the database |
+|---|---|---|
+| Each clerk looks at the chart, walks back to the desk to fill in forms, then returns and pencils in the line they saw was free | Twelve clerks saw line 1 empty, so twelve customers get line 1 | **Read, work, write**: the wrong way |
+| The chart is kept in a room with one key; clerks queue for the key | Never wrong; clerks wait in a line | 1. **Lock the coach**: `SELECT ... FOR UPDATE` |
+| Clerks fill in forms first, then pencil a line only if it is still empty; if not, they pick another | Never wrong; losers go back and pick again | 2. **Conditional update**: `UPDATE ... WHERE mask & need = 0` |
+| Each clerk keeps a hand on the line they are working on; others skip lines under a hand | Never wrong; nobody waits; some are told "full" too early | 3. **`SKIP LOCKED`** |
+| Only one clerk works on this train; customers take a token and are served in order | Never wrong; no rule about hands or keys is needed | 4. **One writer per train-date** |
+
+The picture stops working in one place: real requests take microseconds to milliseconds, not
+minutes, so the "line" of waiting clerks in way 1 is a line of requests a few milliseconds long.
+That is still too long at 10 AM, as the numbers below show.
+
+Here is what each way costs on the running example, in plain words:
+
+1. **Lock the coach.** One booking at a time. The 8th booking finishes after 8 × 15 ms = 120 ms, and
+   the last four requests wait that long only to hear "sold out".
+2. **Conditional update.** All twelve do their work at the same time and finish in about 15 to
+   20 ms. But they all picked the same berth, so all but the first lose once and pick again: 11
+   retries.
+3. **`SKIP LOCKED`.** The first 8 requests each grab a different berth at once; the other 4 are told
+   "sold out" at once, even if one of the 8 later fails and gives its berth back.
+4. **One writer.** The booking servers do the 15 ms of work for all twelve at the same time, before
+   the requests join the writer's queue at 15 to 19 ms. The writer then decides them one after
+   another in a few microseconds and saves them to disk together, which adds at most 2 ms, so all
+   twelve get an answer by about 21 ms, with no waiting on locks and no retries.
+
+One thing beginners often confuse: **"lock" in this page always means something the database (or
+one writer) does for milliseconds while deciding.** It is never the 15-minute hold that keeps a
+berth for a passenger while they pay. That hold is ordinary data, explained on the main page.
+
+## The building blocks
+
+### Pessimistic and optimistic, two bets
+
+**What it is.** Every way of stopping a lost update is a bet about how often two requests collide.
+**Pessimistic** locking bets a collision is likely, so it locks first and reads after. **Optimistic**
+locking bets a collision is rare, so it reads without locking and checks at the moment of writing
+that nothing it relied on has changed.
+
+**Why it exists.** Locking first means waiting even when nobody else was coming. Checking at the end
+means doing the work twice when someone was. Which costs less depends on how often collisions
+happen, so there are two bets.
+
+**Example.** On an ordinary afternoon, two people want berth 23 for the same journey in the same
+millisecond perhaps once a day: optimistic wins, nobody ever waits. At 10:00:00, all twelve requests
+in our example want the same berth: pessimistic makes eleven of them wait, and optimistic makes
+eleven of them redo part of their work. Both are correct; they are different bills.
+
+**The technical version.** The classic optimistic check is a **version column**, a number that goes
+up by one on every change to the row:
+`UPDATE berth SET mask = ..., version = 8 WHERE id = 23 AND version = 7` changes one row if the berth
+is still at version 7, and zero rows if someone else committed version 8 in between. Zero rows means
+"you lost; read again and retry".
+
+Here are both bets, and no locking at all, on two transactions T1 and T2 that want berth 23:
+
+<Figure caption="The same two transactions, three ways. Without locking, both read 'free' and both commit: a lost update. Pessimistic: the second waits for the lock and then sees the berth sold. Optimistic: both read, both try a conditional write, and the second learns from '0 rows' that it lost.">
+  <TwoTransactions />
+</Figure>
+
+What you saw: in the top panel nothing stopped T2; in the middle one T2 waited; in the bottom
+one T2 did not wait but had to start again.
+
+### An isolation level
+
+**What it is.** An **isolation level** is a database setting that decides how much one transaction
+sees of other transactions' changes while it runs.
+
+**Why it exists.** Seeing less of other people's changes is safer, but it makes transactions wait
+or fail more often. Databases let you choose the balance.
+
+**Example.** Ravi's transaction reads berth 23 at 10:00:00.301 and writes it at .315. Meera's
+transaction commits a change to berth 23 at .310, in between. At **read committed**, each statement
+sees the data committed at the moment that statement started, so Ravi's write at .315 could see
+Meera's change, but his read at .301 did not. At **repeatable read**, Ravi's whole transaction keeps
+seeing berth 23 as it was at his first read, at .301.
+
+**The technical version.** PostgreSQL's default is read committed; MySQL's default is
+repeatable read. For the naive read, work, write code, both defaults let the lost update through,
+because the write never checks again. The four correct ways do not depend on raising the level;
+the conditional update below works at read committed, and why it works there is the interesting
+part.
+
+### A thread and a queue
+
+**What it is.** A **thread** is one sequence of instructions running inside a program. A **queue**
+is a line of waiting work, served in arrival order.
+
+**Why it exists.** A server runs many threads at once so it can serve many requests together. Locks
+exist only because several threads might change the same row at the same time. A queue in front of
+one thread is the other way to keep order: requests wait their turn before anyone reads the row.
+
+**Example.** Twelve requests for train 12627 arrive. Twelve threads could each handle one, and then
+they need locks. Or all twelve could join a queue in front of one thread, which handles request 1,
+then request 2, and so on.
+
+**The technical version.** Way 4 is built on this: one thread per train-date, fed by a queue.
+
+:::tip[If you stop here]
+- Every correct booking makes "is it free?" and "take it" one step per berth; they differ in what a
+  second request does while the first is deciding.
+- **Lock the coach**: the second request waits. Simple and safe, slow when many want one coach.
+- **Conditional update**: nobody waits; the loser gets "0 rows changed" and picks another berth.
+- **`SKIP LOCKED`**: nobody waits or retries; requests skip berths someone else is deciding on, and
+  may be told "sold out" too early.
+- **One writer per train-date**: one thread decides the train's bookings in order, so there is
+  nothing to lock.
+:::
+
+## Going deeper
+
+The conditional update is a read, then an `UPDATE` at read committed, the same isolation level at
+which read, work, write loses updates. Why is one safe and the other not? Switch the same code to
+repeatable read and it starts throwing errors instead of returning zero rows; is the data wrong now?
+And the way that removes all waiting turns out to waste the most berths. To answer these, we run
+every way on the same twelve requests and look at the state after each step.
+
+Each way is built from the previous one's weakness: the coach lock fixes the naive code but makes a
+line; the conditional update removes the line but adds retries; `SKIP LOCKED` removes the retries
+but chooses berths badly; the single writer removes locks altogether, and you pay by building more
+yourself. Then `SERIALIZABLE`, the database's own answer, is compared with all four.
+
+## The obvious fix, and why it breaks: read, work, write
+
+The first booking code almost everyone writes reads a free berth, does the slow work, then writes:
+
+```sql
+-- 1. read
+SELECT berth_no FROM berth
+WHERE train_date = $1 AND coach = 'B2' AND quota = 'TQ' AND mask & $need = 0
+ORDER BY berth_no LIMIT 1;
+-- 2. 15 ms of work: fare, passenger details
+-- 3. write
+UPDATE berth SET mask = mask | $need WHERE train_date = $1 AND coach = 'B2' AND berth_no = $2;
+INSERT INTO booking (...) VALUES (...);
+```
+
+Run the twelve requests through it. All twelve arrive within 4 ms, and each read happens before
+any write, because every write comes after 15 ms of work:
+
+| Time (ms after 10:00:00) | What happens | Berth 1 |
+|---|---|---|
+| 0 to 4 | Requests 1 to 12 each read: "berth 1 fits" | free |
+| 15 | Request 1 writes berth 1 and commits | sold, 1 passenger |
+| 15.3 to 19 | Requests 2 to 12 each write berth 1 and commit | sold, 12 passengers |
+
+Nothing failed. The second `OR` sets bits that are already 1, which is not an error, and the 11
+extra passenger rows insert happily. Berths 2 to 8 are still empty.
+
+One thing beginners often confuse: **wrapping this code in a transaction does not fix it.** The
+transaction makes each booking all-or-nothing; it does not make the twelve bookings take turns.
+The read in step 1 takes no lock, and in PostgreSQL and MySQL a plain read never waits for a
+writer.
+
+One sentence to remember: **if the check and the take are two steps, everyone checks before anyone
+takes.**
+
+## How it works, one way at a time
+
+### 1. Lock the coach
+
+The most familiar fix: if the problem is that twelve requests read at once, make them read one at a
+time.
+
+**The picture.** The coach's chart is in a room with one key. A clerk takes the key, looks at the
+chart, fills in the forms, pencils the line, and hands the key back. The next clerk was waiting at
+the door.
+
+| In the picture | In the database |
+|---|---|
+| Taking the key | `SELECT ... FOR UPDATE` locks every row the query reads |
+| Clerks at the door | Transactions blocked, waiting for the lock |
+| Handing the key back | `COMMIT` releases the locks |
+
+**What the code runs.** The same three steps as before, with two words added to the read:
+
+```sql
+SELECT berth_no, mask FROM berth
+WHERE train_date = $1 AND coach = 'B2' AND quota = 'TQ'
+ORDER BY berth_no
+FOR UPDATE;               -- locks all of B2's Tatkal rows until COMMIT
+```
+
+**Scenario 1, one request.** It takes the lock, works 15 ms, writes berth 1, commits at 15 ms.
+Nothing waited. The lock cost nothing.
+
+**Scenario 2, two requests 1 ms apart.** Request 2 asks for the lock at 1 ms and waits. Request 1
+commits at 15 ms. Request 2 now reads, sees berth 1 sold, works 15 ms, takes berth 2, and commits at
+15 + 15 = 30 ms. Correct, and request 2 took twice as long.
+
+**Scenario 3, the running example.** Each request holds the key for 15 ms:
+
+| Request | Gets the lock at | Result | Answer at |
+|---|---|---|---|
+| 1 | 0 ms | berth 1 | 15 ms |
+| 2 | 15 ms | berth 2 | 30 ms |
+| 3 to 7 | 30, 45, 60, 75, 90 ms | berths 3 to 7 | 45 to 105 ms |
+| 8 | 105 ms | berth 8 | 8 × 15 = 120 ms |
+| 9 to 12 | 120 ms, one after another | no berth fits: sold out | about 120 ms |
+
+What to notice: nobody was double-booked, but the answer times grow by 15 ms per request ahead of
+you. The last four waited 120 ms to be told "sold out".
+
+**Scenario 4, going over the edge.** At Tatkal time, requests for one coach keep arriving. If a new
+one arrives every 10 ms and each holds the key for 15 ms, the line grows by one every
+30 ms: in 30 ms, 3 arrive and only 2 are served (30 ÷ 10 = 3 arrivals, 30 ÷ 15 = 2 served). After a
+second, that is 1,000 ÷ 30 = about 33 requests waiting, and the newest waits 33 × 15 ms = about half
+a second.
+
+One thing beginners often confuse: **`FOR UPDATE` does not lock the one berth you will book. It
+locks every row the query reads**, which here is the whole coach, for a decision that touches one
+row.
+
+One sentence to remember: **locking the coach is always correct and turns the coach into a
+single-file line.**
+
+### 2. The conditional update
+
+The line exists because every request holds the lock during its slow work. The next question: can
+the slow work happen outside the lock?
+
+**The picture.** Clerks fill in the forms at their desks, all at once. Then each walks to the chart
+and pencils in the line **only if it is still empty**. If it is not, the clerk picks another empty
+line on the spot and pencils that one.
+
+| In the picture | In the database |
+|---|---|
+| Forms at the desk, all at once | The 15 ms of work, done before any lock is taken |
+| "Pencil it only if still empty" | One `UPDATE` with the check in its `WHERE` clause |
+| Finding the line already marked | The `UPDATE` reports 0 rows changed |
+| Picking another line | Choosing the next fitting berth and sending the `UPDATE` again: a **retry** |
+
+**What the code runs.** Read and work as before, without a lock. Then one statement does the check
+and the take:
+
+```sql
+UPDATE berth SET mask = mask | $need
+WHERE train_date = $1 AND coach = $2 AND berth_no = $3
+  AND mask & $need = 0;          -- 1 row: it is yours. 0 rows: someone beat you; pick again.
+```
+
+**Scenario 1, two requests, same berth.** This is Ravi and Meera from the main page. Both read
+berth 23 as free, both work, both send the `UPDATE`. Ravi's runs first and changes 1 row. Meera's
+waits about a millisecond for Ravi's row lock, then finds the segments sold: 0 rows. She picks
+berth 31 and gets 1 row.
+
+**Scenario 2, the running example.** All twelve read at 0 to 4 ms and all choose berth 1, the first
+that fits. All finish their work at 15 to 19 ms, in arrival order. Each loser re-reads, picks the
+first free berth, and sends one more `UPDATE`, which costs about 1 ms:
+
+| Request | First `UPDATE` on berth 1 | Retries | Result |
+|---|---|---|---|
+| 1 | 1 row | 0 | berth 1 |
+| 2 | 0 rows | 1 | berth 2 |
+| 3 to 8 | 0 rows | 1 each | berths 3 to 8 |
+| 9 to 12 | 0 rows | 1 each, and the re-read finds no berth | sold out |
+
+That is 11 retries in all (requests 2 to 12, one each), and every answer arrives by about 20 ms,
+against 120 ms for the coach lock.
+
+**Same journey, two checks.** Why check `mask & $need = 0` rather than a version column? Take
+berth 23 again. Ravi reads it at version 7 for AGC→BPL. Before he writes, someone else books
+MTJ→AGC on the same berth, a segment Ravi does not use, and the berth goes to version 8.
+
+| Check in the `UPDATE` | What it asks | Ravi's result |
+|---|---|---|
+| `AND version = 7` | Has anything on this berth changed? | 0 rows: a needless retry |
+| `AND mask & $need = 0` | Is any of *my* segments sold now? | 1 row: booked |
+
+What to notice: the mask condition fails only when one of Ravi's own segments was taken, so
+bookings of other segments on the same berth never cause a retry.
+
+**Why is it safe at read committed?** This answers the first question from "Going deeper". The read
+at the start sees old data, but the decision is not made from that read. It is made by the `UPDATE`,
+and the `UPDATE` sees the latest row. In PostgreSQL, when an `UPDATE` finds that another transaction
+has changed its row, or is in the middle of changing it, it waits for that transaction to finish,
+then re-checks the `WHERE` clause against the new version of the row before updating. In MySQL, an
+`UPDATE` always reads the latest committed version of the row and locks it. Either way, Meera's
+`UPDATE` sees Ravi's bits, the condition is false, and it changes zero rows.
+
+**Same code, two isolation levels.** At PostgreSQL's repeatable read, the same race ends
+differently:
+
+| | Read committed | Repeatable read |
+|---|---|---|
+| Meera's `UPDATE` finds Ravi changed the row | Re-checks the `WHERE` on the new row | Refuses to update a row changed after her transaction started |
+| What Meera's code sees | 0 rows changed | An error: a **serialization failure** |
+| What the code must do | Pick another berth | Roll back and run the whole transaction again |
+
+SQL databases report errors as a five-character code called a SQLSTATE; a serialization failure is
+`40001`. The data is safe in both columns; only the way you hear about losing differs.
+
+One thing beginners often confuse: **the conditional update does take a lock**, the ordinary row
+lock every `UPDATE` takes. It holds it only from the `UPDATE` to `COMMIT`, which is microseconds if
+nothing slow happens in between, instead of for the whole 15 ms of work.
+
+One sentence to remember: **do the slow work first, then let one `UPDATE` check and take; losing
+costs one more statement, not a wait.**
+
+### 3. `SKIP LOCKED`
+
+The conditional update makes everyone pick the same berth and then sorts it out by retrying. The
+next question: could each request pick a *different* berth in the first place?
+
+**The picture.** Each clerk puts a hand on the line they are working on. A clerk who comes to the
+chart skips every line under someone's hand and takes the first free one that nobody is touching.
+
+| In the picture | In the database |
+|---|---|
+| A hand on a line | A row lock taken by `FOR UPDATE` on one row |
+| Skipping lines under a hand | `SKIP LOCKED`: leave out locked rows instead of waiting for them |
+| Lifting the hand after pencilling | `COMMIT` |
+
+**Decoding the query.** It is one `SELECT`, line by line:
+
+```sql
+SELECT coach, berth_no FROM berth
+WHERE train_date = $1 AND quota = 'TQ' AND mask & $need = 0
+ORDER BY coach, berth_no
+LIMIT 1
+FOR UPDATE SKIP LOCKED;
+```
+
+| Line | What it does |
+|---|---|
+| `WHERE ... mask & $need = 0` | Only berths that fit this journey. This, not `SKIP LOCKED`, is what skips sold berths |
+| `ORDER BY coach, berth_no` | Among those, the lowest-numbered first |
+| `LIMIT 1` | Only one berth |
+| `FOR UPDATE` | Lock that berth's row until `COMMIT` |
+| `SKIP LOCKED` | If a row is locked by someone else, leave it out and look at the next one, instead of waiting |
+
+Then the request does its 15 ms of work and writes the berth it locked, knowing nobody else can
+have it.
+
+**Scenario 1, the running example.** Requests 1 to 8 arrive at 0 to 4 ms. Request 1 locks berth 1;
+request 2 skips berth 1 and locks berth 2; and so on. Request 9 finds all 8 berths locked: the query
+returns no row, so it is told "sold out" at about 4 ms. So are 10, 11 and 12. Requests 1 to 8 commit
+at 15 to 19 ms. No waits, no retries.
+
+**Scenario 2, going over the edge.** The same, but request 5's server crashes at 10 ms, so its
+transaction rolls back and berth 5 is free again:
+
+| Time | Event | Berth 5 | Request 9 |
+|---|---|---|---|
+| 2 ms | Request 5 locks berth 5 | locked by 5 | |
+| 4 ms | Request 9 skips all 8 locked berths | locked by 5 | told "sold out" |
+| 10 ms | Request 5 rolls back | free | already gone |
+
+What to notice: request 9 was turned away by a berth that was about to come free. With the coach
+lock or the conditional update, request 9 would have waited or retried and got berth 5.
+
+**Scenario 3, which berth you get.** `SKIP LOCKED` gives each request the first berth nobody is
+holding, not the berth that fits the journey best. On the main page,
+[choosing which berth](/case-studies/irctc-tatkal-booking/#choosing-which-berth) shows why this
+matters: spreading short journeys over whichever berth is free leaves fewer berths free for the
+whole route, measured there over 500 runs.
+
+One thing beginners often confuse: **`SKIP LOCKED` does not skip sold berths; the `WHERE` clause
+does that.** It skips berths that another transaction is deciding on *right now*. This is why job
+queues use it to hand out work: each worker should take a different job, and any job will do. For
+berths, "any berth will do" is exactly what is not true.
+
+One sentence to remember: **`SKIP LOCKED` hands each request a different berth with no waiting, and
+pays with early "sold out" answers and badly chosen berths.**
+
+### 4. One writer per train-date
+
+All three ways so far manage collisions between threads. The last question: what if there were only
+one thread, so nothing could collide?
+
+**The picture.** Only one clerk works on train 12627 for 24 October. Customers take a numbered
+token and wait. The clerk serves token 1 completely, then token 2. No key, no hands on lines: the
+clerk is the only person who ever touches that chart.
+
+| In the picture | In the system |
+|---|---|
+| The one clerk for this train | One thread that owns this train-date's masks, in memory |
+| The token line | A queue of requests for this train-date |
+| The clerk's notebook of every sale, kept in a safe | A **log** of decisions on disk |
+| A second clerk who copies the notebook and can take over | A standby server replaying the same log |
+
+**What it runs.** The slow work (fare, passenger details) does not happen inside the writer: the
+booking servers do it first, in parallel, and only then put the request in the queue. For each
+request in the queue, the writer scans the masks for the best-fitting berth (**best-fit**, from the
+main page: the berth where the journey leaves the fewest free segments around it), sets the bits,
+adds the decision to the log, and once the log is safe on disk, replies. No locks, because no
+other thread can read or write these masks.
+
+**Scenario 1, how fast is deciding?** Deciding one booking is a scan of a few hundred integers,
+about 1 to 2 µs (a microsecond, µs, is a millionth of a second). The 12 requests in the running
+example reach the queue at 15 to 19 ms, after their work, and are all decided in 12 × 2 µs =
+24 µs. A second has 1,000,000 µs, so even at 2 µs one thread
+could decide 1,000,000 ÷ 2 = 500,000 bookings a second, while the whole train has about 1,300 berths.
+
+**Scenario 2, the disk.** Memory is lost in a crash, so the thread must not reply "booked" until
+the decision is on disk. That needs one more idea.
+
+**What fsync is.** Writing to a file only puts the bytes in the operating system's memory; they
+reach the disk later. A program asks the operating system for things through a **system call**, and
+the system call **`fsync`** forces a file's bytes onto the disk and waits until the disk confirms.
+It exists because "written" and "safe after a power cut" are not the same thing. Say one fsync takes
+0.5 ms (an illustrative figure; it depends on the disk). With one fsync per booking, a second of
+1,000 ms allows at most 1,000 ÷ 0.5 = 2,000 bookings. That is 500,000 ÷ 2,000 = 250 times fewer
+than the deciding alone allows. The disk, not the deciding, sets the speed.
+
+**Scenario 3, group commit.** The fix is **group commit**: collect every decision made in the last
+2 ms, write them together, call fsync once, then reply to all of them.
+
+| | One fsync per booking | Group commit, 2 ms window |
+|---|---|---|
+| The 12 requests | 12 fsyncs: 12 × 0.5 = 6 ms of disk time | 1 fsync: 0.5 ms |
+| 500 requests in 2 ms | 500 fsyncs: 500 × 0.5 = 250 ms | 1 fsync: 0.5 ms |
+| Extra wait for each request | none | at most 2 ms |
+
+What to notice: the cost of the disk is shared by everyone in the window, and each request pays at
+most 2 ms for it. Databases do the same thing inside: PostgreSQL's `commit_delay` setting makes it
+wait briefly so that several commits share one flush.
+
+**Scenario 4, the server dies.** A standby server reads the same log as it is written and replays
+it, so it holds the same masks. If the main server dies at 10:00:02, the standby takes over from
+the last decision in the log. A request that was in the queue but never answered is retried by the
+booking server with the same request ID, so it is not booked twice.
+
+This idea is old and well known: the LMAX trading exchange described one business-logic thread
+processing an ordered input log in 2011 (kept here as history).
+
+One thing beginners often confuse: **one writer does not mean one server for the whole railway.**
+It is one thread per train-date. Thousands of train-dates run on many threads on many servers at
+once; only bookings for the same train on the same date take turns.
+
+One sentence to remember: **one thread per train-date has nothing to lock; you pay by building the
+log, the standby and the routing yourself.**
+
+### The neighbour: `SERIALIZABLE`
+
+Now that the four ways are clear, the database's own option can be compared with them.
+
+**What it is.** **Serializable** is the strictest isolation level: the database promises that
+running transactions at the same time gives the same result as running them one after another in
+some order.
+
+**How PostgreSQL keeps that promise.** It lets transactions run without waiting, records which rows
+each one read and wrote, and at commit aborts any transaction whose reads and writes cannot fit into
+a one-at-a-time order. Ravi's and Meera's naive read, work, write transactions cannot be put in any
+order (whichever went second would have seen the berth sold), so one of them is aborted with a
+serialization failure and must be run again.
+
+**On the running example.** You can keep the naive code. But all twelve transactions read the same
+berth, so at 10:00 most of them conflict: one commits, and the others abort and run again, each
+repeating its 15 ms of work. That is the conditional update's retries, with the whole transaction
+repeated instead of one statement.
+
+One sentence to remember: **`SERIALIZABLE` lets you write the naive code safely, and is a good
+default where collisions are rare; for a known hot spot, say what you mean with a conditional
+update.**
+
+## Choosing between them
+
+Here are the four ways (and the naive one) racing on the same burst, one lane each. The sliders
+change the number of requests and the work inside each transaction. The single writer is not
+drawn: its lane would finish everything about 2 ms after the work ends, with no waits and no retries.
+
+<LockRaceSim />
+
+And the running example worked through above, side by side: 12 requests, 8 berths, 15 ms of work:
+
+| Way | Berths sold twice | Last answer at | Retries | Told "sold out" too early? | Which berth you get |
+|---|---|---|---|---|---|
+| Read, work, write | 11 (all on berth 1) | about 19 ms | 0 | no | always berth 1 |
+| 1. Lock the coach | 0 | about 120 ms | 0 | no | best, if you score candidates |
+| 2. Conditional update | 0 | about 20 ms | 11 | no | best, if you score candidates |
+| 3. `SKIP LOCKED` | 0 | about 19 ms | 0 | **yes**, if a holder rolls back | first unlocked, not best |
+| 4. One writer | 0 | about 21 ms (15 to 19 ms of work before the queue, then at most 2 ms to save) | 0 | no | best, for free |
+
+What to notice: every correct way sells 8 berths and turns 4 people away; only the bill differs.
+The coach lock pays in waiting, the conditional update in retries, `SKIP LOCKED` in allocation
+quality, and the single writer in code you have to build and run.
+
+A way to remember each:
+
+- **Lock the coach**: one key, one line.
+- **Conditional update**: check and take in one `UPDATE`; the loser picks again.
+- **`SKIP LOCKED`**: skip what others are holding; fast, but careless about which berth.
+- **One writer**: one clerk per train, so nothing to lock.
+- **`SERIALIZABLE`**: the database checks the order for you and makes losers start over.
+
+How to choose, as questions:
+
+- **A small system, or a train that is rarely busy?** The conditional update in PostgreSQL. It is
+  one statement and needs nothing else.
+- **Any berth is as good as any other, and speed matters most?** `SKIP LOCKED`, as job queues do.
+- **Thousands of bookings at once for one train, and the berth choice matters?** One writer per
+  train-date. This is the design the main page chooses.
+- **Collisions are rare and the business rules are complicated?** `SERIALIZABLE`, with a retry loop.
+- **The coach lock?** Only when traffic per coach is low; it is the easiest to get right and the
+  first to fall over.
+
+## Build it yourself
+
+The inventory model and the conditional update, against SQLite (a small database that runs inside
+the program): eight berths, seven segments, 40 requests at once for overlapping journeys, each
+doing 20 ms of work between choosing a berth and writing it. The naive version reads, waits, then
+ORs the bits in; the correct one makes the check part of the `UPDATE` and chooses again when it gets
+zero rows. It also chooses with best-fit, from the main page.
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="berth_allocator.py"
+# runnable version: examples/irctc-tatkal-booking/python/berth_allocator.py
+def need(a: int, b: int) -> int:
+    """Bits a..b-1 set: the segments a journey from station a to station b occupies."""
+    return ((1 << (b - a)) - 1) << a
+
+
+def waste(mask: int, a: int, b: int) -> int:
+    """How much free run is left around the journey on this berth. Smaller = tighter fit."""
+    lo, hi = a, b
+    while lo > 0 and not mask >> (lo - 1) & 1:
+        lo -= 1
+    while hi < SEGMENTS and not mask >> hi & 1:
+        hi += 1
+    return (a - lo) + (hi - b)
+
+
+def best_berth(db: sqlite3.Connection, a: int, b: int, senior: bool) -> int | None:
+    rows = db.execute("SELECT id, kind, mask FROM berth WHERE mask & ? = 0", (need(a, b),)).fetchall()
+    # Tightest fit first; seniors get lower berths first; then by berth number.
+    rows.sort(key=lambda r: (waste(r[2], a, b), senior and r[1] != "LB", r[0]))
+    return rows[0][0] if rows else None
+
+
+async def book(db: sqlite3.Connection, a: int, b: int, senior: bool, stats: dict) -> int | None:
+    n = need(a, b)
+    berth_id = best_berth(db, a, b, senior)  # what the user was shown
+    await asyncio.sleep(0.02)  # the same slow work; the choice above is now stale
+    while berth_id is not None:
+        with db:  # one short transaction: the check and the take are one statement
+            taken = db.execute(
+                "UPDATE berth SET mask = mask | ? WHERE id = ? AND mask & ? = 0", (n, berth_id, n)
+            ).rowcount
+            if taken:
+                db.execute("INSERT INTO booking (berth_id, from_idx, to_idx) VALUES (?, ?, ?)", (berth_id, a, b))
+                return berth_id
+        stats["retries"] += 1  # an overlapping journey got this berth first: re-read, choose again
+        berth_id = best_berth(db, a, b, senior)
+    return None
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="berth-allocator.mjs"
+// runnable version: examples/irctc-tatkal-booking/js/berth-allocator.mjs
+const need = (a, b) => ((1 << (b - a)) - 1) << a;
+
+/** How much free run is left around the journey on this berth. Smaller = tighter fit. */
+function waste(mask, a, b) {
+  let lo = a;
+  let hi = b;
+  while (lo > 0 && !((mask >> (lo - 1)) & 1)) lo--;
+  while (hi < SEGMENTS && !((mask >> hi) & 1)) hi++;
+  return a - lo + (hi - b);
+}
+
+function bestBerth(db, a, b, senior) {
+  const rows = db.prepare('SELECT id, kind, mask FROM berth WHERE mask & ? = 0').all(need(a, b));
+  // Tightest fit first; seniors get lower berths first; then by berth number.
+  const key = (r) => [waste(r.mask, a, b), senior && r.kind !== 'LB' ? 1 : 0, r.id];
+  rows.sort((x, y) => key(x).reduce((d, v, i) => d || v - key(y)[i], 0));
+  return rows.length ? rows[0].id : null;
+}
+
+async function book(db, a, b, senior, stats) {
+  const n = need(a, b);
+  let berthId = bestBerth(db, a, b, senior); // what the user was shown
+  await sleep(20); // the same slow work; the choice above is now stale
+  while (berthId !== null) {
+    db.exec('BEGIN'); // one short transaction: the check and the take are one statement
+    const taken = db.prepare('UPDATE berth SET mask = mask | ? WHERE id = ? AND mask & ? = 0').run(n, berthId, n).changes;
+    if (taken) {
+      db.prepare('INSERT INTO booking (berth_id, from_idx, to_idx) VALUES (?, ?, ?)').run(berthId, a, b);
+      db.exec('COMMIT');
+      return berthId;
+    }
+    db.exec('COMMIT');
+    stats.retries++; // an overlapping journey got this berth first: re-read, choose again
+    berthId = bestBerth(db, a, b, senior);
+  }
+  return null;
+}
+```
+  </TabItem>
+</Tabs>
+
+Read it like this. `need` builds the journey's mask. `waste` walks left and right from the journey
+along the berth's free segments and counts how many free segments would be left over around it:
+that is the best-fit score. `best_berth` fetches every berth that fits and sorts by that score.
+`book` chooses a berth, does 20 ms of other work (by which time the choice may be stale), then runs
+the conditional `UPDATE`. If it changed one row, the berth is taken and the passenger row is added
+in the same transaction; if it changed zero rows, someone else got there first, so it counts a
+retry and chooses again.
+
+```text title="python berth_allocator.py (node berth-allocator.mjs prints the same)"
+8 berths x 7 segments (NDLS..NGP); 40 concurrent requests, 20 ms of work each
+
+naive    40 of 40 booked, 276 overlapping pairs,  0 retries
+correct  29 of 40 booked,   0 overlapping pairs, 34 retries
+
+bitmask check: berth booked NDLS-AGC 1100000, journey AGC-BPL needs 0011100, AND = 0 -> it fits
+```
+
+The naive version "booked" all 40 by stacking journeys on top of each other: 276 pairs of
+passengers share a segment of a berth. The correct version booked the 29 that fit and turned the
+other 40 − 29 = 11 away, with 34 cheap retries caused by stale choices. The check that counted the
+overlapping pairs is worth keeping as a production check that should always find nothing: two
+bookings `x` and `y` on one berth overlap when `x.from_idx < y.to_idx AND y.from_idx < x.to_idx`
+(each starts before the other ends).
+
+Full code and run instructions:
+[`examples/irctc-tatkal-booking/`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/irctc-tatkal-booking).
+
+## Gotchas
+
+**Group bookings and deadlocks.** A Tatkal PNR (one booking) can carry four passengers: four berths
+in one transaction. A **deadlock** is two transactions each waiting for a lock the other holds, so
+neither can ever continue.
+
+| Time | Request A | Request B |
+|---|---|---|
+| 1 ms | locks berth 21 | locks berth 22 |
+| 2 ms | wants berth 22: waits for B | wants berth 21: waits for A |
+| 1,002 ms | | PostgreSQL notices the cycle and aborts B; A continues |
+
+PostgreSQL checks for a deadlock after a lock wait has lasted `deadlock_timeout`, 1 s by default,
+which is why B is aborted a second later. The fix is to make the cycle impossible: always lock rows
+in one fixed order (coach, then berth number), so A and B both go for 21 first and one of them
+waits. Or take all four berths with one conditional `UPDATE` and check that it changed four rows,
+rolling back otherwise.
+
+:::caution[Never hold a lock across a payment]
+A row lock held for the one to five minutes a payment takes would make every conditional update on
+that berth wait for minutes, and vanishes if the database connection drops. Commit the hold (bits
+set, status `HELD`, an `expires_at`) in the booking transaction, which releases the lock, and let an
+expiry job clear the bits in a new short transaction if the payment never comes.
+:::
+
+**Retries that repeat the slow work.** A conditional-update loser should pick another berth and send
+one more `UPDATE`, not rerun the fare calculation and passenger checks. Under `SERIALIZABLE` or a
+serialization failure at repeatable read, the whole transaction runs again, so keep the slow work
+out of it where you can.
+
+## Trade-offs and when not to use them
+
+- **Lock the coach** is the easiest to get right and to review, and the first to fall over: its
+  waiting time grows by the full work time for every request ahead of you.
+- **The conditional update** keeps locks microseconds long and needs no extra machinery. Its cost
+  grows with the number of requests that choose the same berth at once; scoring candidates so that
+  requests spread a little, without giving up best-fit, reduces it.
+- **`SKIP LOCKED`** is perfect when any free item will do (jobs, coupon codes). For seats with a
+  best choice, it trades allocation quality for speed.
+- **One writer per train-date** is the fastest and allocates best, and it is the most work: a log,
+  a standby, failover, routing every request to the right owner. Below a few thousand bookings at
+  once per train, it is more machinery than the problem needs.
+
+## Interview corner
+
+"Two users book the last seat at the same time; what happens?" is the usual opener. A strong answer
+names the lost update first, then gives at least two correct fixes with their costs:
+
+- **"Why not `SELECT ... FOR UPDATE`?"** It is correct, but it locks every row it reads and holds
+  them for the whole transaction, so a busy coach becomes a single line.
+- **"Your conditional update returns 0 rows. Now what?"** Re-read, choose the next fitting berth,
+  try again; after the last berth, answer "sold out". Never send the user back to the start.
+- **"Why not `SERIALIZABLE` everywhere?"** It is a good default for rare collisions; on a hot row
+  most transactions abort and repeat their whole work.
+- **"How would you remove locking altogether?"** One writer per partition, with a durable log and
+  group commit.
+
+## Check yourself
+
+<details>
+<summary>1. Your booking transaction runs at PostgreSQL REPEATABLE READ and uses the conditional UPDATE. Under load you see errors with SQLSTATE 40001. Is your data wrong?</summary>
+
+No. At repeatable read, PostgreSQL refuses to update a row that changed after your transaction
+started, and raises a serialization failure instead of re-checking the condition. The data is safe;
+the transaction must be retried. At read committed the same `UPDATE` would re-check the `WHERE` and
+return zero rows instead.
+
+</details>
+
+<details>
+<summary>2. A team uses FOR UPDATE SKIP LOCKED to hand out coupon codes from a table, and copies the same query to hand out berths. Why is it a good fit for one and a poor fit for the other?</summary>
+
+Any unused coupon code is as good as any other, so "the first row nobody else is holding" is exactly
+the right answer, and nobody waits. Berths are not interchangeable: which berth a short journey
+takes decides whether a long journey can still be sold later, and `SKIP LOCKED` ignores that. The
+main page shows the cost in
+[choosing which berth](/case-studies/irctc-tatkal-booking/#choosing-which-berth).
+
+</details>
+
+<details>
+<summary>3. A version-column check makes Ravi retry even though nobody booked his segments. What happened, and what check avoids it?</summary>
+
+Someone booked a different segment of the same berth, which raised the version. A version column
+fails on any change to the row. The check `mask & $need = 0` fails only when one of Ravi's own
+segments was taken.
+
+</details>
+
+<details>
+<summary>4. With the coach lock, 20 requests each doing 15 ms of work arrive at once for a coach with plenty of free berths. When does the 20th get its answer?</summary>
+
+Each waits for all the ones before it. The 20th has 19 ahead, so it starts after 19 × 15 = 285 ms
+and finishes at 285 + 15 = 300 ms.
+
+</details>
+
+<details>
+<summary>5. Two four-berth group bookings deadlock about once a minute at 10 AM. Name two fixes.</summary>
+
+Lock the berths in one fixed order (coach, then berth number), so both requests go for the same
+first berth and one waits instead of forming a cycle. Or take all four berths in one conditional
+`UPDATE` and check that it changed four rows, rolling back otherwise.
+
+</details>
+
+## Recap
+
+- **Read, work, write** loses updates under the default isolation levels, and the database will not
+  warn you; a transaction alone does not fix it.
+- **Lock the coach** (`FOR UPDATE`): always correct, one request at a time, waits grow with the
+  line.
+- **Conditional update**: slow work outside the lock, check and take in one `UPDATE`; losers retry.
+  Safe at read committed because the `UPDATE` re-checks the latest row.
+- **`SKIP LOCKED`**: no waits, no retries, early "sold out" and poorly chosen berths.
+- **One writer per train-date**: no locks, best allocation, a log with group commit and a standby you
+  build yourself.
+- **`SERIALIZABLE`**: safe naive code, expensive on a hot row.
+
+## Where to go next
+
+<NextTopics items={[
+  { slug: 'irctc-tatkal-booking', why: 'The whole booking system these transactions live in: inventory, waitlist, the 10 AM rush and payments.' },
+  { slug: 'acid-and-isolation-levels', why: 'Read committed, repeatable read and serializable in general.' },
+  { slug: 'optimistic-vs-pessimistic-locking', why: 'The two bets, beyond train berths.' },
+  { slug: 'deadlocks', why: 'Lock ordering, detection and timeouts.' },
+  { slug: 'race-conditions', why: 'Lost updates and other timing bugs, and how to reproduce them.' },
+]} />
+
+## Further reading
+
+- [PostgreSQL: transaction isolation (current docs)](https://www.postgresql.org/docs/current/transaction-iso.html) — how `UPDATE` re-checks rows at read committed, serialization failures at repeatable read, and how serializable works.
+- [PostgreSQL: SELECT, the locking clause (current docs)](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE) — `FOR UPDATE` and `SKIP LOCKED`, including its use for queue-like tables.
+- [PostgreSQL: lock management settings (current docs)](https://www.postgresql.org/docs/current/runtime-config-locks.html) — `deadlock_timeout`.
+- [PostgreSQL: WAL configuration (current docs)](https://www.postgresql.org/docs/current/wal-configuration.html) — `commit_delay` and how several commits share one flush.
+- [MySQL 8.4: InnoDB locking reads (2024)](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html) — how `UPDATE` and `SELECT ... FOR UPDATE` read the latest row.
+- [Martin Fowler: The LMAX architecture (2011, kept as history)](https://martinfowler.com/articles/lmax.html) — a single-threaded processor with an input log, the idea behind one writer per train-date.

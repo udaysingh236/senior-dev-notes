@@ -60,13 +60,23 @@ export function verifyWindow(secret, code, now, window = 1) {
   return false;
 }
 
-const MAX_FAILURES = 10;
+const MAX_FAILURES = 100; // in a row (NIST SP 800-63B-4)
+let BUDGET = 100; // per 30 days, so resets by the real user's logins do not help a guesser
+const BUDGET_PERIOD = 30 * 86400; // 30 days, in seconds
 
 /** What the server keeps per user. In a database: one row, secret encrypted at rest. */
-export const enrollment = (secret) => ({ secret, lastStep: -1, drift: 0, failures: 0 });
+export const enrollment = (secret, budgetStart = 0) => ({
+  secret,
+  lastStep: -1, // highest step ever accepted: the replay guard
+  drift: 0, // learned offset of the phone's clock, in steps
+  failures: 0, // failed attempts in a row; a correct code resets it
+  budgetUsed: 0, // failures in the current 30-day block; a correct code does NOT reset it
+  budgetStart, // when the current 30-day block began (Unix time)
+});
 
 export function verify(e, code, now, window = 1, fallback = true) {
-  if (e.failures >= MAX_FAILURES) return 'locked';
+  if (now - e.budgetStart >= BUDGET_PERIOD) Object.assign(e, { budgetStart: now, budgetUsed: 0 }); // a new block
+  if (e.failures >= MAX_FAILURES || e.budgetUsed >= BUDGET) return 'locked'; // unlock only after a password reset
   const serverStep = Math.floor(now / STEP);
   const centre = serverStep + e.drift;
   const steps = new Set();
@@ -84,6 +94,7 @@ export function verify(e, code, now, window = 1, fallback = true) {
     }
   }
   e.failures += 1;
+  e.budgetUsed += 1;
   return 'rejected';
 }
 
@@ -183,3 +194,88 @@ for (const window of [0, 1, 2]) {
       `100 guesses = ${pct(1 - (1 - p) ** 100, 3)}, 50% after ${n(Math.round(half))} guesses`,
   );
 }
+
+section('7. HOTP: a button counter that runs ahead of the server');
+/** Try counters serverNext .. serverNext + lookAhead - 1; return the new serverNext, or null. */
+function hotpLogin(serverNext, c, lookAhead) {
+  for (let k = serverNext; k < serverNext + lookAhead; k++) if (same(hotp(demo, k), c)) return k + 1;
+  return null;
+}
+let phoneNext = 0;
+let serverNext = 0;
+code = hotp(demo, phoneNext++); // press once
+serverNext = hotpLogin(serverNext, code, 3); // log in with it
+console.log(`  press, log in       : counter 0 used, phone next ${phoneNext}, server next ${serverNext}`);
+for (let i = 0; i < 5; i++) hotp(demo, phoneNext++); // five presses, no login
+console.log(`  5 presses, no login : phone next ${phoneNext}, server next ${serverNext}`);
+const used = phoneNext;
+code = hotp(demo, phoneNext++);
+for (const lookAhead of [3, 10]) {
+  const result = hotpLogin(serverNext, code, lookAhead);
+  const tried = `${serverNext}-${serverNext + lookAhead - 1}`.padEnd(5);
+  console.log(
+    `  press, log in       : counter ${used} used, server tries ${tried} (look-ahead ${String(lookAhead).padStart(2)}) -> ` +
+      (result === null ? 'rejected' : `ok, server next ${result}`),
+  );
+}
+
+section('8. The replay guard, one login at a time');
+const asha = { ...enrollment(demo), lastStep: 59798720 }; // Asha's last login was a few minutes ago
+const t0 = 1793961720; // 10:42:00 UTC, start of step 59798724
+const events = [
+  ['10:42:21', t0 + 21, totp(demo, t0 + 17), 'Asha types the code she read at 10:42:17'],
+  ['10:42:25', t0 + 25, totp(demo, t0 - 10), 'an older code, from a screenshot at 10:41:50'],
+  ['10:42:40', t0 + 40, totp(demo, t0 + 17), 'the same code again, from over her shoulder'],
+  ['10:43:05', t0 + 65, totp(demo, t0 + 62), 'Asha logs in again with the newest code'],
+];
+for (const [clock, t, c, who] of events) {
+  const before = asha.lastStep;
+  const result = verify(asha, c, t);
+  const serverStep = Math.floor(t / STEP);
+  let step = serverStep - 3;
+  while (hotp(demo, step) !== c) step++;
+  console.log(
+    `  ${clock} ${c} (step ...${step % 1000}) server step ...${serverStep % 1000}, ` +
+      `last_step ...${before % 1000} -> ${result.padEnd(8)} last_step ...${asha.lastStep % 1000}  (${who})`,
+  );
+}
+
+section('9. Attempt limits: what an attacker gets (window +-1, 10 guesses a minute)');
+const pGuess = 3 / 10 ** DIGITS;
+const chance = (guesses) => `${n(guesses)} guesses -> ${pct(1 - (1 - pGuess) ** guesses, 2)}`;
+console.log('  no limit, one day   :', chance(10 * 60 * 24));
+console.log('  no limit, one week  :', chance(10 * 60 * 24 * 7));
+console.log('  100 in a row, ever  :', chance(100));
+console.log('  in a row, reset by 3 logins a day, one year:', chance(99 * 3 * 365));
+console.log('  in a row, reset by 2 logins a day, one year:', chance(99 * 2 * 365));
+const blocks = Math.ceil(365 / 30); // 30-day blocks that start within a year
+console.log(`  plus 100 per 30 days, one year (${blocks} blocks):`, chance(99 * blocks));
+
+section('10. A phone clock set 5 minutes fast');
+const phone = now + 5 * 60;
+code = totp(demo, phone);
+const accepts = [-1, 0, 1].map((k) => hotp(demo, Math.floor(now / STEP) + k)).join(', ');
+console.log(
+  `  phone step ${Math.floor(phone / STEP)} shows ${code}; server step ${Math.floor(now / STEP)} ` +
+    `accepts ${accepts} -> ${verifyWindow(demo, code, now) ? 'ok' : 'REJECTED'}`,
+);
+
+section("11. The verifier's two limits against a patient attacker, over 30 days");
+for (const [budget, label] of [[1e9, 'in a row only  '], [100, 'plus 100/30 days']]) {
+  BUDGET = budget;
+  const e = enrollment(demo, now);
+  let checked = 0;
+  let ashaOk = 0;
+  for (let day = 0; day < 30; day++) {
+    for (let login = 0; login < 3; login++) { // Asha logs in 3 times a day; before each, the attacker guesses
+      const t = now + day * 86400 + login * 28800;
+      while (e.failures < MAX_FAILURES - 1 && e.budgetUsed < BUDGET - 1) {
+        verify(e, 'xxxxxx', t); // a wrong guess: the attacker stops one short of a lock
+        checked++;
+      }
+      ashaOk += verify(e, totp(demo, t + 60), t + 60) === 'ok';
+    }
+  }
+  console.log(`  ${label}: wrong guesses checked ${n(checked).padStart(5)}, Asha's logins ok ${ashaOk} of 90`);
+}
+BUDGET = 100;

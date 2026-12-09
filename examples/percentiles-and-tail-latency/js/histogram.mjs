@@ -9,10 +9,14 @@
 const BOUNDS_MS = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000, Infinity];
 
 class Histogram {
-  counts = new Array(BOUNDS_MS.length).fill(0);
+  constructor(boundsMs = BOUNDS_MS) {
+    this.bounds = boundsMs; // upper edge of each bucket, fixed for the histogram's life
+    this.counts = new Array(boundsMs.length).fill(0);
+  }
 
   record(ms) {
-    this.counts[BOUNDS_MS.findIndex((upper) => ms <= upper)] += 1;
+    // The first bucket whose upper edge is >= ms gets one more.
+    this.counts[this.bounds.findIndex((upper) => ms <= upper)] += 1;
   }
 
   merge(other) {
@@ -28,8 +32,8 @@ class Histogram {
     for (let i = 0; i < this.counts.length; i++) {
       const count = this.counts[i];
       if (seen + count >= target && count > 0) {
-        const lower = i > 0 ? BOUNDS_MS[i - 1] : 0;
-        const upper = BOUNDS_MS[i];
+        const lower = i > 0 ? this.bounds[i - 1] : 0;
+        const upper = this.bounds[i];
         if (upper === Infinity) return lower; // cannot guess inside an open-ended bucket
         return lower + ((upper - lower) * (target - seen)) / count;
       }
@@ -44,6 +48,23 @@ function exactPercentile(values, p) {
   return ordered[Math.max(Math.ceil((p / 100) * ordered.length), 1) - 1];
 }
 
+// ---- 1. The ten requests from the page, in two bucket layouts ----------------------------
+const tenMs = [45, 52, 40, 2000, 48, 55, 42, 60, 50, 45];
+const layouts = {
+  'edges 25, 50, 100, 2500': [25, 50, 100, 2500, Infinity],
+  'edges 25, 50, 60, 100, 2500': [25, 50, 60, 100, 2500, Infinity],
+};
+for (const [label, bounds] of Object.entries(layouts)) {
+  const h = new Histogram(bounds);
+  for (const v of tenMs) h.record(v);
+  console.log(`${label.padEnd(28)} counts [${h.counts.join(', ')}]`);
+  for (const p of [50, 90, 99]) {
+    console.log(`    p${p}: estimate ${h.percentile(p).toFixed(1).padStart(6)} ms   exact ${exactPercentile(tenMs, p).toFixed(0).padStart(6)} ms`);
+  }
+}
+console.log();
+
+// ---- 2. Two servers: averaging p99s against merging histograms ---------------------------
 function mulberry32(seed) { // same generator as percentiles.mjs, so Python prints the same numbers
   let state = seed >>> 0;
   return () => {
@@ -72,11 +93,11 @@ for (const [name, values] of Object.entries(servers)) {
   for (const v of values) h.record(v);
   fleet.merge(h);
   allValues.push(...values);
-  perServerP99.push(h.percentile(99));
-  console.log(`server ${name}: ${String(values.length).padStart(5)} requests   p99 about ${ms(h.percentile(99))} ms`);
+  perServerP99.push(exactPercentile(values, 99));
+  console.log(`server ${name}: ${String(values.length).padStart(5)} requests   exact p99 ${ms(exactPercentile(values, 99))} ms`);
 }
 
 console.log(`\naverage of the two p99s      ${ms((perServerP99[0] + perServerP99[1]) / 2)} ms   <- wrong: no request took this`);
-console.log(`p99 of the merged histogram  ${ms(fleet.percentile(99))} ms   <- estimate from bucket counts`);
 console.log(`exact p99 of all requests    ${ms(exactPercentile(allValues, 99))} ms   <- needs every value`);
+console.log(`p99 of the merged histogram  ${ms(fleet.percentile(99))} ms   <- estimate from bucket counts`);
 console.log(`\nbucket counts kept: ${BOUNDS_MS.length} numbers per server instead of ${allValues.length.toLocaleString('en-US')} values`);

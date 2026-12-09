@@ -54,6 +54,16 @@ Researched 2026-11-23. Notes in our own words; quotes under 15 words.
 - Load test with a 1 s freeze, 50 req/s for 10 s: closed loop 451 requests, p99 10 ms, 1 slow;
   open loop 500 requests, p99 960 ms, 91 slow.
 
+- Two servers (rerun 2026-12-01 with exact per-server p99s): A 50 ms, B 882 ms; average 466 (wrong);
+  exact 697; merged histogram 667.
+- Same ten requests, two percentile methods: nearest rank p50 48, p90 60, p99 2,000; interpolation
+  (position p x (n - 1), Python statistics.quantiles method="inclusive", checked by an assert) p50 49,
+  p90 254, p99 1,825.4. https://docs.python.org/3/library/statistics.html#statistics.quantiles
+- Ten requests in a histogram: edges 25/50/100/2,500 give counts [0, 6, 3, 1, 0] and estimates
+  p50 45.8, p90 100, p99 2,260; adding an edge at 60 ms makes the p90 exactly 60.
+- Small load test (freeze 100-200 ms, 400 ms run, one request every 20 ms, 10 ms each): closed loop
+  16 requests, 1 slow, p90 10 ms; open loop 20 requests, 10 slow (110 down to 20 ms), p90 90 ms.
+
 ## Misconceptions and confusing points
 
 - "Average latency 50 ms means users wait about 50 ms." The average is pulled by a few huge values
@@ -90,5 +100,27 @@ per-server p99s that are histogram estimates, the 244 vs 243.7 rounding, the unl
 row, a hard jump in interview question 2, the 2^(2^−scale) formula (dropped), repeated material
 (Discord story, hedging during an outage, timeout bump, averaging p99s, "describes nobody"), and
 three uses of "obvious".
+
+Open items: none.
+
+## Reframe, 2026-12-01 (standing feedback 17)
+
+Rewritten so each mechanism opens with an everyday picture and a mapping table (race finish line,
+cinema group for fan-out, exam tally sheet for histograms, canteen inspector for coordinated
+omission, supermarket lines for hedging), one small setup with state tables and harder scenarios,
+a map of the four ways to keep latency before teaching them from exact sort to sketches, same input
+under two settings (two percentile methods; two bucket layouts; closed vs open loop), the PromQL
+query decoded line by line, a "beginners often confuse" paragraph per mechanism (exam percentile
+direction, histograms keep counts not requests, closed loop did not see a faster server, hedge vs
+retry), and one sentence to remember. Not split: about 60 min, and the storage part leans on the
+running example and fan-out, so it would not stand alone as a full lesson.
+
+## Fresher read (reframe)
+
+Done 2026-12-01 by the author, reading the whole page as a final-year student. Fixed: race times
+made exact; interpolation positions explained (numbered from 0); the 2,400 ms bucket width; servers
+A and B shown as exact values, not as summaries; "summary" kept for Prometheus summaries only
+(other uses renamed); the closed-loop count of ten requests from 210 to 390 ms; the open loop
+counting the 100 ms request; fan-out table rows given their working; `le="0.5"` converted to ms.
 
 Open items: none.
