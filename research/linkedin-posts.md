@@ -23,7 +23,11 @@ The plain rewrite of the DNS post (#2), 2026-11-20, shows the intended tone.
 | 1 | What happens when you type a URL (`foundations/how-the-web-works`) | posted |
 | 2 | DNS (`networking/dns`) | posted (assumed, not confirmed) |
 | 3 | TCP vs UDP (`networking/tcp-vs-udp`) | drafted 2026-11-23 |
-| 4 | TLS | next |
+| 4 | TLS (`networking/tls`) | drafted 2026-12-07 |
+| 5 | REST API design (`networking/rest-api-design`) | drafted 2026-12-07 |
+| 6 | Latency vs throughput (`foundations/latency-vs-throughput`) | drafted 2026-12-07 |
+| 7 | Load balancing | next |
+| AI-1 | Neural networks for engineers (`ai-engineering/neural-networks-basics`) | drafted 2026-12-08 (out of turn; numbers must match the page's running example) |
 
 Then: REST API design → latency vs throughput → load balancing → caching strategies →
 database indexing → connection pooling → N+1 queries → timeouts → retries and backoff →
