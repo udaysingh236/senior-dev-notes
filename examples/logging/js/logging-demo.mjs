@@ -80,6 +80,15 @@ function redaction() {
   });
 }
 
+// 3b. Log injection: the same user input in a text line and in a JSON line. ----------------
+function injection() {
+  const coupon = 'SAVE10\n02:14:09 INFO payments: card charged for order 1042';
+  console.log('  text line, as stored:');
+  for (const l of `02:14:08 INFO checkout: coupon applied: ${coupon}`.split('\n')) console.log('   ', l);
+  console.log('  JSON line, as stored:');
+  console.log('   ', JSON.stringify({ level: 'INFO', service: 'checkout', msg: 'coupon applied', coupon }));
+}
+
 // 4. A slow destination: waiting for it vs a bounded buffer drained in the background. ------
 const sendSlowly = () => sleep(20); // a log server across a slow network: 20 ms per line
 
@@ -123,5 +132,7 @@ console.log('2. Structured: JSON lines with a request ID');
 structured();
 console.log('3. Redaction');
 redaction();
+console.log('3b. Log injection');
+injection();
 console.log('4. A destination that takes 20 ms per line');
 await slowDestination();

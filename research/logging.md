@@ -24,6 +24,30 @@ planned pages; this page covers logs only and links to them.
   (docs.python.org 3.13 Logging Cookbook, living). Node `AsyncLocalStorage` (node:async_hooks,
   stable since Node 16) carries per-request context.
 
+### Added for the December 2026 reframe (checked 2026-12-08)
+
+- W3C Trace Context (Recommendation, 23 November 2021): example
+  `traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01`; version (2 hex),
+  trace-id (32 hex), parent-id (16 hex, the caller's span), trace-flags (2 hex; lowest bit =
+  sampled). — w3.org/TR/trace-context/
+- Python logging HOWTO: "The default level is WARNING"; with no setup, WARNING and above go to
+  stderr through the handler of last resort, message only. `basicConfig(level=, format=)`.
+  — docs.python.org/3/howto/logging.html (3.13, living)
+- Loki LogQL: a query is a stream selector in braces plus optional pipeline; `|=` is the line
+  filter "contains string". — grafana.com/docs/loki/latest/query/log_queries/ (3.x, living)
+- Vector sink buffers: `buffer.type` memory (default) or disk; `buffer.max_events` default 500;
+  `buffer.when_full` `block` (default, wait for space) or `drop_newest`.
+  — vector.dev/docs/reference/configuration/sinks/loki/ (living)
+- Kubernetes kubelet: `containerLogMaxSize` default 10Mi, `containerLogMaxFiles` default 5
+  (Logging Architecture page, already cited).
+
+Measured for the reframe (Python 3.13, Node 22, 2026-12-08): `levels_demo.py` (lines written per
+setting: 5, 4, 3, 2; root default WARNING), `context_demo.py` / `context-demo.mjs` (global
+variable tags req-7f3a's line with req-9c21; ContextVar and AsyncLocalStorage keep them apart),
+`buffer_scenarios.py` (drop loses 10 lines, wait delays 20 requests by 1-2 s, same input),
+`logging_demo.py` section 3b (log injection, text vs JSON). Sampling numbers on the page are
+expected values worked by hand (30 lines, 1 in 5), labelled "about".
+
 ## Incidents
 
 - Log4Shell, CVE-2021-44228 (December 2021): Log4j 2.0-beta9 to 2.14.1 performed JNDI lookups on
@@ -82,6 +106,26 @@ planned pages; this page covers logs only and links to them.
 9. Irish DPC press release on Meta (2024).
 10. Cloudflare, incident of 14 November 2024 resulting in lost logs (2024).
 11. Honeycomb / Charity Majors on structured events and wide events (2024).
+12. Python Logging HOWTO (3.13 docs, checked December 2026).
+13. Grafana Loki log queries, LogQL (3.x, checked December 2026).
+14. Vector Loki sink reference, buffer options (checked December 2026).
+
+## Reframe, December 2026 (standing feedback 17)
+
+- Part 1 opens with a picture (a parcel's tracking number) and a mapping table.
+- Levels: ride-height sign picture, mapping table, the same five calls under four settings
+  (real run), "INFO means INFO and above", Python's WARNING default decoded with `basicConfig`.
+- Request ID: "not the order or user ID"; `traceparent` decoded part by part; global variable vs
+  context variable as a state table with real output; "many requests at once" gets four steps.
+- Sampling: new section; bottling picture; four ways mapped and run on one setup side by side;
+  counting back with the rate; the sampled flag across services.
+- Store: book index vs labelled shelves; four-line setup with a new diagram (IndexVsLabels);
+  LogQL query decoded; cardinality as same shop, two label choices; one line to remember each.
+- Wait or drop: water tank picture; buffer of 10 with three scenarios that get harder; drop vs
+  wait on the same input; Vector `when_full` decoded; sim moved after the small setup.
+- Log injection shown with real output, text vs JSON. Logs/metrics/traces moved to the end
+  (neighbours last) with one line to remember each. One sentence to remember at the end.
+- No split: about 55 min read before, now under 75.
 
 ## Fresher read
 
@@ -98,6 +142,14 @@ Done by the publishing session, top to bottom, on 2026-11-21. Items found and fi
 - Unsupported claim "cost more than the database" → "one of the largest items on a cloud bill".
 - MDX error from `{expensive()}` in a quiz question → reworded.
 - Banned word "easy" ×2 → rewritten.
+
+Fresher read of the December 2026 reframe (2026-12-08), items found and fixed:
+
+- "asyncio" used bare → explained in place.
+- Sampling way 4 said "about 9 lines" without working → "3 + 1.8 × 3 = 8.4, about 8".
+- Kubernetes rotation defaults said twice → the "obvious fix" now points to the decode table.
+- Loki's 15-label limit said twice → kept once, under "How real systems do it".
+- "hex" in the traceparent decode → defined before the table.
 
 Open items: none. Part 1 alone explains the idea in three sentences: programs write one line per
 important event with the details; every line carries the request's ID and all lines go to one
