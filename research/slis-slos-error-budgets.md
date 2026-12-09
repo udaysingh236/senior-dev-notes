@@ -72,7 +72,43 @@ own planned pages.
 8. Sloth and Pyrra (living).
 9. Google SRE Workbook, Implementing SLOs and Alerting on SLOs (2018, kept as history).
 
+- Google Cloud "Concepts in service monitoring" (checked December 2026, docs.cloud.google.com):
+  rolling compliance periods of 1 to 30 days, or calendar periods; a windows-based SLO counts a
+  low-traffic interval as much as a busy one, and a fully failing interval the same as one with one
+  extra error. If the raw metric is a latency percentile, a windows-based SLO is required.
+- Sloth getting-started example (github.com/slok/sloth, README and examples/_gen/getting-started.yml,
+  checked December 2026): `objective: 99.9`, `error_query` counts codes `5..|429`, `{{.window}}`
+  placeholder. Generated page rule: 14.4× over 1h and 5m, or 6× over 6h and 30m. Generated ticket
+  rule: 3× over 1d and 2h, or 1× over 3d and 6h (strict ">" comparisons). Default period 30 days.
+
+## December 2026 reframe (standing feedback 17)
+
+- Picture first: a college minimum-attendance rule, mapped to SLI, SLO, window, budget, burn rate,
+  alert, policy and SLA. Reused for alerting (four friends = four alert designs).
+- One setup (checkout, 25 req/min, 99.9%, 1,080 budget) run through five scenarios with state
+  tables: normal day, blip, outage, slow leak, leak one day longer (SLO missed).
+- Same input, two settings: ping vs real requests; average vs share under 1 s; where to measure;
+  three latency thresholds; counting all vs valid requests; calendar vs rolling; requests vs time
+  slices; one-window vs two-window alert, minute by minute.
+- Alert designs mapped in Part 1, taught known to clever in Part 2 (threshold, one burn rate,
+  several burn rates, two windows). Neighbours (SLI/SLO/SLA/KPI) moved last with a way to remember.
+- Removed the earlier claim that time slices suit low traffic: the Google Cloud docs do not
+  support it; they describe time slices hiding bursts instead.
+- Example program extended: day-by-day ledger, the 4-day leak, start and stop minute of each alert
+  design, and the outage minute by minute. Python and JS outputs are identical.
+- Added diagram TwoWindows (the long and short window 20 minutes after the outage's fix).
+- Sim still skipped (feedback 16): the state tables computed by the example show the alert
+  mechanism step by step; a sim would add length without adding understanding.
+
 ## Fresher read
+
+December 2026 reframe: read top to bottom as a student on 2026-12-08. Fixed: "error rate"
+used before defined; scenario 5 SLI without working; "roll back" unexplained; 99.97% from the ping
+without working; the 0.2% threshold claim without numbers; a step missing in the 1,235-minute
+working; the 3×/1-day Sloth tier wrongly said to catch our leak (it burns at exactly 3). List now
+empty.
+
+November 2026 read:
 
 Done by the publishing session, top to bottom, on 2026-11-23. Items found and fixed:
 
