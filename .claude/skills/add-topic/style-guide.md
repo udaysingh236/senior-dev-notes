@@ -115,6 +115,30 @@ and the old point has been rewritten here. Every new or rewritten page must meet
    Its first prerequisite is the parent. The parent keeps a short plain-words summary of the part
    (the map, not the detail) and links to the sub-page at that point; the sub-page does not
    repeat the parent's Part 1. Never split into thin pages: each sub-page must be a full lesson.
+20. **"Design X" case studies follow one four-step flow** (December 2026, after studying a public
+   set of system design interview notes; see `research/system-design-notes-inspiration.md`). Every
+   "Design a ..." page walks the same four steps, in this order, so a reader who finishes one knows
+   how to start the next:
+   1. **Understand the problem and fix the scope.** What the system must do (features), what it
+      must keep true (speed, availability, consistency) and what it must not try to do. Then the
+      numbers: users, requests a second, storage, with the working shown (link to the
+      back-of-the-envelope page, do not re-teach it).
+   2. **A first, simple design.** The few boxes, the API, the data it stores, and the main flow
+      traced end to end with one concrete request. Start from the version a fresher would draw.
+   3. **Deep dive on the hard parts.** One section per hard part, each a full tutor-style
+      mechanism (feedback 17). The building-block ideas (consistent hashing, quorums, fan-out ...)
+      live on their own topic pages: link to them, say in two lines what they give this design,
+      and do not re-teach them here.
+   4. **When it breaks and what we would change.** Failures, bottlenecks, scaling the numbers up
+      ten times, and the trade-offs we chose.
+   Each building-block page ends with a "Used in" line naming the case studies that use it, and
+   each case study opens its deep dive with the list of building blocks it needs, so the site reads
+   as parts first, then the designs that combine them.
+21. **Outside notes and books are for ideas, not wording** (December 2026). When a repo, book or
+   course is shared (for example condensed notes of an interview book), take only its topic list
+   and its order of ideas. Never copy sentences, diagrams or numbers from it; rebuild every
+   explanation from primary sources in our own words, and credit those sources (rule 5 in
+   `CLAUDE.md`). Record what was learned, and which topics it added, in `research/`.
 
 No published page meets the November standard yet. Every page published before November 2026 will
 be rewritten with `/add-topic --update`, one page per session, starting with Google Authenticator

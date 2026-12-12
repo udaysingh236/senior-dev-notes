@@ -38,6 +38,9 @@ function-calling-and-tools → eval-driven-development
 | 4 | Latency vs throughput | latency-vs-throughput | 89, 90 | published (2026-12-01) |
 | 5 | Percentiles, P99 and tail latency | percentiles-and-tail-latency | 91, 92 | published (2026-12-01) |
 | 6 | Monolith vs microservices | monolith-vs-microservices | new | planned |
+| 7 | Scaling from zero to millions of users | scale-from-zero | new | planned |
+| 8 | Stateless vs stateful services | stateless-vs-stateful | new | planned |
+| 9 | A framework for system design problems | system-design-framework | new | planned |
 
 ## 2. Networking & APIs — `networking`
 
@@ -60,6 +63,9 @@ function-calling-and-tools → eval-driven-development
 | 15 | WebSockets | websockets | 54 | planned |
 | 16 | Webhooks | webhooks | 17 | planned |
 | 17 | CORS | cors | 18 | planned |
+| 18 | Push notifications (APNs and FCM) | push-notifications | new | planned |
+| 19 | Video streaming: HLS, DASH and adaptive bitrate | video-streaming | new | planned |
+| 20 | Chunked and resumable uploads | resumable-uploads | new | planned |
 
 ## 3. Traffic & edge — `traffic`
 
@@ -96,6 +102,12 @@ function-calling-and-tools → eval-driven-development
 | 15 | Optimistic vs pessimistic locking | optimistic-vs-pessimistic-locking | 25, 26 | planned |
 | 16 | Race conditions | race-conditions | 14 | planned |
 | 17 | Deadlocks | deadlocks | 15 | planned |
+| 18 | Geospatial indexing: geohash and quadtrees | geospatial-indexing | new | planned |
+| 19 | Inverted indexes and full-text search | inverted-indexes | new | planned |
+| 20 | Tries and prefix search | tries-and-prefix-search | new | planned |
+| 21 | Time-series databases | time-series-databases | new | planned |
+| 22 | Object storage and erasure coding | object-storage-and-erasure-coding | new | planned |
+| 23 | Double-entry ledgers and reconciliation | ledgers-and-reconciliation | new | planned |
 
 ## 5. Caching — `caching`
 
@@ -107,6 +119,8 @@ function-calling-and-tools → eval-driven-development
 | 4 | Cache stampede (thundering herd) | cache-stampede | new | planned |
 | 5 | Hot keys | hot-keys | new | planned |
 | 6 | Bloom filters | bloom-filters | new | planned |
+| 7 | Sorted sets and leaderboards | sorted-sets-and-leaderboards | new | planned |
+| 8 | Approximate counting: HyperLogLog and count-min sketch | approximate-counting | new | planned |
 
 ## 6. Distributed systems — `distributed-systems`
 
@@ -126,6 +140,9 @@ function-calling-and-tools → eval-driven-development
 | 12 | Distributed locks | distributed-locks | 27 | planned |
 | 13 | Distributed transactions and 2PC | distributed-transactions | 34 | planned |
 | 14 | Saga pattern | saga-pattern | 35 | planned |
+| 15 | Merkle trees and anti-entropy | merkle-trees | new | planned |
+| 16 | Hinted handoff and sloppy quorums | hinted-handoff | new | planned |
+| 17 | Heartbeats and failure detection | failure-detection | new | planned |
 
 ## 7. Messaging & async — `messaging`
 
@@ -142,6 +159,8 @@ function-calling-and-tools → eval-driven-development
 | 9 | Dead letter queues | dead-letter-queues | 39 | planned |
 | 10 | Backpressure | backpressure | 40 | planned |
 | 11 | Cron jobs and job scheduling | job-scheduling | 41 | planned |
+| 12 | Fan-out: push vs pull | fan-out | new | planned |
+| 13 | Stream processing and windowing | stream-processing | new | planned |
 
 ## 8. Resilience — `resilience`
 
@@ -393,6 +412,21 @@ Each case study ties many concepts together and links back to their pages.
 | 9 | How IRCTC Tatkal booking works | irctc-tatkal-booking | new | published (2026-12-01) |
 | 10 | Four ways to lock a berth | irctc-tatkal-booking-locking | new | published (2026-12-01) |
 | 11 | How Google Authenticator works (TOTP) | google-authenticator | new | published (2026-12-01) |
+| 12 | Design a key-value store | key-value-store | new | planned |
+| 13 | Design search autocomplete | search-autocomplete | new | planned |
+| 14 | Design YouTube (video streaming) | video-platform | new | planned |
+| 15 | Design Google Drive (file sync) | file-sync | new | planned |
+| 16 | Design a proximity service | proximity-service | new | planned |
+| 17 | Design nearby friends | nearby-friends | new | planned |
+| 18 | Design Google Maps | maps-service | new | planned |
+| 19 | Design a distributed message queue | distributed-message-queue | new | planned |
+| 20 | Design a metrics monitoring system | metrics-monitoring-system | new | planned |
+| 21 | Design ad click aggregation | ad-click-aggregation | new | planned |
+| 22 | Design an email service | email-service | new | planned |
+| 23 | Design S3-like object storage | object-storage | new | planned |
+| 24 | Design a gaming leaderboard | gaming-leaderboard | new | planned |
+| 25 | Design a digital wallet | digital-wallet | new | planned |
+| 26 | Design a stock exchange | stock-exchange | new | planned |
 
 ## Inbox
 
@@ -400,4 +434,5 @@ Topic ideas saved with `/save-topic`, oldest first. `/add-topic` offers these fi
 one into its track's table when the page is written. Bullets, not a table: the site build reads
 only the track tables above.
 
-
+- Hotel reservation system (a variant of the IRCTC berth pages: rooms per night instead of berths per
+  stretch; add only if it teaches something the two IRCTC pages do not, such as overbooking).
