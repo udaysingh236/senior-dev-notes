@@ -56,6 +56,26 @@ function careful() {
   );
 }
 
+/** Availability: what 'nines' mean in downtime, and how services combine. */
+function nines() {
+  const minutesPerDay = 24 * 60; // 1,440
+  const minutesPerMonth = 30 * minutesPerDay; // 43,200 (a 30-day month)
+  const minutesPerYear = DAYS_PER_YEAR * minutesPerDay; // 525,600
+  console.log('\nNines (allowed downtime):');
+  console.log('  availability   min/year   min/month   sec/day');
+  for (const pct of [99, 99.9, 99.99, 99.999]) {
+    const down = (100 - pct) / 100; // share of time the service may be down
+    console.log(
+      `  ${String(pct).padStart(9)}%   ${n(down * minutesPerYear, 2).padStart(8)}   ` +
+        `${n(down * minutesPerMonth, 2).padStart(9)}   ${n(down * minutesPerDay * 60, 2).padStart(7)}`,
+    );
+  }
+  const series = 0.999 * 0.999; // both must work: multiply
+  const parallel = 1 - (1 - 0.999) * (1 - 0.999); // both must fail: multiply the failures
+  console.log(`  two 99.9% in a row:      ${(series * 100).toFixed(4)}% -> ${n((1 - series) * minutesPerYear, 1)} min/year`);
+  console.log(`  two 99.9% in parallel:   ${(parallel * 100).toFixed(4)}% -> ${n((1 - parallel) * minutesPerYear, 2)} min/year`);
+}
+
 /** The same estimate with round numbers: 86,400 s becomes 100,000 s. */
 function inYourHead() {
   const perSecond = (10e6 * 140) / 1e5; // 1.4 billion requests a day / 100,000 s
@@ -86,3 +106,4 @@ naive();
 careful();
 inYourHead();
 withRanges();
+nines();

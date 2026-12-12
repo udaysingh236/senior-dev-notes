@@ -53,6 +53,23 @@ def careful() -> None:
           f"{per_year_tb_all_copies:,.1f} TB with {COPIES} copies")
 
 
+def nines() -> None:
+    """Availability: what 'nines' mean in downtime, and how services combine."""
+    minutes_per_day = 24 * 60                      # 1,440
+    minutes_per_month = 30 * minutes_per_day       # 43,200 (a 30-day month)
+    minutes_per_year = DAYS_PER_YEAR * minutes_per_day  # 525,600
+    print("\nNines (allowed downtime):")
+    print("  availability   min/year   min/month   sec/day")
+    for pct in (99, 99.9, 99.99, 99.999):
+        down = (100 - pct) / 100                   # share of time the service may be down
+        print(f"  {pct:>9}%   {down * minutes_per_year:>8,.2f}   {down * minutes_per_month:>9,.2f}"
+              f"   {down * minutes_per_day * 60:>7,.2f}")
+    series = 0.999 * 0.999                         # both must work: multiply
+    parallel = 1 - (1 - 0.999) * (1 - 0.999)       # both must fail: multiply the failures
+    print(f"  two 99.9% in a row:      {series * 100:.4f}% -> {(1 - series) * minutes_per_year:,.1f} min/year")
+    print(f"  two 99.9% in parallel:   {parallel * 100:.4f}% -> {(1 - parallel) * minutes_per_year:,.2f} min/year")
+
+
 def in_your_head() -> None:
     """The same estimate with round numbers: 86,400 s becomes 100,000 s."""
     per_second = 10e6 * 140 / 1e5      # 1.4 billion requests a day / 100,000 s
@@ -82,3 +99,4 @@ if __name__ == "__main__":
     careful()
     in_your_head()
     with_ranges()
+    nines()

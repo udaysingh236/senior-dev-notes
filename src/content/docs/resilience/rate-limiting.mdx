@@ -979,6 +979,83 @@ the server accepted. Once requests reach twice the accepts, the client starts re
 requests itself, before sending them, so a request that would be rejected often never reaches the
 server at all ([Google SRE book](https://sre.google/sre-book/handling-overload/)).
 
+### Where the rules live, and how to watch the limiter
+
+Until now the limit was a number written in the code: 10 requests per 10 seconds. A real product has many rules: a limit per user, a different one per route (`/search` is cheap, `/export` is not), and a different one per plan (free, paid). Product people change them often, and nobody wants to redeploy ten servers to move a number. Two questions follow: where do the rules live, and how do you know they are right?
+
+**A picture first: a rule book and photocopies.** A bank keeps its rule book at head office. Each branch keeps a photocopy on the counter, because phoning head office for every customer would be slow. When head office changes a rule, it sends out a new circular, and each branch swaps its photocopy when the circular arrives.
+
+| In the bank | In the limiter |
+|---|---|
+| The rule book at head office | The **config store**: one place that holds every rule (a database, a file store or a config service) |
+| One rule: "cash withdrawals, savings account, 50,000 a day" | One rule: "plan `free`, route `/search`, 10 requests per 10 seconds" |
+| The photocopy on a branch's counter | Each limiter's **local cached copy** of the rules |
+| A new circular | A new rule version |
+| A branch reading the circular | A limiter polling the store (asking it "anything new?" every few seconds) |
+| Two branches with different rules for a day | The gap, below |
+
+The picture stops working in one place: a customer is served by one branch, but a user's requests are spread over every limiter, so one user can meet the old photocopy and the new one in the same minute.
+
+**Why a cached copy.** The limiter decides in well under a millisecond, thousands of times a second. Asking the store for the rule on every request would add a network trip to every request and make the store a single point of failure, the same problem as the shared counter. So each limiter loads the rules at start-up, keeps them in memory, and refreshes them every few seconds. If the store cannot be reached, the limiter keeps using the last copy it has; that is a choice, and the alternative, refusing to decide, would turn a config outage into a full outage.
+
+**One small setup.** The rule for the free plan on `/search` is "10 requests per 10 seconds" (version 1). At second 2.5 of a window, the team publishes version 2: "4 per 10 seconds". There are four limiters, L1 to L4, and the load balancer rotates one user's requests over them, one request a second. The count for the user is shared, one number per user per window, but each limiter checks it against the rule it holds. The limiters ask the store at different seconds: L3 at 3, L1 at 4, L2 at 7, L4 at 9. Here is the window, second by second (real output of the example script):
+
+```text title="rule_rollout.py output"
+Rule change in flight (v1: 10 per 10 s, v2: 4 per 10 s, shared count):
+  t  limiter  holds  count  verdict
+  1  L1       v1       0    allowed
+  2  L2       v1       1    allowed
+  3  L3       v2       2    allowed
+  4  L4       v1       3    allowed
+  5  L1       v2       4    REJECTED
+  6  L2       v1       4    allowed
+  7  L3       v2       5    REJECTED
+  8  L4       v1       5    allowed
+  9  L1       v2       6    REJECTED
+  allowed 6 against a new limit of 4
+```
+
+How to read it: "count" is how many requests the user had made before this one. A limiter holding v2 rejects once the count reaches 4, so it rejects at seconds 5, 7 and 9. A limiter still holding v1 allows until the count reaches 10, so L2 allows at second 6 and L4 at second 8, although the count is already 4 and 5. The user got 6 requests through against a new limit of 4, and the same user at the same moment got a yes from one limiter and a no from another.
+
+The gap, in numbers: the change was published at second 2.5 and the last limiter, L4, learned it at second 9, so the gap lasted 9 − 2.5 = 6.5 seconds. The longest a gap can last is one polling interval, and a rule that is meant to protect the backend only protects it fully after that.
+
+The confusion to name out loud: **a rule change is not instant, and it is not all-or-nothing.** For a short time the fleet applies two rules at once. For a loosening (4 to 10) the gap is harmless: some limiters are briefly stricter than intended. For a tightening, such as this one, it is the old, looser rule that leaks extra requests, so keep the gap short (poll every few seconds, or have the store push changes), and when the tightening matters a lot, accept that the limit is "4, give or take the gap". Also include the rule's version in each limiter's counters, so that during a change you can see how much traffic each version handled.
+
+A real example of the loading side: Envoy's reference rate limit service keeps its rules as YAML files (a plain-text settings format), grouped by a `domain` (one container of related rules), each rule having a `requests_per_unit` over a `unit` such as minute or hour; it reloads the files when they change on disk, and a rule can be set to `shadow_mode`, where it is evaluated and counted but never rejects ([envoyproxy/ratelimit](https://github.com/envoyproxy/ratelimit), as of December 2026). Getting the new file to every copy of that service is your deployment's job, which is the same "circular must reach every branch" problem. Shadow mode is the safe way to ship a new version: run it as shadow first, read the counts, then switch it on.
+
+**What to watch.** A limiter that nobody watches is a guess running in production. For every rule, count three things in each minute, labelled with the rule and its version:
+
+- **allowed**: requests the rule let through;
+- **rejected**: requests it turned away with a 429;
+- **share rejected**: rejected ÷ (allowed + rejected).
+
+Envoy's reference service names its counters `total_hits`, `over_limit` and `near_limit` (hits above 80% of the limit by default, but not over it) and `shadow_mode` (hits shadow mode would have rejected); Envoy's local rate limit filter counts `ok`, `rate_limited` and `enforced`. The names differ between products, the idea does not. The `near_limit` counter is useful because it shows keys *approaching* the limit before they are rejected.
+
+The share alone cannot tell you whether the rule is right. Add two more readings, **how many different keys were rejected** and **how busy the backend is**. Take three situations for the same rule, `free` on `/search`, each with 10,000 requests in a minute:
+
+| | Allowed | Rejected | Share rejected | Keys rejected | Rejected per key | Backend busy | Reading |
+|---|---|---|---|---|---|---|---|
+| A | 9,000 | 1,000 | 1,000 ÷ 10,000 = 10% | 500 | 1,000 ÷ 500 = 2 | 40% | Too strict |
+| B | 9,900 | 100 | 100 ÷ 10,000 = 1% | 2 | 100 ÷ 2 = 50 | 95% | Too loose |
+| C | 9,000 | 1,000 | 1,000 ÷ 10,000 = 10% | 3 | 1,000 ÷ 3 = 333 | 45% | Doing its job |
+
+What to notice: A and C have the same 10% rejected, and opposite meanings. In A, 500 ordinary users each got turned away once or twice while the backend sat 40% busy, so the rule is rejecting real people for no benefit: **too strict**. In C, three keys were turned away hundreds of times each and the backend is calm: one or a few clients that ignore the limit, which is the rule working. In B, almost nothing is rejected, yet the backend is 95% busy, so the limit sits above what the backend can carry: **too loose**. The example script prints these readings:
+
+```text title="rule_rollout.py output"
+Reading the counters (free plan, /search, one minute):
+  A: 10.0% rejected, 2.0 per rejected key, backend 40% busy -> too strict: many keys turned away, backend has room
+  B: 1.0% rejected, 50.0 per rejected key, backend 95% busy -> too loose: little rejected, backend still overloaded
+  C: 10.0% rejected, 333.3 per rejected key, backend 45% busy -> doing its job: a few keys turned away again and again
+```
+
+The thresholds in the script (5% rejected, 3 rejections a key, 70% and 85% busy) are illustrative rules of thumb, not standards; choose your own from your traffic. The cure follows the reading: for A, raise the limit or give that plan a bigger one; for B, lower it, or add a cost-based limit if the heavy requests are few; for C, nothing, apart from contacting the client.
+
+The confusion to name out loud: **a high share rejected does not mean the limit is too strict, and a low one does not mean it is right.** Who was rejected, and how the backend feels, decide that.
+
+The code behind both outputs is in `examples/rate-limiting/python/rule_rollout.py` and `js/rule-rollout.mjs`; it is run, not pasted, so the page stays short.
+
+One sentence to remember: **keep the rules in one store with a cached copy in each limiter, expect a short gap in which old and new rules both apply, and judge a rule by who it rejects and how the backend feels, not by the share rejected alone.**
+
 ## Choosing a design
 
 The [algorithms page](/resilience/rate-limiting-algorithms/#choosing-between-them) compares the six
@@ -1222,7 +1299,8 @@ the real usage. Set `max_tokens` near what you need. On your own limiter, reserv
 - [RFC 9110 §10.2.3, Retry-After (2022)](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3) — the two formats the header can take.
 - [IETF draft: RateLimit header fields for HTTP (version 11, May 2026)](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/) — `RateLimit` and `RateLimit-Policy`.
 - [nginx `ngx_http_limit_req_module` (checked October 2026)](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html) — `burst`, `nodelay`, `dry_run` and the 503 default.
-- [Envoy global rate limiting](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/other_features/global_rate_limiting) and [local rate limit filter](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/local_rate_limit_filter) (checked October 2026) — local in front of global, and `failure_mode_deny`.
+- [Envoy global rate limiting](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/other_features/global_rate_limiting) and [local rate limit filter](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/local_rate_limit_filter) (checked October 2026; statistics `ok`, `rate_limited` and `enforced` rechecked December 2026) — local in front of global, `failure_mode_deny`, and the filter's counters.
+- [envoyproxy/ratelimit (as of December 2026)](https://github.com/envoyproxy/ratelimit) — rules as YAML files grouped by domain, reload on file change, `shadow_mode`, and the `total_hits`, `over_limit` and `near_limit` counters.
 - [Kong Rate Limiting Advanced (checked October 2026)](https://developer.konghq.com/plugins/rate-limiting-advanced/) — `sync_rate`, the accuracy-for-round-trips dial.
 - [Redis: build 5 rate limiters with Redis (2026)](https://redis.io/tutorials/howtos/ratelimiting/) — each algorithm as a Lua script, and why Lua beats `MULTI` and `WATCH`.
 - [redis-py retry helpers (checked October 2026)](https://redis.readthedocs.io/en/latest/retry.html) — the client's retry and backoff configuration.
