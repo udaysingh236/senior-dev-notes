@@ -36,6 +36,15 @@ Slug: `back-of-the-envelope-estimation` · Track: foundations · Researched Nove
 - AWS CPU options (as of December 2026): with simultaneous multithreading each thread is a vCPU;
   e.g. m5.xlarge = 2 cores × 2 threads = 4 vCPUs.
   https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-optimize-cpu.html
+- Availability and nines (added December 2026): AWS Well-Architected Reliability Pillar,
+  "Availability" (as of December 2026). Availability = available time ÷ total time; table: 99% =
+  3 days 15 h/year, 99.9% = 8 h 45 min, 99.99% = 52 min, 99.999% = 5 min; hard dependencies in
+  series multiply (99.99% x3 = 99.97%); independent redundant parts: 100% minus the product of
+  failure rates (2 x 99.9% = 99.9999%); shortcut of adding the 9s; higher targets cost more.
+  https://docs.aws.amazon.com/wellarchitected/latest/reliability-pillar/availability.html
+  Page uses a 365-day year (525,600 min) and 30-day month (43,200 min); script output matches the
+  AWS table (525.6 min = 8 h 45.6 min). The independence caveat for parallel copies is our own
+  judgment, flagged as such on the page.
 - Waiting time rule S ÷ (1 − u) (single-server queue, random arrivals) is taught and sourced on the
   latency-vs-throughput page; used here only as a 4-row table with S = 5 ms.
 
