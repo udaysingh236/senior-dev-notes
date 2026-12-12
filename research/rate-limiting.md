@@ -394,3 +394,23 @@ Read both pages top to bottom as a final-year student. Found and fixed:
   shows it can overshoot; reworded.
 
 Open items: none.
+
+### Gap fill: rules and monitoring (December 2026)
+
+Section "Where the rules live, and how to watch the limiter" added to the main page.
+
+- envoyproxy/ratelimit README (as of December 2026): rules are YAML, each file has a `domain` and
+  `descriptors`, each rule a `rate_limit` with `unit` and `requests_per_unit`; config is loaded
+  from the runtime directory and reloaded when the symlink is swapped or, with
+  `RUNTIME_WATCH_ROOT=false`, when files change; per-rule `shadow_mode` always returns OK but still
+  counts; stats `total_hits`, `over_limit`, `near_limit` (above `NEAR_LIMIT_RATIO`, 80% default,
+  below the limit), `shadow_mode`. https://github.com/envoyproxy/ratelimit
+- Envoy local rate limit filter docs (checked December 2026): stats `enabled`, `ok`,
+  `rate_limited`, `enforced`; the docs do not describe how bucket config behaves under dynamic
+  config updates, so the page does not claim anything about that.
+  https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/local_rate_limit_filter
+- Our own design, labelled as such on the page: the config store with a polled local cache, the
+  keep-last-copy-if-the-store-is-down choice, the "gap is at most one poll interval" reasoning,
+  and the strict/loose/doing-its-job thresholds (illustrative, in `rule_rollout.py`).
+- Example: `examples/rate-limiting/python/rule_rollout.py` and `js/rule-rollout.mjs`; both print
+  identical output (6 allowed against a new limit of 4; gap 9 - 2.5 = 6.5 s).

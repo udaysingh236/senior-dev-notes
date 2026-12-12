@@ -11,6 +11,7 @@ the page.
 | `compare.py` / `compare.mjs` | All six, set to 5 per 5 seconds (or a bucket of 5 at 1 a second), on the algorithms page's six scenarios: what each accepted and when it reached the server | nothing |
 | `naive_limiter.py` / `naive-limiter.mjs` | The in-memory limiter most people write first, and four ways it fails | nothing |
 | `redis_limiter.py` / `redis-limiter.mjs` | Token bucket in a Redis Lua script: the GET-then-SET race it prevents, the client key from `X-Forwarded-For`, HTTP headers, reserve-and-refund by cost, and failing open, closed or to a local share when Redis is down (including how long the client library's default retries take) | Redis + client library |
+| `rule_rollout.py` / `rule-rollout.mjs` | A rule change reaching four limiters that each keep a cached copy (the gap, with old and new rules both answering), and three sets of counters read as too strict, too loose or doing their job | nothing |
 | `client.py` / `client.mjs` | Retrying at once vs honouring Retry-After vs pacing with a client-side bucket | nothing |
 | `nginx/nginx.conf` + `nginx/test-nginx.sh` | nginx `limit_req` with `burst=4` and with `burst=4 nodelay` on the same burst of 8: the same 5 accepted, sent one a second or at once | nginx, curl, bash |
 
