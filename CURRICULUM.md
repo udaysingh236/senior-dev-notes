@@ -253,7 +253,7 @@ Small concepts are taught inside the page they belong to, as building blocks or 
 |---|---|---|---|---|
 | 1 | Neural networks for engineers | neural-networks-basics | reel | published (2026-12-01) |
 | 2 | Tokens, tokenization and context windows | tokens-and-context-windows | reel | published (2026-12-01) |
-| 3 | How an LLM writes: one token at a time | how-llms-generate-text | new | outline (2026-11-10) |
+| 3 | How an LLM writes: one token at a time | how-llms-generate-text | new | published (2026-12-15) |
 | 4 | Embeddings: meaning as numbers | embeddings | reel | outline (2026-11-10) |
 | 5 | Transformers and self-attention | transformers-and-attention | reel | outline (2026-11-10) |
 | 6 | How a model is trained: pretraining, SFT and RLHF | how-llms-are-trained | reel | outline (2026-11-10) |

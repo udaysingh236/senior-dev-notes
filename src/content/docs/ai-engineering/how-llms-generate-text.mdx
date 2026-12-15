@@ -1,101 +1,1127 @@
 ---
 title: "How an LLM writes: one token at a time"
-description: "How a language model picks the next token again and again until the answer is done. Outline: the full article is coming soon."
+description: "How a language model writes its answer one small piece at a time: it gives every possible next piece a chance, picks one, adds it to the text and repeats until it decides to stop. From the generation loop to temperature, the KV cache, why reading your prompt is fast but writing the answer is slow, and what streaming really sends."
 tagline: "How a language model picks the next token again and again until the answer is done."
 difficulty: beginner
 track: ai-engineering
 prerequisites: [tokens-and-context-windows]
-next: [embeddings, transformers-and-attention]
-outline: true
-giscus: false
-pagefind: false
-head:
-  - tag: meta
-    attrs:
-      name: robots
-      content: noindex
+next: [embeddings, transformers-and-attention, sampling-and-hallucinations, llm-apis-and-streaming]
+lastReviewed: 2026-12-15
 sidebar:
   order: 3
 ---
 
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Figure from '../../../components/Figure.astro';
 import NextTopics from '../../../components/NextTopics.astro';
-
-:::note[This page is an outline]
-The article is not written yet. What you see is the structure it will follow: every heading below
-will be filled in, first in plain words for a fresher, then in depth.
-:::
+import StepThrough from '../../../components/StepThrough.astro';
+import MentalModel from '../../../components/diagrams/how-llms-generate-text/MentalModel.astro';
+import KvCache from '../../../components/diagrams/how-llms-generate-text/KvCache.astro';
+import Timeline from '../../../components/diagrams/how-llms-generate-text/Timeline.astro';
+import Temperature from '../../../components/diagrams/how-llms-generate-text/Temperature.astro';
+import GenerateSim from '../../../components/sims/how-llms-generate-text/GenerateSim.astro';
 
 ## The question
 
-When a chatbot answers you, how does it decide what word comes next?
+When a chatbot answers you, the words appear a few at a time, as if someone were typing. Ask the
+same question twice and the answer can come out worded differently, or now and then plain wrong.
+And a long answer takes many seconds, even though your long question was read almost instantly.
+How does the model decide what word comes next, and why do these three things happen?
+
+The short answer: a language model never writes a whole answer. It does one small job, again and
+again: look at all the text so far and give every possible next piece of text a chance. The
+program around it picks one piece, adds it to the end of the text and asks again. That loop is why
+the answer arrives piece by piece, why it can differ each time (the pick is often a weighted roll,
+not always the top choice), and why writing is slow: every new piece needs a full run of the
+model, while your whole question was read in one run.
 
 ## The idea in plain words
 
-The whole idea, from start to finish, with one running example: the model completing "The capital of France is" one token at a time, with the probability of each choice.
+The pieces of text are **tokens**: a word, part of a word, or a punctuation mark, each with a
+number from the model's fixed list of about 200,000 pieces. The page on
+[tokens and context windows](/ai-engineering/tokens-and-context-windows/) explains them in full;
+here you only need to know that the model reads and writes tokens, not letters.
+
+Picture a game of "finish the sentence" with a friend who has read an enormous amount of text.
+You say "The capital of France is…", and they do not recite a prepared answer. They say one word,
+"Paris". Then they hear the whole sentence again, now with "Paris" at the end, and say the next
+word. They never plan more than one word ahead out loud; each word is chosen by looking at
+everything said so far.
+
+| In the game | In a language model |
+|---|---|
+| Your half-finished sentence | The **prompt**: the text you send |
+| Your friend's sense of what usually comes next | The model's chances for every possible next token |
+| Saying one word | Adding one token to the text |
+| Hearing the whole sentence again before the next word | Running the model again on the longer text |
+| Deciding the sentence is finished | Writing a special "end" token |
+
+The picture stops working in one place: your friend may choose the obvious word every time, but a
+chatbot usually rolls a weighted die. A likely word wins most of the time, not every time. That is
+the "same question, different answer" from the opening.
+
+Now the same story with real numbers. We follow one prompt through the whole page:
+**"The capital of France is"**. The chances below come from a small toy model we will build in
+code later on the page, with hand-picked numbers; a real model's numbers would differ, but the
+steps are identical.
+
+1. **The app sends the prompt.** The tokenizer turns it into 5 tokens: `The`, `␣capital`, `␣of`,
+   `␣France`, `␣is` (the `␣` marks the space that travels with each word).
+2. **The model gives every token a chance.** It reads all 5 tokens and answers with one chance
+   for every token in its list: "what comes next?" For our prompt, `␣Paris` gets 83%, `␣Lyon` 11%,
+   `␣a` 4% and `␣known` 2%. Every other token in the list gets close to 0%.
+3. **The app picks one.** Picture 100 lottery tickets: 83 say `␣Paris`, 11 say `␣Lyon`, 4 say
+   `␣a`, 2 say `␣known`. Draw one. This time it says `␣Paris`.
+4. **The pick is added, and the model runs again.** The text is now "The capital of France is
+   Paris", 6 tokens. The model reads all 6 and gives new chances: `.` 88%, `␣in` 12%. The draw
+   says `.`.
+5. **And again.** Now 7 tokens. The chances: `␣It` 60%, and 40% for a special token that means
+   "the answer is finished". We will write it `<end>`. The draw says `<end>`.
+6. **The loop stops.** The `<end>` token is not shown to you; it is a signal to stop. The answer is
+   " Paris.": 2 tokens of text, which took 3 runs of the model (one per token, counting `<end>`).
+7. **The app can also stop it.** If the model never wrote `<end>`, a length limit set by the app
+   would cut the answer off. The app can also name a piece of text, such as a blank line, that
+   stops the loop when it appears.
+8. **One run per token.** The prompt, however long, was read in one run. Every token of the answer
+   needed its own run. A 500-token answer is 500 runs, which is why long answers take long and why
+   apps show each token as soon as it is made.
+
+<Figure caption="The loop behind every answer: the model reads all the text so far and gives each possible next token a chance; one token is picked, added to the end, and the longer text goes round again until the end token is picked or a length limit is reached.">
+  <MentalModel />
+</Figure>
+
+Follow the loop in the figure once with your finger: text in at the top, chances out of the model,
+one pick, and the arrow on the right carrying the pick back to the end of the text. Each of the
+three surprises from the question lives in that loop. Piece by piece: each trip round the loop
+makes one token. Different answers: the pick is a draw, so step 3 could have drawn `␣Lyon`, an
+answer that is plainly wrong. Slow writing: one trip per token.
+
+That leaves five questions, one per building block below: what exactly is the model predicting,
+what is a "chance" in numbers, how is one token picked, how is each pick fed back in, and how does
+the loop know when to stop?
 
 ## The building blocks
 
-Each idea below gets four steps: what it is, why it exists, an example with real numbers, and only
-then the technical version.
+Five ideas carry the rest of the page. Each gets a plain sentence, the reason it exists, an
+example with numbers, and then the technical version.
 
 ### Next-token prediction
 
-### Probabilities and logits
+**What it is.** **Next-token prediction** is the one job a language model does: given some text,
+say how likely each token is to come next.
 
-### Generating in a loop
+**Why it exists.** It is a job that can be learned from ordinary text with no human labelling.
+Take any sentence from a book, hide the next token, and ask the model to guess it; the real token
+is the right answer. Billions of such guesses, each followed by a small correction, are how a model
+is trained (the page on [neural networks](/ai-engineering/neural-networks-basics/) shows how
+those corrections work). Writing a whole answer then needs nothing new: guess the next token, add
+it, guess again.
 
-### When generation stops
+**Example.** From the sentence "The capital of France is Paris." training makes several guessing
+games, one per position: after "The", guess `␣capital`; after "The capital", guess `␣of`; and so on,
+up to: after "The capital of France is", guess `␣Paris`. Each game rewards the model for giving
+the real next token a high chance.
+
+**The technical version.** One run of the model over its input is called a **forward pass**. Its
+output is one number for every token in the vocabulary, the model's fixed list of tokens: about
+200,000 numbers for a model like GPT-4o. The model knows nothing about "answers" or "questions";
+a chat app wraps your message in special tokens that mark who is speaking, and the model predicts
+what usually follows a message marked "user": a reply.
+
+**One thing beginners often confuse.** The model does not look up facts or plan a paragraph. It
+gives `␣Paris` a high chance because, in its training text, "capital of France is" was very often
+followed by "Paris". When the text it saw was less clear-cut, the chances spread out, and a wrong
+token can win the draw. That is one root of made-up answers, covered in
+[temperature, top-p and hallucinations](/ai-engineering/sampling-and-hallucinations/).
+
+### Probability: a chance written as a number
+
+**What it is.** A **probability** is a number from 0 to 1 that says how likely something is, where
+0 means "never" and 1 means "certain".
+
+**Why it exists here.** The model must say how likely every token is, all at once, in a form a
+program can draw from. Probabilities are that form.
+
+**Example.** Start with counts. A bag holds 10 marbles: 7 red, 2 blue, 1 green. The chance of
+drawing red is 7 out of 10, written 7 ÷ 10 = 0.7, or 70%. Blue is 2 ÷ 10 = 0.2 (20%) and green is
+1 ÷ 10 = 0.1 (10%). Notice that the chances of all the outcomes add up to 1:
+0.7 + 0.2 + 0.1 = 1.0. One of them must happen. Our prompt works the same way:
+0.83 + 0.11 + 0.04 + 0.02 = 1.00, if we pretend every other token in the list has a chance of
+exactly 0.
+
+**The technical version.** The model's output for one step is a **probability distribution** over
+the vocabulary: one probability per token, each between 0 and 1, all adding up to 1. In a real
+model no token gets exactly 0; most get tiny numbers such as 0.0000001. How the model turns its
+raw output into a proper distribution is the first section of Part 2.
+
+### Picking a token: the top choice or a weighted draw
+
+**What it is.** After the model has given every token a chance, the program around it picks one
+token, either always the most likely one or by a draw weighted by the chances.
+
+**Why it exists.** The model only says how likely each token is. Something has to turn those
+chances into one actual token, and the two obvious ways behave very differently.
+
+**Example.** Take our first step, `␣Paris` 83%, `␣Lyon` 11%, `␣a` 4%, `␣known` 2%, and repeat it
+100 times:
+
+| How we pick | Times `␣Paris` is picked, out of 100 | Times something else is picked |
+|---|---|---|
+| Always the most likely token | 100 | 0 |
+| A draw weighted by the chances | about 83 | about 17: `␣Lyon` about 11, `␣a` about 4, `␣known` about 2 |
+
+What to notice: always taking the top token gives the same answer every time; the draw gives
+`␣Paris` most of the time and something else roughly one time in six (17 out of 100).
+
+**The technical version.** Always taking the most likely token is called **greedy decoding**.
+Drawing by the chances is called **sampling**. Chat products sample by default, with a setting
+called **temperature** that makes the draw more or less adventurous. Part 2 shows exactly what
+temperature does to the numbers, and why greedy decoding, which sounds safer, often writes worse
+text.
+
+### The loop: each token is fed back in
+
+**What it is.** The model writes by repeating one step: predict the next token, pick one, add it
+to the end of the text, and run the model again on the longer text.
+
+**Why it exists.** The model only ever predicts one token. To get a whole answer, each new token
+must become part of the input for the next prediction, so that "Paris" is there when the model
+decides whether a full stop comes next.
+
+**Example.** Here is our answer, one row per run of the model:
+
+| Run | Tokens the model reads | Most likely next tokens | Picked |
+|---|---|---|---|
+| 1 | 5: The capital of France is | `␣Paris` 83%, `␣Lyon` 11%, `␣a` 4%, `␣known` 2% | `␣Paris` |
+| 2 | 6: The capital of France is Paris | `.` 88%, `␣in` 12% | `.` |
+| 3 | 7: The capital of France is Paris. | `␣It` 60%, `<end>` 40% | `<end>` |
+
+What to notice: the input grows by one token every run, and the chances at each run depend on
+what was picked before. Had run 1 drawn `␣Lyon`, every later row would be different.
+
+**The technical version.** A model that writes this way, each output fed back as input, is called
+**autoregressive**. Every model behind today's chat products works like this. The loop runs
+outside the model, in the serving software, and everything the loop needs from the model is the
+probability distribution for one more token.
+
+### When the writing stops
+
+**What it is.** The loop ends when the model picks the end token, when the answer reaches a length
+limit, or when a piece of text the app asked to stop at appears.
+
+**Why it exists.** Without a stopping rule the loop could run forever: there is always a "next
+token". The model needs a way to say "I am finished", and the app needs a way to say "that is
+enough".
+
+**Example.** Three ways our answer could end:
+
+| What happens | Stopped by | What you get |
+|---|---|---|
+| Run 3 draws `<end>` | The model | " Paris." The answer is complete |
+| The app allowed at most 1 token | The app's length limit | " Paris". Cut off after one token, no full stop |
+| The app asked to stop at "." | The app's stop text | " Paris". The "." itself is not included |
+
+**The technical version.** The end token is a **special token**: a reserved entry in the
+vocabulary that ordinary text never turns into, and that the model learned to write at the end of a
+reply. The length limit is the `max_tokens` setting of the request. The stop texts are called
+**stop sequences**. The API reports which rule ended the answer in a field called the **stop
+reason**: on Anthropic's API, `end_turn`, `max_tokens` or `stop_sequence`. The tokens page showed
+why ignoring the `max_tokens` case is dangerous: the answer is cut off but the request still
+succeeds.
 
 :::tip[If you stop here]
-Three to five plain sentences that sum up Part 1, so you could explain the idea to a friend.
+- A language model does one job: given the text so far, it gives every possible next token a
+  chance. The chances add up to 1.
+- The program around it picks one token, either the most likely (greedy) or by a weighted draw
+  (sampling), adds it to the text, and runs the model again. An answer is this loop, one token per
+  run.
+- The draw is why the same question can give different answers, and why an unlikely, wrong token
+  sometimes wins.
+- The loop stops when the model writes its special end token, when the answer hits the app's
+  `max_tokens` limit, or when a stop text appears. The API tells you which in the stop reason.
+- Your prompt is read in one run, but each answer token needs a run of its own, so long answers
+  are slow, and apps stream each token as soon as it exists.
 :::
 
 ## Going deeper
 
-The hard question for readers who already know the basics, and the problem behind it in numbers.
+Here is the question for readers who already call these APIs: **your 2,000-token prompt is read
+in a few hundredths of a second, yet the 500-token answer takes several seconds. Reading four
+times as many tokens was dozens of times faster than writing. Why? And if each answer token needs
+a full run of the model over all the text so far, why doesn't every new token take longer than the
+one before, as the text grows?**
+
+The answers decide numbers you will meet in production. Two speeds, not one: the **time to first
+token** (how long until the first piece appears) and the **time per output token** (how fast the
+rest arrives). A bill and a latency budget that grow with the length of the answer far more than
+with the length of the question. And a stack of settings, `temperature`, `max_tokens`,
+`stop_sequences`, `stream`, each of which changes what the loop does.
+
+The second half of this page answers the "how does it choose" question precisely: where the
+chances come from, what temperature does to them, how stop rules really work, and what a stream of
+tokens looks like on the wire.
 
 ## The obvious fix, and why it breaks
 
-What people try first, and exactly where it fails.
+Write the loop from Part 1 exactly as described: each step, run the model over the whole text so
+far, take the chances for the next token, pick, append. It works, and it is how you would write it
+on the first try. The problem is the amount of work.
+
+Count the work in **token positions**: one position is one token passing through the model once.
+Take a 1,000-token prompt and a 500-token answer.
+
+- Step 1 runs over the 1,000 prompt tokens: 1,000 positions.
+- Step 2 runs over the prompt plus the first answer token: 1,001 positions.
+- Each step adds one. Step 500 runs over 1,000 + 499 = 1,499 positions.
+
+Add up all 500 steps with a pairing trick. Pair step 1 with step 500: 1,000 + 1,499 = 2,499. Pair
+step 2 with step 499: 1,001 + 1,498 = 2,499. Every pair adds up to 2,499, because one side grows by
+one as the other shrinks by one. 500 steps make 250 pairs, so the total is 250 × 2,499 = 624,750
+positions.
+
+The text itself is only 1,000 + 500 = 1,500 tokens. The naive loop processed it
+624,750 ÷ 1,500 ≈ 416 times over. Worse, the cost of each step keeps growing: the 500th token cost
+1,499 positions, half as much again as the first token's 1,000. On a long chat with a
+100,000-token history, every single answer token would mean pushing all 100,000 tokens through the
+model again.
+
+Look at what the naive loop repeats. At step 2 it processes "The capital of France is" again,
+exactly as in step 1, and produces exactly the same numbers for those five tokens, because they
+have not changed. Only the newest token is new. If the model could keep its working for the old
+tokens and do fresh work only for the new one, writing 500 tokens would cost 1,000 positions to
+read the prompt plus 1 per answer token: 1,000 + 500 = 1,500 positions in total, against 624,750.
+
+That is exactly what real systems do, and the next section shows what they keep and why keeping
+it is allowed.
 
 ## How it works, piece by piece
 
-### From logits to probabilities
+### The KV cache: why the loop does not start over
 
-### Greedy choice vs sampling
+**The picture.** Think of an interpreter at a long meeting who takes a short note on every
+sentence as it is spoken. When asked "what did they agree on?", the interpreter reads their notes;
+they do not ask everyone to repeat the whole meeting. Each new sentence adds one note. Old notes
+never change, because what was said earlier does not change.
 
-### Prefill vs decode: why reading is fast and writing is slow
+| At the meeting | In the model |
+|---|---|
+| One note per sentence spoken | Saved numbers for every token, at every layer of the model |
+| Reading the notes to answer | Each new token looking back at the saved numbers |
+| Old notes never rewritten | Saved numbers for earlier tokens never change |
+| One new note per new sentence | One fresh set of numbers per new token |
+| The notebook filling up | Memory used grows with every token |
 
-### Streaming tokens to the user
+**What it is.** The **KV cache** (key-value cache) is the set of numbers the model saves for every
+token it has already processed, so that each new token only needs fresh work for itself.
+
+**Why it exists.** It turns the naive loop's 624,750 positions into 1,500, as we counted above,
+and keeps each step's cost from growing with the length of the text.
+
+**What is saved, in plain words.** Inside the model, every token passes through a stack of
+**layers**: rounds of calculation, one after another. At each layer, the model makes a few
+**vectors** for each token. A vector here is a list of numbers, such as [0.2, −1.3, 0.7]; real ones
+hold about 128 numbers. Two of them matter here: the **key**, which describes what this token
+offers, and the **value**, the information it passes on. When a later token is processed, it
+compares itself with the keys of all earlier tokens to decide which ones matter, and takes a blend
+of their values. How that comparison works is the subject of
+[transformers and attention](/ai-engineering/transformers-and-attention/); for this page, what
+matters is who looks at whom.
+
+**Why keeping them is allowed.** In these models a token only ever looks back, at itself and
+earlier tokens, never forward. So the key and value of `␣France` are computed from "The capital
+of France" alone, and adding `␣Paris` later cannot change them. They can be computed once and
+saved. (A rule built into the model makes this true: during training, each position is blocked
+from seeing later positions, because at writing time the later tokens do not exist yet.)
+
+**Without the cache and with it.** Here is a 4-token prompt followed by 3 new tokens, drawn one
+row per step:
+
+<Figure caption="One row per step of writing. Without a cache, every step processes the whole text again: 4, then 5, then 6 positions. With a KV cache, the prompt is processed once and each later step does fresh work for only the newest token, reading the saved keys and values for the rest.">
+  <KvCache />
+</Figure>
+
+Read each panel from top to bottom. On the left, every row is longer than the one before, and all
+of it is fresh work. On the right, after the first row, each step adds one blue square and reads
+the dashed ones from the cache. The gap between 15 and 6 is small with 4 tokens; with 1,000 tokens
+it is the gap between 624,750 and 1,500.
+
+**What it costs: memory.** The tokens page worked out the size of these notes for Meta's Llama 3
+8B model (8 billion learned numbers): 32 layers, each saving 8 keys and 8 values of 128 numbers
+per token (the model keeps 8 of each side by side, so that it can look back in 8 different ways
+at once), at 2 bytes per number. Step by step:
+
+- numbers per token: 32 layers × 8 × 128 × 2 (a key and a value) = 65,536
+- bytes per token: 65,536 × 2 bytes = 131,072 bytes, which is 128 KB (1 KB is 1,024 bytes)
+- for our 1,000-token prompt and 500-token answer: 1,500 tokens × 128 KB = 192,000 KB
+- in megabytes: 192,000 ÷ 1,024 = 187.5 MB, for one conversation
+
+That is memory on the graphics chip (**GPU**) that runs the model, which is small and expensive. A
+server handling 100 such conversations at once needs 100 × 187.5 MB = 18,750 MB, and 18,750 ÷ 1,024 ≈ 18.3 GB, for
+notes alone. Managing that memory well is most of what serving software does; the
+[model serving page](/ai-engineering/model-serving-vllm/) covers it.
+
+**One thing beginners often confuse.** The KV cache is not a memory of past chats, and it is not
+the context window. It lives for one request and is thrown away when the answer is done. (A
+feature called [prompt caching](/ai-engineering/prompt-caching/) keeps it a little longer when
+many requests start with the same text.) The window is a limit on how many tokens one request may
+hold; the KV cache is the working notes for those tokens.
+
+The one sentence to remember: because a token never looks forward, its keys and values never
+change, so the model saves them once and each new token costs one token's worth of fresh work.
+
+That raises the question from "Going deeper": if each answer token now costs about the same small
+amount of work, why is writing still so much slower than reading?
+
+### Prefill and decode: why reading is fast and writing is slow
+
+**The picture.** A cook works in a kitchen with a large pantry down the hall. To cook any dish,
+the cook must carry every jar from the pantry to the counter, because every recipe uses every jar.
+The carrying takes far longer than the cooking. With a list of 2,000 dishes known in advance, the
+cook carries the jars once and cooks all 2,000 at the counter. But when each dish depends on how
+the previous one turned out, the cook must cook one dish, find out what the next one is, and carry
+everything again.
+
+| In the kitchen | In the model |
+|---|---|
+| The jars in the pantry | The model's **weights**: its billions of learned numbers, stored in GPU memory |
+| Carrying the jars to the counter | Reading the weights from memory into the chip's calculating units |
+| Cooking at the counter | The multiplications themselves |
+| 2,000 dishes known in advance | The 2,000 tokens of the prompt, all known at the start |
+| One dish at a time, each depending on the last | Answer tokens, each depending on the one before |
+
+The picture stops working in one way: real jars would run out, and weights never do. They are only
+read, never used up.
+
+**What it is.** Serving a request has two phases. **Prefill** reads the whole prompt in one pass,
+all tokens at once, and fills the KV cache. **Decode** then writes the answer, one pass per token.
+
+**Why it matters.** The two phases are limited by different things, so they have different
+speeds, and they show up as two different latency numbers. Two ideas first.
+
+A **FLOP** (floating-point operation) is one multiplication or one addition of two decimal
+numbers. A forward pass costs about 2 FLOPs per weight per token: each weight is multiplied once
+and the result added once (Kaplan et al., 2020). For an 8-billion-weight model that is
+2 × 8,000,000,000 = 16,000,000,000 FLOPs, 16 billion, per token.
+
+**Memory bandwidth** is how many bytes per second can move from the chip's memory to its
+calculating units. It is the width of the hall between pantry and counter.
+
+**Worked example.** Take Llama 3 8B on one NVIDIA H100, a common data-centre GPU. Its datasheet
+gives 3.35 TB/s of memory bandwidth, which is 3,350 GB every second, and about 989 TFLOP/s for this
+kind of maths, which is 989 million million FLOPs every second (as of December 2026,
+[NVIDIA](https://www.nvidia.com/en-us/data-center/h100/)). The weights take 8 billion × 2 bytes =
+16 billion bytes. Here we count a GB as a billion bytes, the way bandwidth figures do, so that is
+16 GB. (The tokens page counted the same bytes the 1,024 way and got about 15 GB; it is the same
+amount of memory.)
+
+*Decode, one token.* Every pass must read all 16 GB of weights. At 3,350 GB per second, that takes
+16 ÷ 3,350 ≈ 0.0048 s, which is 4.8 ms. The maths for one token is 16 billion FLOPs; at 989 million
+million per second that takes 16,000,000,000 ÷ 989,000,000,000,000 ≈ 0.000016 s, which is
+0.016 ms. So the chip spends 4.8 ms carrying jars and 0.016 ms cooking: it is busy calculating
+only 0.016 ÷ 4.8, about a third of one percent, of the time. Decode is limited by memory
+bandwidth; engineers call this **memory-bound**. One conversation cannot go faster than one token per 4.8 ms, which is
+1 ÷ 0.0048 ≈ 208, so about 210 tokens per second.
+
+*Prefill, 2,000 tokens.* The weights are read once and used for all 2,000 tokens. The reading
+still takes 4.8 ms, but now the maths is 2,000 × 16 billion = 32,000 billion FLOPs, which at 989
+million million per second takes 32,000,000,000,000 ÷ 989,000,000,000,000 ≈ 0.032 s, or 32 ms.
+Prefill is limited by calculation, and the chip is fully busy; engineers call this
+**compute-bound**.
+
+*The whole request.* The first answer token comes out of the prefill pass itself: its last step
+gives the chances for token 1. The other 499 tokens need a decode pass each:
+499 × 4.8 ms ≈ 2,395 ms, about 2.4 s. So the first token appears after about 32 ms, and the last
+after about 32 + 2,395 = 2,427 ms, about 2.4 s.
+
+<Figure caption="Drawn to scale, best case for an 8-billion-weight model on one H100. Reading the 2,000-token prompt is one pass, about 0.03 s, the green sliver on the left. Writing the 500-token answer is 500 passes of about 4.8 ms each, about 2.4 s, which fills the rest of the line.">
+  <Timeline />
+</Figure>
+
+What you saw: reading four times as many tokens took about a seventy-fifth of the time of
+writing (32 ms against 2,400 ms; 2,400 ÷ 32 = 75). These are ideal limits; real servers are
+slower in both phases, but the shape holds.
+
+**The technical version.** The two numbers users feel are the **time to first token** (TTFT):
+waiting in the server's queue, plus prefill, plus the network; and the **time per output token**
+(TPOT), the time of one decode step. For an answer of N tokens:
+
+total time ≈ TTFT + (N − 1) × TPOT
+
+where N is the number of output tokens. With our numbers: 0.032 s + 499 × 0.0048 s
+= 0.032 + 2.395 ≈ 2.43 s. Databricks' guide to inference performance makes the same point from
+measurements: memory bandwidth, not peak calculating power, predicts how fast tokens are written
+([Databricks, 2023](https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices)).
+
+**Why servers batch.** The chip idles during decode, waiting for weights. So servers run many
+conversations' decode steps together in a **batch**: one read of the 16 GB serves the next token
+of 32 conversations at once. Each conversation still reads its own KV cache, so batching is not
+free, but it is the reason one GPU can serve many users. The price is latency: a bigger batch
+means each step takes a little longer, and new requests may wait for a slot.
+
+**One thing beginners often confuse.** A long prompt is not usually what makes an answer slow.
+Doubling the prompt from 2,000 to 4,000 tokens adds about 32 ms of prefill in our example; asking
+for 500 more answer tokens adds 500 × 4.8 ms = 2,400 ms. If an LLM feature is too slow, look at the
+output length first.
+
+The one sentence to remember: prefill reads every prompt token in one pass and is limited by
+calculation; decode writes one token per pass and is limited by how fast the weights can be read
+from memory, so output tokens cost far more time than input tokens.
+
+That explains the speed. Now back to the decision itself: what are the model's raw numbers, and
+how do they become the chances we have been using?
+
+### From scores to chances: logits and softmax
+
+**What it is.** The model's raw output is one score per token, called a **logit**, and a formula
+called **softmax** turns the scores into probabilities that add up to 1.
+
+**Why it exists.** The last layer of the model produces ordinary numbers: they can be negative,
+they do not add up to anything in particular, and a bigger one only means "more likely". To draw a
+token we need proper chances. Softmax converts the scores while keeping their order: the highest
+score always gets the highest chance.
+
+**A quick refresher on powers and e.** A **power** means multiplying a number by itself a given
+number of times: 2³ = 2 × 2 × 2 = 8. A power is always positive, and it grows quickly: 2⁴ = 16,
+2⁵ = 32. Softmax uses powers of one special number, **e**, which is about 2.718. Nobody works its
+powers out by hand; a calculator gives e¹ ≈ 2.72, e² ≈ 7.39, e³ ≈ 20.1 and e⁵ ≈ 148.4. A difference
+of 1 in the power multiplies the result by about 2.72.
+
+**Worked example.** After "The capital of France is", our toy model gives four scores: `␣Paris` 5,
+`␣Lyon` 3, `␣a` 2, `␣known` 1. Softmax does three things:
+
+1. Raise e to each score: e⁵ ≈ 148.4, e³ ≈ 20.1, e² ≈ 7.39, e¹ ≈ 2.72. All positive now.
+2. Add them up: 148.4 + 20.1 + 7.39 + 2.72 ≈ 178.6.
+3. Divide each by the total:
+   - `␣Paris`: 148.4 ÷ 178.6 ≈ 0.831, so 83%
+   - `␣Lyon`: 20.1 ÷ 178.6 ≈ 0.112, so 11%
+   - `␣a`: 7.39 ÷ 178.6 ≈ 0.041, so 4%
+   - `␣known`: 2.72 ÷ 178.6 ≈ 0.015, so 2% (rounded)
+
+These are the chances from Part 1, and they add up to 1, because each was divided by the same total.
+
+Why powers, rather than dividing each score by the total score? Two reasons. Scores can be
+negative, and powers never are. And a gap between two scores turns into a fixed ratio between their
+chances: `␣Paris` scores 2 more than `␣Lyon`, so it is e² ≈ 7.4 times as likely
+(83% ÷ 11% ≈ 7.5, the small difference is rounding). Add 10 to every score and the chances do not
+change at all, because only the gaps matter.
+
+**The formula.** For a token i with score zᵢ:
+
+P(i) = e^zᵢ ÷ (e^z₁ + e^z₂ + … + e^z_V)
+
+where P(i) is the probability of token i, zᵢ is its logit, and V is the size of the vocabulary,
+about 200,000. In our example V is 4 and the bottom of the fraction is the 178.6 from step 2.
+
+**Log probabilities.** Some APIs return a **logprob** for each token they write: the logarithm of
+its probability. A quick refresher: the natural logarithm, written ln, answers "e to what power
+gives this number?" Because e⁰ = 1, ln(1) = 0; numbers below 1 give negative answers. So
+ln(0.83) ≈ −0.19 and ln(0.11) ≈ −2.2. A logprob near 0 means the model was almost certain; a large
+negative one means the token was a long shot. Engineers use logprobs to measure how confident a
+model was, for example in a yes-or-no classifier.
+
+**One thing beginners often confuse.** A probability of 83% is not the chance that "Paris" is
+true. It is how often, in the model's experience of text, this token followed text like this one.
+A model can give a confident 95% to a wrong token.
+
+The one sentence to remember: the model writes one score per token; softmax raises e to each score
+and divides by the total, so the highest score gets the highest chance and the chances add to 1.
+
+### Choosing the token: greedy, sampling and temperature
+
+Part 1 named the two ways to pick. Now we can say exactly what each does to the numbers, and what
+the temperature setting changes.
+
+**The setup.** We keep our four scores, 5, 3, 2 and 1, and our toy model, whose full table of
+scores lives in the code later on the page. Remember from the Part 1 table that after "." the toy
+model gives `␣It` 60% and `<end>` 40%.
+
+**Greedy: always the top choice.** Greedy decoding takes the highest probability every time. It is
+predictable: the same input always gives the same output. But watch it run on our toy model:
+
+```text
+The capital of France is Paris. It is Paris. It is Paris. It is
+```
+
+After "Paris." the most likely token is `␣It` (60%), not `<end>` (40%). Greedy takes `␣It`, then
+`␣is`, then `␣Paris` again, and the text loops until `max_tokens` cuts it off. This is a known
+weakness of always maximising: on longer texts it falls into bland, repeating loops. A widely cited
+study of text generation found that choosing the most likely words leads to "repetitive" text,
+while drawing from the chances does not (Holtzman et al., ICLR 2020). Real models loop less often
+than our toy, but the pattern is the same, and you will see it with small local models at greedy
+settings.
+
+**Sampling: a weighted draw.** The program draws a random number between 0 and 1 and walks down
+the list adding up chances until it passes the number. With a draw of 0.90: `␣Paris` covers 0 to
+0.831; adding `␣Lyon` covers up to 0.831 + 0.112 = 0.943. 0.90 falls inside, so `␣Lyon` is picked.
+A draw of 0.50 would give `␣Paris`. Running our toy model with sampling and two different starting
+seeds for the random numbers gives:
+
+```text
+seed 1: The capital of France is Paris. It has food.
+seed 4: The capital of France is Lyon. It is Paris. It has food.
+```
+
+Both answers ended on their own with `<end>`, because at each "." the draw had a 40% chance of
+stopping. And seed 4 shows the cost of sampling: an 11% draw put a wrong city in the first
+sentence.
+
+**Temperature: sharpening or flattening the chances.** **Temperature** is a number that divides
+every score before softmax. It does not change the order of the tokens, only how far apart their
+chances are. Here is the same input at three settings, worked out with the same three softmax
+steps (the code later on the page prints these numbers):
+
+| Temperature | Scores after dividing | `␣Paris` | `␣Lyon` | `␣a` | `␣known` |
+|---|---|---|---|---|---|
+| 0.5 | 10, 6, 4, 2 | 97.9% | 1.8% | 0.2% | under 0.1% |
+| 1 | 5, 3, 2, 1 (unchanged) | 83.1% | 11.2% | 4.1% | 1.5% |
+| 2 | 2.5, 1.5, 1, 0.5 | 57.9% | 21.3% | 12.9% | 7.8% |
+
+What to notice: dividing by 0.5 doubles every gap between scores, so the top token takes almost
+everything; dividing by 2 halves every gap, so the chances spread out. As the temperature
+approaches 0 the gaps become huge and sampling turns into greedy decoding, which is why APIs treat
+temperature 0 as "always the top choice".
+
+<Figure caption="The same four scores at three temperatures. At 0.5 Paris takes 98% of the chance; at 2 it falls to 58% and the other three share the rest. Temperature changes the spread, never the order.">
+  <Temperature />
+</Figure>
+
+**The technical version.** With temperature T, softmax uses zᵢ ÷ T in place of zᵢ:
+
+P(i) = e^(zᵢ ÷ T) ÷ (e^(z₁ ÷ T) + … + e^(z_V ÷ T))
+
+Real APIs add more controls on top. **Top-k** keeps only the k most likely tokens before drawing;
+**top-p** (also called nucleus sampling) keeps the smallest group of top tokens whose chances add
+up to at least p, for example 0.9, so the long tail of near-impossible tokens can never be drawn.
+Both are covered with their failure modes in
+[temperature, top-p and hallucinations](/ai-engineering/sampling-and-hallucinations/).
+
+The simulation below runs our toy model through the loop. Each step shows the chances at the
+temperature you choose, then the pick, which is added to the text.
+
+<GenerateSim />
+
+What to take from it: at temperature 0 the loop is fully predictable, and fully stuck. At
+temperature 1 the answers vary and usually end by themselves, at the cost of an occasional wrong
+first word. Higher temperatures give the unlikely tokens more wins.
+
+**One thing beginners often confuse.** Temperature does not make a model smarter or more creative
+in any deep sense. It adds no knowledge and no new candidates; it only changes how often the
+less likely candidates win the draw. For extraction, classification and code, a low temperature is
+usually right; for brainstorming, a higher one.
+
+The one sentence to remember: greedy always takes the top token and can loop; sampling draws by the
+chances and can pick a wrong token; temperature divides the scores before softmax, sharpening the
+chances below 1 and flattening them above 1.
+
+### Stopping: special tokens, stop sequences and max_tokens
+
+Part 1 listed the three stopping rules. Here is how each works in a real system, and the request
+and response fields that control them.
+
+**The end token, for real.** In Meta's Llama 3, a chat is wrapped in special tokens: each message
+starts with a header naming its role (system, user or assistant) and ends with `<|eot_id|>`
+("end of turn", token ID 128009). The prompt ends with an open assistant header, so the most
+likely continuation is a reply, and the model ends its reply by writing `<|eot_id|>` itself
+([Meta, Llama 3 prompt format](https://www.llama.com/docs/model-cards-and-prompt-formats/meta-llama-3/)).
+The serving software watches for that ID and stops the loop. It never appears in the text you
+receive.
+
+**Stop sequences.** A stop sequence is checked on the text, not the token IDs, after each new
+token. That matters because one stop string can arrive split across two tokens, or in the middle
+of one, so the server compares the end of the text so far against each stop string and trims the
+match. As our three-way table in Part 1 showed, the stop text itself is not returned.
+
+**`max_tokens`.** The loop counts output tokens and stops at the limit, whatever is happening in
+the sentence. It is your limit, not the model's: the model has no idea it is close to it.
+
+Here are the fields that control the loop in a call to Anthropic's Messages API (OpenAI's and
+Google's APIs have fields with the same jobs under slightly different names). The values in the
+last column are illustrative.
+
+| Field | Where | What it changes in the loop | Example value |
+|---|---|---|---|
+| `max_tokens` | request | The most passes of the loop | `1000` |
+| `temperature` | request | Divides the scores before the draw | `0.2` for extraction |
+| `stop_sequences` | request | Text that ends the loop when it appears | `["\n\nUser:"]` |
+| `stream` | request | Send each token as it is made, or the whole answer at the end | `true` |
+| `stop_reason` | response | Which rule ended the loop: `end_turn`, `max_tokens`, `stop_sequence` (or `tool_use` when the model asks your code to run a tool) | `end_turn` |
+| `stop_sequence` | response | Which of your stop texts fired, if any | `null` |
+| `usage.output_tokens` | response | How many passes of the loop ran, which is what you pay for | `212` |
+
+What to notice: four request fields shape the loop, and the response tells you how it ended
+(as of December 2026, [Anthropic stop reasons](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)).
+
+The one sentence to remember: the model stops itself by writing a special end token; the app stops
+it with `max_tokens` or a stop sequence; and the stop reason says which happened.
+
+### Streaming: sending each token as it is made
+
+**What it is.** **Streaming** means the server sends each piece of the answer to the app as soon
+as the loop produces it, instead of waiting for the whole answer.
+
+**Why it exists.** From the prefill and decode numbers: a 500-token answer takes about 2.4 s even
+in the best case, but its first token exists after about 0.03 s. Without streaming, the user stares
+at a spinner for the full 2.4 s (much longer on real servers). With streaming, text starts
+appearing almost at once, and people read at roughly the speed the tokens arrive. Streaming does
+not make the answer finish sooner; it makes the waiting visible and useful.
+
+**How it is sent.** The common format is **server-sent events** (SSE): an ordinary HTTP response
+that the server keeps open and writes to in small chunks. Each chunk is an event: a line naming
+the event type, a line of JSON data, and a blank line. A streamed " Paris." from Anthropic's API
+looks roughly like this (shortened):
+
+```text
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_...","usage":{"input_tokens":12}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" Paris"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"."}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}
+
+event: message_stop
+data: {"type":"message_stop"}
+```
+
+What to notice: the text arrives in `content_block_delta` events, and the stop reason and output
+count arrive only near the end, in `message_delta`. The full stream also has
+`content_block_start` and `content_block_stop` events around each block, and `ping` events to keep
+the connection alive ([Anthropic streaming docs](https://platform.claude.com/docs/en/build-with-claude/streaming)).
+The step-through below follows one request from the app's side.
+
+<StepThrough
+  title="A streamed answer"
+  actors={[
+    { id: 'app', label: 'Your app', kind: 'client' },
+    { id: 'api', label: 'API server', kind: 'server' },
+    { id: 'model', label: 'Model', kind: 'server' },
+  ]}
+  steps={[
+    { from: 'app', to: 'api', label: 'stream: true', text: 'Your app sends the request with stream set to true. The HTTP response will stay open until the answer is complete.' },
+    { from: 'api', to: 'model', label: 'prompt', text: 'The server waits for a free slot on a GPU, then runs prefill over the prompt tokens and fills the KV cache.' },
+    { from: 'api', to: 'app', label: 'message_start', text: 'The first event: the message ID and the input token count. No text yet.', dashed: true },
+    { from: 'model', to: 'api', label: '␣Paris', text: 'The end of prefill gives the chances for the first token; the draw picks ␣Paris.' },
+    { from: 'api', to: 'app', label: 'text_delta', text: 'The token goes out at once, as a content_block_delta event. This moment is the time to first token.', dashed: true, tone: 'ok' },
+    { from: 'model', to: 'api', label: '.', text: 'One decode pass later, the next token. Its delta follows in the same way.' },
+    { from: 'model', to: 'api', label: '<end>', text: 'The next pass picks the end token. It is not sent as text; it ends the loop.', tone: 'warn' },
+    { from: 'api', to: 'app', label: 'message_delta', text: 'The stop reason (end_turn) and the output token count arrive, then a message_stop event, and the response closes.', dashed: true },
+  ]}
+  summary="The app received the text one token at a time over a single open HTTP response. The first token arrived right after prefill; the stop reason and usage came last. Total time is the same as without streaming; the user stops waiting sooner."
+/>
+
+**The technical version.** In the official SDKs you iterate over the stream and append each text
+delta; helpers also rebuild the final message for you. Two details catch people. A delta is not a
+word: it can be part of a word, several words, or a space. And the useful metadata, the stop
+reason and the output token count, is only known at the end, so code that logs usage or checks for
+truncation must wait for `message_delta`. OpenAI's Chat Completions streams over SSE too, with a
+different event shape.
+
+**One thing beginners often confuse.** Streaming is not a different way of generating. The model
+runs the same loop either way; streaming only decides whether the server forwards each token
+immediately or holds them until the end.
+
+The one sentence to remember: streaming forwards each token over an open HTTP response as the loop
+makes it, so the user sees text after the time to first token instead of after the whole answer.
+
+## Build it yourself
+
+Here is the whole loop in code, around the toy model used throughout this page. The model is a
+table of hand-picked scores that looks only at the last token; a real model would look at all of
+them and score 200,000 tokens, but the loop around it is the same. The runnable files, including
+the toy model and a seeded random number generator that gives identical draws in both languages,
+are in
+[`examples/how-llms-generate-text/`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/how-llms-generate-text).
+
+First, scores to chances, and the two ways to pick:
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="next_token.py"
+import math
+
+LOGITS = {" Paris": 5.0, " Lyon": 3.0, " a": 2.0, " known": 1.0}  # after "The capital of France is"
+
+
+def softmax(logits: dict[str, float], temperature: float = 1.0) -> dict[str, float]:
+    """Turn scores into probabilities that add up to 1."""
+    scaled = {tok: s / temperature for tok, s in logits.items()}
+    top = max(scaled.values())  # subtract the largest first so exp() never overflows
+    powers = {tok: math.exp(s - top) for tok, s in scaled.items()}
+    total = sum(powers.values())
+    return {tok: p / total for tok, p in powers.items()}
+
+
+def greedy(probs: dict[str, float]) -> str:
+    return max(probs, key=probs.get)
+
+
+def sample(probs: dict[str, float], rand: float) -> str:
+    """Weighted pick: walk the tokens, adding up chances, until we pass the random number."""
+    running = 0.0
+    for tok, p in probs.items():
+        running += p
+        if rand < running:
+            return tok
+    return tok  # guards against rounding: the total can be 0.9999999
+
+# temperature 0.5: Paris 97.9%, Lyon 1.8%, a 0.2%, known 0.0%
+# temperature 1.0: Paris 83.1%, Lyon 11.2%, a 4.1%, known 1.5%
+# temperature 2.0: Paris 57.9%, Lyon 21.3%, a 12.9%, known 7.8%
+# greedy picks: Paris
+# 1,000 samples: Paris 818, Lyon 122, a 44, known 16
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="next-token.mjs"
+const LOGITS = { ' Paris': 5, ' Lyon': 3, ' a': 2, ' known': 1 }; // after "The capital of France is"
+
+/** Turn scores into probabilities that add up to 1. */
+export function softmax(logits, temperature = 1) {
+  const entries = Object.entries(logits).map(([tok, s]) => [tok, s / temperature]);
+  const top = Math.max(...entries.map(([, s]) => s)); // subtract the largest so exp() never overflows
+  const powers = entries.map(([tok, s]) => [tok, Math.exp(s - top)]);
+  const total = powers.reduce((sum, [, p]) => sum + p, 0);
+  return Object.fromEntries(powers.map(([tok, p]) => [tok, p / total]));
+}
+
+export const greedy = (probs) => Object.keys(probs).reduce((a, b) => (probs[b] > probs[a] ? b : a));
+
+/** Weighted pick: walk the tokens, adding up chances, until we pass the random number. */
+export function sample(probs, rand) {
+  let running = 0;
+  let tok;
+  for ([tok] of Object.entries(probs)) {
+    running += probs[tok];
+    if (rand < running) return tok;
+  }
+  return tok; // guards against rounding: the total can be 0.9999999
+}
+
+// temperature 0.5: Paris 97.9%, Lyon 1.8%, a 0.2%, known 0.0%
+// temperature 1.0: Paris 83.1%, Lyon 11.2%, a 4.1%, known 1.5%
+// temperature 2.0: Paris 57.9%, Lyon 21.3%, a 12.9%, known 7.8%
+// greedy picks: Paris
+// 1,000 samples: Paris 818, Lyon 122, a 44, known 16
+```
+  </TabItem>
+</Tabs>
+
+Two details are worth a second look. Subtracting the largest score before `exp` changes nothing
+(only the gaps matter, as the softmax section showed) but stops large scores from overflowing. And
+1,000 weighted draws gave `␣Paris` 818 times, close to the 831 you would expect from 83.1%; draws
+wander around their chances, they do not match them exactly.
+
+Then the loop itself, written as a stream: a generator that hands out each token as soon as it is
+picked and returns the stop reason at the end.
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="generate.py"
+from typing import Iterator
+from next_token import greedy, sample, softmax
+from toy_model import END, model, mulberry32
+
+
+def generate(prompt: list[str], max_tokens: int, temperature: float = 1.0,
+             stop: list[str] = (), seed: int = 0) -> Iterator[str]:
+    """Yield new tokens one at a time (streaming). The return value is the stop reason."""
+    tokens, text, rand = list(prompt), "", mulberry32(seed)
+    for _ in range(max_tokens):
+        logits = model(tokens)             # one forward pass
+        tok = greedy(logits) if temperature == 0 else sample(softmax(logits, temperature), rand())
+        if tok == END:
+            return "end_turn"              # the model chose to finish
+        tokens.append(tok)                 # the new token becomes part of the input
+        text += tok
+        for s in stop:
+            if s in text:                  # the stop text itself is not sent
+                piece = tok[: len(tok) - (len(text) - text.index(s))]
+                if piece:
+                    yield piece
+                return "stop_sequence"
+        yield tok
+    return "max_tokens"                    # our limit, not the model's choice
+
+# greedy: 12 tokens, stop: max_tokens
+#   'The capital of France is Paris. It is Paris. It is Paris. It is'
+# sampled, seed 1: 6 tokens, stop: end_turn
+#   'The capital of France is Paris. It has food.'
+# sampled, seed 4: 10 tokens, stop: end_turn
+#   'The capital of France is Lyon. It is Paris. It has food.'
+# seed 4, stop at '.': 1 token, stop: stop_sequence
+#   'The capital of France is Lyon'
+# naive: 624,750 positions, with a KV cache: 1,500, ratio 416x (rounded down)
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="generate.mjs"
+import { greedy, sample, softmax } from './next-token.mjs';
+import { END, model, mulberry32 } from './toy-model.mjs';
+
+/** Yield new tokens one at a time (streaming). The return value is the stop reason. */
+function* generate(prompt, { maxTokens, temperature = 1, stop = [], seed = 0 }) {
+  const tokens = [...prompt];
+  const rand = mulberry32(seed);
+  let text = '';
+  for (let i = 0; i < maxTokens; i++) {
+    const logits = model(tokens); // one forward pass
+    const tok = temperature === 0 ? greedy(logits) : sample(softmax(logits, temperature), rand());
+    if (tok === END) return 'end_turn'; // the model chose to finish
+    tokens.push(tok); // the new token becomes part of the input
+    text += tok;
+    for (const s of stop) {
+      if (text.includes(s)) { // the stop text itself is not sent
+        const piece = tok.slice(0, tok.length - (text.length - text.indexOf(s)));
+        if (piece) yield piece;
+        return 'stop_sequence';
+      }
+    }
+    yield tok;
+  }
+  return 'max_tokens'; // our limit, not the model's choice
+}
+
+// greedy: 12 tokens, stop: max_tokens
+//   'The capital of France is Paris. It is Paris. It is Paris. It is'
+// sampled, seed 1: 6 tokens, stop: end_turn
+//   'The capital of France is Paris. It has food.'
+// sampled, seed 4: 10 tokens, stop: end_turn
+//   'The capital of France is Lyon. It is Paris. It has food.'
+// seed 4, stop at '.': 1 token, stop: stop_sequence
+//   'The capital of France is Lyon'
+// naive: 624,750 positions, with a KV cache: 1,500, ratio 416x (rounded down)
+```
+  </TabItem>
+</Tabs>
+
+The output shows every idea on the page in five lines. Greedy loops until `max_tokens`. Sampling
+ends by itself with `end_turn`, and seed 4 draws the 11% wrong city. The stop sequence ends the
+answer before the ".", which is not sent. The last line repeats the work count from the naive
+loop: 624,750 positions without a cache against 1,500 with one. The `generate` function hands out
+tokens one by one, which is exactly the shape a streaming endpoint needs: each `yield` is where a
+server would write a `content_block_delta` event.
 
 ## How real systems do it
 
-How real products, companies and open-source tools do it, with dates on anything that changes.
+**Anthropic's Messages API** exposes the loop through `max_tokens`, `temperature` (from 0 to 1,
+default 1), `stop_sequences` and `stream`, and reports `stop_reason` as `end_turn`, `max_tokens`,
+`stop_sequence`, `tool_use`, `pause_turn`, `refusal` or `model_context_window_exceeded`. Streaming
+uses server-sent events with the event types shown above; the SDKs can rebuild the final message
+from the events (as of December 2026,
+[streaming](https://platform.claude.com/docs/en/build-with-claude/streaming),
+[stop reasons](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)).
+
+**OpenAI's Chat Completions API** can return the logprob of each token it wrote with
+`logprobs: true`, and the most likely alternatives at each position with `top_logprobs`, up to 20
+of them. That is the probability distribution of the loop, made visible: teams use it to score a
+classifier's confidence or to spot tokens the model was unsure of
+([OpenAI cookbook, 2023](https://developers.openai.com/cookbook/examples/using_logprobs)).
+
+**Open models served with vLLM** show what happens below the API. vLLM's PagedAttention stores the
+KV cache in small fixed-size blocks, the way an operating system stores memory in pages, so
+conversations of different lengths waste little memory; the paper reports 2–4 times the
+**throughput** (tokens served per second, across all users) of earlier systems ([Kwon et al., SOSP 2023](https://arxiv.org/abs/2309.06180)). It also
+uses **continuous batching**: when one conversation's loop ends, a waiting request takes its place
+in the batch at the next step, instead of waiting for the whole batch to finish. Anyscale measured
+up to 23 times the throughput of a naive setup with both techniques together, on one model and one
+GPU ([Anyscale, 2023](https://www.anyscale.com/blog/continuous-batching-llm-inference)).
+
+**Speculative decoding** attacks the memory-bound decode step. A small, fast "draft" model guesses
+the next few tokens; the large model then checks all of them in one pass, which costs about the
+same as writing one token, because reading the weights dominates. Every guess the large model
+agrees with is a token gained for free, and a rule decides acceptance so that the output follows
+exactly the large model's chances. The original paper measured 2–3 times faster generation on
+one large model with identical outputs ([Leviathan et al., ICML 2023](https://arxiv.org/abs/2211.17192)).
+
+**Splitting prefill from decode.** Because the two phases stress different parts of the chip,
+large deployments now run them on separate machines: one group of GPUs does prefill, then hands the
+KV cache to another group that decodes. Microsoft's Splitwise study reported about 1.4 times the
+throughput at 20% lower cost this way ([Patel et al., ISCA 2024](https://arxiv.org/abs/2311.18677)).
+
+The pattern across all five: the loop is the same everywhere, and nearly every serving trick is
+about making decode, the memory-bound part, waste less.
 
 ## Gotchas and war stories
 
-The mistakes that hurt most in production, with real incidents where they exist.
+:::caution[Temperature 0 is not a guarantee of identical answers]
+Greedy decoding is deterministic in theory, and teams use temperature 0 for tests and caching. On
+a shared API it is not reliably reproducible. Thinking Machines showed in September 2025 that the
+main cause is batching: the server's maths is organised differently depending on how many other
+requests share the batch, the tiny rounding differences change the scores slightly, and when two
+tokens are nearly tied the winner flips
+([Thinking Machines, 2025](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/)).
+Write tests that check properties of the answer, not exact strings.
+:::
+
+**Greedy loops in local models.** Run a small open model at temperature 0 with no stop rule and you
+will meet the toy model's loop: the same sentence again and again until `max_tokens`. Always set
+`max_tokens`, keep the model's real end token in the stop list (a wrong chat template that drops
+`<|eot_id|>` is a common cause of answers that never end), and avoid pure greedy for long
+free-form text.
+
+**Stop sequences that fire too early.** A stop sequence of `"\n"` meant to keep answers to one line
+also cuts a multi-line JSON object after its first line. The stop text is removed, so the cut is
+silent apart from `stop_reason: stop_sequence`. Pick stop strings that cannot appear inside a valid
+answer, and check the stop reason as carefully as for `max_tokens`.
+
+:::danger[A streamed answer is not finished until the stream says so]
+Streams can be cut by timeouts, proxies and dropped connections. Code that saves whatever text has
+arrived when the connection closes stores half answers as if they were whole. Treat an answer as
+complete only after the final event with a stop reason (`message_delta` and `message_stop` on
+Anthropic's API), and do not parse streamed JSON until it is complete.
+:::
+
+**Measuring the wrong latency.** A single "response time" number hides the two speeds. Log the time
+to first token and the output tokens per second separately: a slow first token points at queueing,
+long prompts or overloaded servers; slow tokens afterwards point at the model, the hardware or the
+batch size. And remember the biggest lever is usually the answer's length: asking for "three
+bullet points" instead of "a detailed explanation" can cut the time several times over.
 
 ## Trade-offs and when not to use it
 
-What it costs, what it does not solve, and when to pick something else.
+**Greedy versus sampling is a trade between predictability and variety.** Low temperature suits
+answers that have one right form: extracting fields, classifying, writing code to a spec. Higher
+temperature suits ideas, drafts and anything where several good answers exist. Neither fixes
+missing knowledge: a model that does not know the answer at temperature 0 still does not know it
+at temperature 1, it only phrases the wrong answer more variously.
+
+**Streaming costs complexity.** It needs a long-lived connection, partial-update UI, and careful
+handling of cut streams and of usage that arrives at the end. For background jobs, batch scoring or
+anything a user does not watch, a plain non-streamed request is simpler and finishes at the same
+time.
+
+**Long outputs cost the most.** Output tokens are slower than input tokens for the reasons in the
+prefill and decode section, and providers price them higher. When a design needs many tokens out,
+consider whether the model could return something shorter, an ID, a label, a structured field,
+and let ordinary code produce the long text.
 
 ## Interview corner
 
-How this comes up in interviews, and what a strong answer covers.
+Generation questions show up as AI-engineering warm-ups and inside system design ("design a chat
+assistant", "why is our LLM endpoint slow?").
+
+- **"How does an LLM produce a response?"** A strong answer: autoregressive next-token prediction;
+  each pass outputs logits over the vocabulary; softmax with temperature; greedy or sampling (top-k,
+  top-p); append and repeat; stop on the end token, `max_tokens` or a stop sequence.
+- **"What is the KV cache and why does it matter?"** Saved keys and values for every processed
+  token, valid because tokens only look backwards; turns the cost of each new token from the whole
+  sequence into one token; costs GPU memory that grows with tokens and conversations, about 128 KB
+  per token for an 8B model.
+- **"Why is time to first token different from tokens per second?"** Prefill is one
+  compute-bound pass over the prompt; decode is one memory-bound pass per output token. Batching,
+  speculative decoding and shorter outputs improve decode; shorter prompts and less queueing
+  improve TTFT.
+- **"Temperature 0 gave two different answers. Bug?"** Not necessarily: batch-dependent numerics on
+  shared servers flip near-ties; test properties, not exact strings.
 
 ## Check yourself
 
-Four or five questions with hidden answers.
+<details>
+<summary>1. A model gives the scores 4, 2 and 2 to three tokens. What are the chances after softmax?</summary>
+
+Raise e to each score: e⁴ ≈ 54.6, e² ≈ 7.39, e² ≈ 7.39. The total is 54.6 + 7.39 + 7.39 ≈ 69.4.
+Divide: 54.6 ÷ 69.4 ≈ 0.79, so 79%, and 7.39 ÷ 69.4 ≈ 0.106, so about 11% for each of the other
+two (79 + 11 + 11 = 101, the extra 1 is rounding). The top token is e² ≈ 7.4 times as likely as
+each of the others, because its score is 2 higher.
+
+</details>
+
+<details>
+<summary>2. Your app streams answers, and users complain that the first word takes 4 seconds to appear but the rest is fast. Where do you look?</summary>
+
+At everything before the first token: time waiting in the provider's queue or your own, the network,
+and prefill. A very long prompt, for example a whole document or a long chat history, makes prefill
+longer; a busy server makes the queue longer. The decode speed is fine, since the rest is fast.
+
+</details>
+
+<details>
+<summary>3. Why can a model save the keys and values of earlier tokens, instead of recomputing them for every new token?</summary>
+
+Because each token only looks at itself and earlier tokens, never later ones. Adding a new token at
+the end cannot change what the earlier tokens computed, so their keys and values stay valid for the
+rest of the request.
+
+</details>
+
+<details>
+<summary>4. You set temperature to 0 for a summariser, and on long documents it sometimes repeats the same sentence until it is cut off. What is happening, and what would you change?</summary>
+
+Temperature 0 is greedy decoding, which can fall into a loop where the most likely continuation of a
+sentence leads back to the same sentence. Set a sensible `max_tokens` and check `stop_reason`, use a
+small non-zero temperature (or top-p), and make sure the model's end token and chat template are
+correct so it can stop by itself.
+
+</details>
+
+<details>
+<summary>5. An 8-billion-weight model at 2 bytes per weight runs on a chip that can read 2,000 GB per second. At best, how many tokens per second can one conversation get?</summary>
+
+Each decode pass reads all the weights: 8 billion × 2 bytes = 16 GB. At 2,000 GB per second that
+takes 16 ÷ 2,000 = 0.008 s, or 8 ms. One token per 8 ms is 1 ÷ 0.008 = 125 tokens per second, at
+best. Batching lets many conversations share each read, but does not make one conversation faster.
+
+</details>
 
 ## Recap
 
-Six bullets to revise from.
+- A language model predicts one thing: the probability of every token coming next. Softmax turns
+  its scores (logits) into chances that add up to 1.
+- Writing is a loop: predict, pick, append, repeat. Greedy takes the top token and can loop;
+  sampling draws by the chances and can pick a wrong one; temperature divides the scores to sharpen
+  or flatten the chances.
+- The loop stops on the model's end token, at `max_tokens`, or at a stop sequence, and the stop
+  reason says which.
+- The KV cache saves each token's keys and values, valid because tokens only look backwards, so
+  each new token costs one token's work instead of the whole text's, paid for in GPU memory.
+- Prefill reads the prompt in one compute-bound pass; decode writes one token per memory-bound pass.
+  So time to first token and time per output token are different numbers, and output length drives
+  latency.
+- Streaming forwards each token over server-sent events as it is made; the answer finishes no
+  sooner, but the user sees text after the first token, and the stop reason arrives last.
+
+If you remember one sentence: a language model writes by predicting one token, picking it, adding
+it to the text and running again, so every token of the answer costs a pass of the model while the
+whole question cost one.
 
 ## Where to go next
 
-<NextTopics />
+<NextTopics items={[
+  { slug: 'embeddings', why: 'How each token becomes a list of numbers that carries meaning, the input every pass starts from.' },
+  { slug: 'transformers-and-attention', why: 'What happens inside one pass: how a token compares its key with earlier tokens and blends their values.' },
+  { slug: 'sampling-and-hallucinations', why: 'Top-k, top-p and temperature in depth, and why a fluent model still makes things up.' },
+  { slug: 'llm-apis-and-streaming', why: 'Calling these models from your code: SDKs, streaming in a real app, retries and errors.' },
+]} />
 
 ## Further reading
 
-Every source used, from 2020 or later, each with a line on what it is good for.
+**Specs and official docs**
+
+- [Anthropic: Streaming messages](https://platform.claude.com/docs/en/build-with-claude/streaming) (read December 2026). The server-sent event types and their order.
+- [Anthropic: Handling stop reasons](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) (read December 2026). Every stop reason and what to do about each.
+- [Meta: Llama 3 model card and prompt format](https://www.llama.com/docs/model-cards-and-prompt-formats/meta-llama-3/) (2024). The special tokens that wrap a chat and end a reply.
+- [Hugging Face: Text generation strategies](https://huggingface.co/docs/transformers/en/generation_strategies) (read December 2026). Greedy, sampling and beam search in a real library, with their settings.
+- [OpenAI cookbook: Using logprobs](https://developers.openai.com/cookbook/examples/using_logprobs) (2023). Reading the model's probabilities through the API.
+- [NVIDIA H100 Tensor Core GPU](https://www.nvidia.com/en-us/data-center/h100/) (read December 2026). Memory bandwidth and calculating speed used in the prefill and decode example.
+
+**Papers and engineering posts**
+
+- [Holtzman et al.: The curious case of neural text degeneration](https://arxiv.org/abs/1904.09751) (ICLR 2020). Why always choosing the most likely token gives repetitive text, and nucleus (top-p) sampling.
+- [Kaplan et al.: Scaling laws for neural language models](https://arxiv.org/abs/2001.08361) (2020). The rule of about 2 operations per weight per token.
+- [Meta: The Llama 3 herd of models](https://arxiv.org/abs/2407.21783) (2024). The model shape behind the KV cache numbers.
+- [Kwon et al.: Efficient memory management for LLM serving with PagedAttention](https://arxiv.org/abs/2309.06180) (SOSP 2023). Why the KV cache is the memory problem of serving, and vLLM's answer.
+- [Databricks: LLM inference performance engineering, best practices](https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices) (2023). Time to first token, time per output token, and why memory bandwidth decides decode speed.
+- [Anyscale: How continuous batching enables 23x throughput in LLM inference](https://www.anyscale.com/blog/continuous-batching-llm-inference) (2023). Batching decode steps across requests.
+- [Leviathan, Kalman and Matias: Fast inference from transformers via speculative decoding](https://arxiv.org/abs/2211.17192) (ICML 2023). A draft model guesses, the large model checks several tokens in one pass.
+- [Patel et al.: Splitwise, efficient generative LLM inference using phase splitting](https://arxiv.org/abs/2311.18677) (ISCA 2024). Prefill and decode measured as two different workloads, run on separate machines.
+- [Thinking Machines: Defeating nondeterminism in LLM inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/) (2025). Why temperature 0 still varies on shared servers.
+
+**Explainers**
+
+- [Hugging Face: How to generate text](https://huggingface.co/blog/how-to-generate) (2020). Decoding methods compared on the same prompt, with code.
+- [3Blue1Brown: But what is a GPT?](https://www.3blue1brown.com/lessons/gpt) (2024). A visual tour of next-token prediction, softmax and temperature.
+- [Andrej Karpathy: Let's build GPT, from scratch, in code](https://www.youtube.com/watch?v=kCc8FmEb1nY) (2023). A small model and its generation loop written line by line.
