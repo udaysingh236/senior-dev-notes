@@ -38,7 +38,7 @@ function-calling-and-tools → eval-driven-development
 | 4 | Latency vs throughput | latency-vs-throughput | 89, 90 | published (2026-12-01) |
 | 5 | Percentiles, P99 and tail latency | percentiles-and-tail-latency | 91, 92 | published (2026-12-01) |
 | 6 | Monolith vs microservices | monolith-vs-microservices | new | published (2026-12-16) |
-| 7 | Scaling from zero to millions of users | scale-from-zero | new | planned |
+| 7 | Scaling from zero to millions of users | scale-from-zero | new | published (2026-12-20) |
 | 8 | Stateless vs stateful services | stateless-vs-stateful | new | planned |
 | 9 | A framework for system design problems | system-design-framework | new | planned |
 

@@ -1,0 +1,1226 @@
+---
+title: Scaling From Zero to Millions of Users
+description: How a web app grows from one server to a system that serves millions, explained from zero with one recipe app and its numbers at every stage. How to find the part that runs out first, scaling up versus scaling out, why extra servers need stateless code, single points of failure and the maths of uptime, caches and read replicas for reads, queues and CDNs for slow work and files, splitting the database when writes outgrow one machine, and what Figma, Notion, Slack and GitHub learned on the way.
+tagline: How an app grows from one server to millions of users, one bottleneck at a time, and what each step costs.
+difficulty: beginner
+track: foundations
+prerequisites: [how-the-web-works, back-of-the-envelope-estimation, latency-vs-throughput]
+next: [stateless-vs-stateful, load-balancing, caching-strategies, replication, message-queues, cdn-and-edge-caching, partitioning-and-sharding, autoscaling, failover, system-design-framework]
+lastReviewed: 2026-12-20
+sidebar:
+  order: 7
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Figure from '../../../components/Figure.astro';
+import NextTopics from '../../../components/NextTopics.astro';
+import MentalModel from '../../../components/diagrams/scale-from-zero/MentalModel.astro';
+import UpVsOut from '../../../components/diagrams/scale-from-zero/UpVsOut.astro';
+import LostSession from '../../../components/diagrams/scale-from-zero/LostSession.astro';
+import ReadWritePaths from '../../../components/diagrams/scale-from-zero/ReadWritePaths.astro';
+import Shards from '../../../components/diagrams/scale-from-zero/Shards.astro';
+import BottleneckSim from '../../../components/sims/scale-from-zero/BottleneckSim.astro';
+
+## The question
+
+You build a small app. It runs on one server: your code and your database on the same machine.
+Ten people use it, then a thousand, then a million. The diagrams of big systems show load
+balancers, caches, queues and dozens of databases. Which of those do you add, when, and how do you
+know it is time?
+
+The short answer: you do not add them from a list. At every size, one part of the system runs out
+first: the processor, the database, the network, the disk. That part is the **bottleneck**, and it
+sets the limit for everything else. You measure, find it, fix only that part, and measure again.
+Each fix moves the bottleneck somewhere new, and the next fix follows from there. The big diagrams
+are what is left after many rounds of this loop.
+
+## The idea in plain words
+
+### The picture: a street food stall that grows
+
+Picture one cook with a small stall selling dosas. The cook takes orders, cooks, washes plates and
+keeps the cash, all alone. It works fine while ten customers come in an hour.
+
+Then the stall gets popular. First the plates pile up, so the cook hires someone to wash them at a
+separate sink: the two jobs stop getting in each other's way. Then the queue grows, so the cook
+buys a bigger stove with four burners. Then even the big stove is not enough, so the owner opens
+four counters with four cooks and puts a person at the front who sends each customer to a free
+counter. For that to work, the orders cannot live in one cook's head; they are written on slips
+that any cook can read. Batter for the next hour is made ahead in one big batch instead of fresh for
+every plate. And when one kitchen can no longer hold the stock for every branch, the business
+splits it: one store for the north branches, one for the south.
+
+| In the stall | In the software |
+|---|---|
+| the cook doing every job | one server running both the app and the database |
+| a separate sink and helper | the database moved to its own machine |
+| a bigger stove | a bigger server: more processors and memory (scaling up) |
+| four counters with four cooks | many copies of the app on many servers (scaling out) |
+| the person sending customers to a free counter | a load balancer |
+| orders on slips any cook can read | stateless servers: no customer's data lives in one server's memory |
+| batter made ahead in a batch | a cache: answers kept ready so the slow work is not repeated |
+| one store for the north, one for the south | splitting the database (sharding) |
+
+The picture breaks in two places. A copy of a program costs almost nothing to start, while a new
+cook takes weeks to hire and train. And a real kitchen can run out of chutney at one counter and
+nobody is hurt, but software must give every user the same answer, so copies of data have to be
+kept in step. That second point is where most of the hard work in scaling lives.
+
+### One small setup
+
+We follow one app through the whole page: a recipe app where people read recipes and save their
+own. These numbers are made up to keep the arithmetic small, but each one is the kind of number you
+would measure on a real app:
+
+- Each user makes about **20 requests a day** (open a recipe, search, save one).
+- **9 in 10 requests read** data (show a recipe) and **1 in 10 writes** data (save a recipe).
+- The busiest hour of the day has **3 times** the average traffic (the **peak**).
+- The app code needs **20 ms of processor time** for each request.
+- The database needs **4 ms of processor time** for each request's queries.
+- A server has **4 cores** (4 processors that work at the same time), unless we buy a bigger one.
+
+Every stop below turns users into requests a second the same way: users × 20 gives requests a
+day, divided by 86,400 (the seconds in a day) gives the average per second, times 3 gives the peak.
+The [back-of-the-envelope estimation](/foundations/back-of-the-envelope-estimation/) page teaches
+this method step by step.
+
+<Figure caption="Where the recipe app starts and where it ends up. At the start, one server runs everything. Much later, a load balancer spreads requests over many identical app servers, a cache answers most reads, and the database is a main copy that takes every write plus read-only copies.">
+  <MentalModel />
+</Figure>
+
+The top of the figure is the first stop: one box. The bottom is roughly where the fourth stop
+leaves us. Every box in the bottom half was added because a specific part ran out. Here is the
+order it happened in.
+
+### Stop 1: 10,000 users, one server
+
+10,000 users × 20 requests = 200,000 requests a day. Divided by 86,400 seconds, that is about
+2.3 requests a second on average. Times 3 for the busiest hour gives about **7 requests a second**.
+
+One server runs both the app and the database, so each request costs 20 ms + 4 ms = 24 ms of
+processor time. One core can do 1,000 ms ÷ 24 ms ≈ 41.7 requests a second, and four cores about
+4 × 41.7 ≈ 167. We plan to use only about 70% of that (the building blocks below explain why), which
+is about 117 requests a second. 7 is far below 117. One server is right, and anything more would
+be money and work spent on a problem that does not exist yet.
+
+### Stop 2: 300,000 users, split the database out and buy a bigger server
+
+300,000 users × 20 = 6,000,000 requests a day. Divided by 86,400 that is about 69 a second, and
+times 3 the peak is about **208 requests a second**. The one server plans for 117. It is now the
+bottleneck: pages slow down every evening.
+
+The first move is to give the database its own machine. The app server now spends only 20 ms per
+request, so its 4 cores do 4 × (1,000 ÷ 20) = 4 × 50 = 200 requests a second, and 70% of that is
+140. The database server spends 4 ms per request, so its 4 cores do 4 × (1,000 ÷ 4) = 4 × 250 =
+1,000 a second, and 70% of that is 700. The two jobs also stop fighting: a heavy database query no
+longer slows down every page.
+
+The app server is still short: 208 needed, 140 planned. The second move is a bigger app server
+with 8 cores: 8 × 50 = 400 a second, 70% of that is 280. Now 208 fits. No code changed. This is
+**scaling up**.
+
+### Stop 3: 1 million users, many app servers behind a load balancer
+
+1,000,000 users × 20 = 20,000,000 requests a day. Divided by 86,400 that is about 231 a second, and
+times 3 the peak is about **700 requests a second**.
+
+We could keep scaling up and buy a 32-core app server (32 × 50 = 1,600 a second, 70% of that is
+1,120). It would work for a while. But the whole app would still live on one machine: if it dies,
+or while we restart it to release new code, nobody can use the recipe app.
+
+So we **scale out** instead: run the same app on several 4-core servers and put a **load
+balancer** in front to share the requests between them. 700 ÷ 140 = 5 servers carry the peak, and
+we run 6, so one can die or be restarted while 5 carry the load. For this to work, no user's
+login can be stored inside one server's memory, because the user's next request may land on a
+different server. The app servers must be **stateless**.
+
+The database now sees all 700 requests a second, and it planned for 700. It is full.
+
+### Stop 4: 3 million users, the database is the bottleneck
+
+3,000,000 users × 20 = 60,000,000 requests a day. Divided by 86,400 that is about 694 a second, and
+times 3 the peak is about **2,100 requests a second**.
+
+The app servers are the simple part now: 2,100 ÷ 140 = 15 servers, so we run 16. The database is
+the hard part: 2,100 requests a second against a plan of 700.
+
+Look at what those requests do. 9 in 10 are reads: 2,100 × 0.9 = 1,890 reads a second. 1 in 10
+are writes: 2,100 × 0.1 = 210 writes a second. Most reads ask for the same popular recipes again
+and again. So we add a **cache**: a fast store in memory that keeps recent answers, so a repeated
+read never reaches the database. If the cache answers 8 out of 10 reads, only 2 in 10 still reach
+the database: 1,890 × 0.2 = 378 reads. Add the 210 writes and the database sees 378 + 210 = 588
+requests a second. That is under 700 again.
+
+At this stop we also add **read replicas**: copies of the database that answer reads, so the main
+copy has room to spare and a copy is ready if the main one dies. Recipe photos move to a **content
+delivery network** (CDN), servers around the world that keep copies of files close to users. Slow
+jobs, such as shrinking every uploaded photo, move to a **queue** that background workers empty, so
+the user does not wait for them.
+
+### Stop 5: 40 million users, writes outgrow one database
+
+40,000,000 users × 20 = 800,000,000 requests a day. Divided by 86,400 that is about 9,259 a second,
+and times 3 the peak is about **28,000 requests a second**. One in ten is a write: **2,800 writes a
+second**.
+
+Caches and replicas only help with reads. Every write must still go to the one main copy of the
+database, because that copy decides the order of changes. Our database plans for 700 a second, and
+even a much bigger machine runs out eventually. So we **split the data**: users 1 to 10 million on
+one database, the next 10 million on a second, and so on. Each database takes only its own users'
+writes: 2,800 ÷ 4 = 700 writes a second each. This is **sharding**, and it is the most expensive
+step on the whole path, because the code now has to know which database holds which user.
+
+### What the five stops show
+
+Every stop followed the same loop: work out the load, find the part that is full, fix that part,
+and check the numbers again. The fixes came in a natural order. First the cheap ones that change no
+code (a separate machine, a bigger machine). Then the ones that need small code changes (stateless
+servers, a cache). Last the one that changes how the data is laid out (sharding).
+
+One thing beginners often get wrong: **scaling does not mean adding servers**. Adding app servers
+at stop 4 would have done nothing, because the database was full, and more app servers would only
+have sent it more work at once. The question is always "which part is full?", never "how many
+servers?".
+
+The second thing: **most apps never reach stop 5**. The same database can carry a lot more than
+people expect once it has a cache and a few replicas. Figma still ran its whole product on one
+Postgres database in 2020, and Notion until 2021, both of them tools used by large companies every
+day. Build for the stop you are at, and for the next one, not for the last one.
+
+## The building blocks
+
+The plain story used a few ideas that the rest of the page relies on. Each gets four steps: what it
+is, why it exists, an example with numbers, and the precise version.
+
+### Capacity and how busy a part is
+
+The **capacity** of a part is how many requests a second it can handle when it is busy all the
+time. **Utilisation** is how much of that capacity is in use right now, as a percentage.
+
+They exist because you cannot plan without them: "the server is slow" tells you nothing, while
+"the server is 95% busy" tells you it is full.
+
+Example: our 4-core app server does at most 200 requests a second. If 140 arrive each second, its
+utilisation is 140 ÷ 200 = 0.7, which is 70%. If 190 arrive, it is 190 ÷ 200 = 0.95, which is 95%.
+
+Why plan for 70% and not 100%? Requests do not arrive evenly spaced. Sometimes three arrive in the
+same millisecond, and two of them must wait. The busier the server, the more often a new request
+finds others ahead of it. With random arrivals, a request's average total time is its work time
+divided by the idle share: at 70% busy, 20 ms ÷ (1 − 0.7) = 20 ÷ 0.3 ≈ 67 ms. At 90% busy,
+20 ÷ (1 − 0.9) = 20 ÷ 0.1 = 200 ms. At 95% it is 400 ms. The work did not change; the waiting did.
+The [latency vs throughput](/foundations/latency-vs-throughput/) page explains this curve in full.
+
+The precise version: utilisation is arrival rate ÷ capacity. Capacity is set by whichever resource
+of the machine runs out first: processor time, memory, disk reads and writes, network, or the
+number of connections the software allows. Teams usually keep each part under 60–80% at the peak,
+so a sudden burst or a lost server does not push it over 100%.
+
+### The bottleneck
+
+The **bottleneck** is the part of a system with the lowest capacity for the work flowing through
+it, so it decides how much the whole system can do.
+
+It exists as an idea because a request passes through several parts in a row (load balancer, app,
+database), and the slowest one decides the speed of the whole line, like the narrowest stretch of
+a road decides how many cars per minute get through.
+
+Example: at stop 3, the app servers can do 6 × 200 = 1,200 requests a second, and the database
+1,000. The system as a whole can serve at most 1,000, the smaller of the two. Doubling the app
+servers to 12 (2,400 a second) changes nothing: the line still moves at 1,000.
+
+The precise version: the **throughput** of a chain of parts (the requests a second it completes)
+is at most the smallest of their capacities. Speeding up any part that is not the bottleneck does not raise throughput at all. Once
+you fix the bottleneck, the part with the next-lowest capacity becomes the new bottleneck. That is
+why scaling is a loop, not a one-time decision.
+
+### Scaling up and scaling out
+
+**Scaling up** (vertical scaling) means moving to a bigger machine. **Scaling out** (horizontal
+scaling) means running more machines side by side.
+
+Both exist because a part has run out of capacity. Scaling up is tried first because the code
+does not change. Scaling out comes next because one machine has a size limit and is one thing that
+can fail.
+
+Example: say a part needs 800 requests a second of capacity, and each core does 50. One 16-core
+server does 16 × 50 = 800 (scaling up). Four 4-core servers do 4 × 200 = 800 as well (scaling out). Same
+capacity. The difference: if the 16-core server dies, the app is down; if one of the four dies,
+the other three still do 600.
+
+The precise version: scaling up has a ceiling (the biggest machine you can buy) and its price
+usually climbs faster than its size near the top. Scaling out has almost no ceiling for parts that
+keep no data of their own, but it needs something to share the requests (a load balancer) and code
+that works on any copy (stateless servers). For a database, scaling out is much harder, because
+the copies hold data that must stay the same everywhere. Part 2 compares the two in detail.
+
+### A load balancer
+
+A **load balancer** is a program that receives every request and passes each one on to one of
+several servers.
+
+It exists so that users see one address while the work is spread over many machines, and so that a
+dead server stops receiving requests.
+
+Example: at stop 3 the recipe app has 6 app servers. The load balancer receives 700 requests a
+second and sends about 117 to each (700 ÷ 6 ≈ 117). Every few seconds it asks each server "are you
+alive?". When server 4 stops answering, it sends the 700 requests to the other 5 instead, about
+140 each.
+
+The precise version: the load balancer picks a server per request (or per connection) using a rule
+such as taking turns or choosing the least busy, and runs a **health check**, a small request sent
+to each server on a schedule, to take dead servers out of the list. The
+[load balancing](/traffic/load-balancing/) page explains how the choice is made and why taking
+turns is not enough.
+
+### A stateless server
+
+A **stateless server** keeps nothing about a user in its own memory between requests. Everything
+it needs comes with the request or from a shared store.
+
+It exists because, with a load balancer, a user's next request can land on any server. If the
+first server remembered "this browser is logged in as Asha" in its own memory, the second server
+does not know that.
+
+Example: Asha logs in, and the load balancer sends her request to server 1, which keeps "session
+abc → Asha" in a dictionary in its memory. Her next click goes to server 2, which has an empty
+dictionary, so it sends her to the login page. With six servers and the load balancer taking turns,
+five of every six clicks land on a server that does not know her.
+
+The precise version: the **state** (logins, shopping carts, uploaded files) moves out of the app
+servers into something every server can reach, such as a database or an in-memory store, or into
+the request itself as a signed cookie. Then any copy of the app can serve any request, which is
+what makes scaling out and replacing servers safe. Part 2 shows the three usual fixes with code,
+and the stateless vs stateful page, listed at the end, goes further.
+
+### A single point of failure, and the maths of uptime
+
+A **single point of failure** is one part whose failure stops the whole system.
+
+It matters because every machine fails sometimes: disks die, power goes, someone releases a bug.
+With one copy of a part, its failure is the system's failure.
+
+The maths needs one refresher. A **probability** is a number from 0 to 1 for how likely something
+is: 3 times out of 10 is 3 ÷ 10 = 0.3, which is 30%. When two things happen independently (one
+does not affect the other), the chance that both happen is their probabilities multiplied. A coin
+lands heads half the time, 0.5; two coins both land heads 0.5 × 0.5 = 0.25 of the time, one time
+in four.
+
+Example: say one server is up 99.5% of the time, so it is down 0.5%, which is 0.005. A year has
+365 × 24 = 8,760 hours, so that is 0.005 × 8,760 ≈ 44 hours of downtime a year. Run two servers
+that fail independently: both are down at the same time 0.005 × 0.005 = 0.000025 of the time. That
+is 0.000025 × 8,760 ≈ 0.22 hours, about 13 minutes a year. Two copies turned 44 hours into 13
+minutes.
+
+The precise version: **availability** is the share of time a system works, often written in
+"nines" (99.9% is "three nines"). Copies side by side multiply their chances of being down. Parts
+in a chain, where every request needs all of them, multiply their chances of being up, so the
+chain is weaker than its weakest part. Part 2 works an example and shows why "independent" is the
+word to check.
+
+:::tip[If you stop here]
+- An app grows by a loop: find the part that is full (the **bottleneck**), fix only that part,
+  and measure again. Each fix moves the bottleneck somewhere else.
+- **Scale up** first (a separate database machine, then a bigger machine): no code changes. Then
+  **scale out** the app: many copies behind a **load balancer**, which only works if the servers
+  are **stateless**.
+- The database becomes the bottleneck next. A **cache** and **read replicas** take reads off it;
+  a **queue** and a **CDN** take slow work and files off the app.
+- Writes are the hardest part: they all go to one main database until you **split the data**
+  (shard), which is the most expensive step and most apps never need it.
+- Keep every part below about 70% busy at the peak, and never have only one copy of a part
+  whose failure stops everything.
+:::
+
+## Going deeper
+
+Here is the question for the experienced reader. In 2020 Figma ran its whole product on one
+Postgres database, at more than 65% processor use at peak, with database traffic growing
+about three times a year. They moved to a machine twice as large, added read replicas, added a
+connection pooler and gave new features their own databases. Then they moved groups of tables to
+separate databases, a dozen of them by the end of 2022. And still some single tables, several
+terabytes each, were heading past the most disk operations a second the cloud provider could
+sell. Why does every growing app arrive at this same wall, why do the moves that worked for reads
+do nothing for writes, and why is the last move the only one that reaches deep into the
+application's code?
+
+The rest of the page answers that, one move at a time: how to tell which part is full, how far a
+bigger machine goes, what scaling out demands of the code, how copies change uptime, how reads and
+slow work leave the database and the app, and how writes are finally split. A sim then lets you
+watch the bottleneck move.
+
+## The obvious fix, and why it breaks
+
+When pages get slow, the first move most teams reach for is "add more app servers". At stop 4 the
+recipe app has 16 app servers and the database is the full part. Suppose we double the app servers
+to 32.
+
+Nothing gets faster, because the app servers were not the bottleneck. Worse, something new breaks.
+Each app server keeps a few database connections open and shares them between its requests (a
+**connection pool**; the [connection pooling](/databases/connection-pooling/) page explains it).
+Say each pool holds 10 connections. 16 servers × 10 = 160 connections, and 32 servers × 10 = 320.
+PostgreSQL accepts at most `max_connections` at once, and its default is typically 100. Already at
+160 the extra servers get "too many connections" errors. And if you raise the limit, all 320
+connections try to run queries on the same overloaded database at the same time, and each query
+gets slower, because the database is now switching between more pieces of work.
+
+So more app servers sent more work, all at once, to the one part that already had too much.
+Adding capacity anywhere except at the bottleneck is at best wasted money; in front of a full
+database it is extra load.
+
+:::caution[Find the full part before you buy anything]
+"Slow" is a symptom, not a diagnosis. Before adding machines, look at which part is near 100% busy
+or has requests waiting. If it is not the part you are about to add more of, adding it will not
+help and may hurt.
+:::
+
+The opposite mistake is building the final picture on day one: a load balancer, many app servers,
+a cache, replicas, a queue and shards for an app with 7 requests a second. Each of those parts is
+something to pay for, watch, upgrade and debug, and each brings its own failures (a stale cache, a
+lagging replica, a stuck queue). At stop 1 every one of them is cost without benefit. Worse, a
+design split across shards before you know how people use the app often splits the data along the
+wrong line, and moving it later is the most expensive change there is.
+
+## How it works, piece by piece
+
+### Finding the bottleneck: measure before you move
+
+A **metric** is one number about a part of the system, recorded every few seconds, such as
+"processor 72% busy" or "340 requests a second". Metrics exist so that you can see which part is
+full instead of guessing. You need them before the first move, not after the first outage.
+
+For every part, ask three questions:
+
+1. **How busy is it?** Processor, memory, disk operations a second, network, connections in use,
+   each as a share of what the part can give.
+2. **Is work waiting?** Requests queued for a worker, queries waiting for a connection, disk
+   operations queued. Waiting means the part is full, even if its processor is not.
+3. **Is it failing?** Errors, timeouts, connections refused.
+
+Then look at the time users wait, as a **percentile**. The 99th percentile, written **p99**, is the
+time that 99 of every 100 requests finish within: if p99 is 300 ms, one request in 100 takes longer
+than 300 ms. Averages hide the slow requests, and the slow requests are where a full part shows
+first (the [percentiles and tail latency](/foundations/percentiles-and-tail-latency/) page explains
+why).
+
+Here is how the numbers point at the bottleneck at stop 4, before the cache was added:
+
+| What you see | What it means |
+|---|---|
+| App servers 40% busy, database processor 98%, queries waiting | The database is the bottleneck |
+| App servers 97% busy, database 30% | The app servers are the bottleneck |
+| App servers 15% busy, database 20%, but p99 is 4 s | Something is waiting: a full connection pool, a slow outside service, the network, or a row another query is still changing |
+
+The table's point is the last row. A part can be the bottleneck while its processor is idle,
+because its requests are waiting for something else. Slack's outage on 4 January 2021 shows how
+much this matters: when network trouble made Slack's web servers wait, their processor use
+dropped, and the automatic scaling read that as "too many servers" and removed some, right when
+they were needed most (more under "Gotchas" below).
+
+### Separating the database
+
+Moving the database to its own machine is the first move for almost every app, for three reasons
+beyond the extra processor time we saw at stop 2.
+
+The two jobs want different machines. The app code needs processor time. The database wants a lot
+of memory, so the data that is used often stays in memory and is not read from disk each time, and
+it wants fast disks. On separate machines, each gets the shape it needs.
+
+They stop hurting each other. A report query that scans a big table no longer slows every page,
+and a bug that makes the app eat all the memory no longer kills the database.
+
+They can be changed separately. You can restart the app to release new code without restarting the
+database, and you can back up the database without slowing the app.
+
+The cost is that every query now crosses the network. Inside one data centre a round trip takes
+about 0.25 ms (the [back-of-the-envelope](/foundations/back-of-the-envelope-estimation/) page lists
+this number). One query per page adds a quarter of a millisecond, which nobody notices. A page that
+runs 200 small queries in a loop adds 200 × 0.25 ms = 50 ms. That loop, called the N+1 query
+problem, was hidden while the database sat on the same machine; the
+[N+1 queries](/databases/n-plus-one-queries/) page shows how to find and fix it.
+
+### Scaling up: how far one machine goes
+
+The figure below compares the two ways to add capacity, using the recipe app's stop 3 numbers.
+
+<Figure caption="The same capacity, 800 requests a second, bought two ways. One 16-core server is simpler but has a size limit and takes the whole app down when it fails. Four 4-core servers need a load balancer and stateless code, but losing one leaves three quarters of the capacity.">
+  <UpVsOut />
+</Figure>
+
+On the left, all the capacity is in one box; on the right, it is in four boxes behind a load
+balancer. Both do 800 requests a second. What differs is what happens when a box fails, and how far
+each can grow.
+
+Scaling up goes further than most people think. As of December 2026, Amazon's largest machines,
+built for databases that keep everything in memory, have up to 1,920 **virtual cores** (the
+cloud's unit of processor; each is roughly one core's worth of work) and 32 TiB of memory, about
+two thousand times the 16 GB of a typical laptop. Few apps will outgrow the biggest machine on processor alone. They run out of other things
+first: the most disk operations a second the provider will sell, the time it takes to back up or
+copy one huge database, or the price.
+
+Figma's first move in 2020 was exactly this: moving its Postgres database from an `r5.12xlarge`
+(48 virtual cores) to an `r5.24xlarge` (96), twice the size. It worked, and bought time for the
+harder work.
+
+Three limits to keep in mind:
+
+- **One machine is one failure.** A bigger machine fails as completely as a small one.
+- **A resize usually means a restart.** Moving to a bigger machine stops the program for a while,
+  unless a second copy takes over during the move.
+- **Some software cannot use all the cores.** A Node.js process runs your JavaScript on one core,
+  and Redis, a popular store that keeps its data in memory, runs its commands on one main thread. A 16-core machine helps them only if you run
+  several processes, which is scaling out on one box.
+
+When to pick it: whenever the code would otherwise need to change. For the app tier, scale up
+until one machine is enough for the peak with room to spare, then scale out to remove the single
+point of failure. For the database, scale up for as long as you can; it is often years.
+
+### Scaling out the app: load balancer, health checks and state
+
+Once the app runs on several servers behind a load balancer, two mechanisms decide whether it
+works well.
+
+**Health checks decide how fast a dead server stops getting traffic.** Decode the defaults of
+Amazon's Application Load Balancer (as of December 2026):
+
+| Setting | Default | What it means for the recipe app |
+|---|---|---|
+| Interval | 30 s | Each server is asked "are you alive?" every 30 seconds |
+| Timeout | 5 s | No answer in 5 seconds counts as a failed check |
+| Unhealthy threshold | 2 | Two failed checks in a row take the server out |
+| Healthy threshold | 5 | Five good checks in a row put a new server in |
+
+Read the table as timings. A server that dies right after a check keeps receiving its share of
+requests until two checks have failed: up to 2 × 30 s = 60 s. With 6 servers, one sixth of all
+requests fail for up to a minute. A new server needs five good checks before it gets traffic:
+5 × 30 s = 150 s, two and a half minutes on top of the time it took to start. Shorter intervals
+find dead servers faster but send more check traffic; most teams lower the interval to 5–10
+seconds for user-facing apps.
+
+**State decides whether any server can serve any request.** The figure shows what goes wrong when
+logins live in one server's memory.
+
+<Figure caption="Asha logs in on server 1, which keeps her session in its own memory. The load balancer sends her next click to server 2, which has never heard of her and asks her to log in again. With the session in a shared store, both servers find it.">
+  <LostSession />
+</Figure>
+
+The top half is the broken version: two servers, two private memories. The bottom half moves the
+session to a store both servers read. There are three usual fixes, and they trade different things:
+
+| Fix | How it works | What it costs |
+|---|---|---|
+| Sticky sessions | The load balancer adds a cookie and always sends that browser to the same server | Sessions on a dead server are lost; Amazon's docs warn of uneven load when servers are added; every deploy logs people out |
+| Shared session store | Sessions live in Redis or the database; every server looks them up | One extra lookup per request (well under a millisecond in Redis); the store is a new part that must stay up |
+| Signed cookie (token) | The session data travels in the cookie, with a signature only the servers can make | No lookup and no store; but a session cannot be cancelled before it expires, and cookies stay small (browsers guarantee only about 4 KB each) |
+
+Same input, two settings: Asha makes 6 clicks, and the load balancer takes turns across 3 servers,
+so the clicks land on servers 1, 2, 3, 1, 2, 3.
+
+| Click | Server | Session in server memory | Session in a shared store |
+|---|---|---|---|
+| 1 (log in) | 1 | saved on server 1 | saved in the store |
+| 2 | 2 | not found: login page | found |
+| 3 | 3 | not found: login page | found |
+| 4 | 1 | found | found |
+| 5 | 2 | not found: login page | found |
+| 6 | 3 | not found: login page | found |
+
+With memory sessions, 4 of Asha's 6 clicks bounce her to the login page; with the shared store,
+none do. The "Build it yourself" section runs this with code.
+
+Sessions are not the only state hiding in an app server. Watch for three more:
+
+- **Uploaded files on the server's own disk.** The photo is on server 2; the request to show it
+  goes to server 5. Files go to shared object storage instead.
+- **A cache inside each server's memory.** Each of 16 servers keeps its own copy, so a recipe
+  edit leaves 15 old copies behind. Fine for data that rarely changes, wrong for data that must be
+  fresh.
+- **Scheduled jobs.** A job that sends the daily newsletter at 8:00 runs on every copy of the app.
+  With 16 servers, every user gets 16 newsletters. Such jobs must run in exactly one place, such
+  as a single scheduler server.
+
+### Copies and uptime: removing single points of failure
+
+The building block showed that two copies side by side turn 44 hours of downtime a year into about
+13 minutes. Now put parts in a chain, because every request needs the load balancer, an app server
+and the database.
+
+For a chain, multiply the chances of being up. Say the load balancer is up 99.9% of the time, the
+app tier is two servers (up 99.9975% together, from the building block) and the database is one
+machine up 99.5%:
+
+- 0.999 × 0.999975 ≈ 0.998975
+- 0.998975 × 0.995 ≈ 0.993980, which is about 99.4%
+- Down 0.6% of the year: 0.006 × 8,760 hours ≈ 53 hours.
+
+The two app servers barely matter here: the single database is down far more often than anything
+else, so it sets the result. Give the database a standby copy that takes over when it fails, and
+say that pair is also up 99.9975%:
+
+- 0.999 × 0.999975 × 0.999975 ≈ 0.998950, about 99.9%
+- Down 0.1% of the year: 0.001 × 8,760 ≈ 9 hours, and now the single load balancer sets it.
+
+The lesson: a chain is about as available as its weakest single part. Find the part with one copy
+and the worst record, and fix that first. Cloud load balancers are themselves run as many machines
+by the provider, which is why they are usually not the weak part in practice.
+
+The word to check in all of this is **independent**. Two servers in the same rack share power and a
+network switch. Two servers running the same new release share its bug. Then they fail together,
+and the multiplication above is wrong. This is why teams spread copies over separate data centres
+in a region (cloud providers call them **availability zones**) and release new code to one server
+first, then a few, then all.
+
+A standby database is not free either. Amazon's Multi-AZ standby is kept up to date as every write
+happens, and it answers no reads: it exists only to take over. Taking over takes time, from
+seconds to a minute or two, during which writes fail. The failover page, listed at the end, covers
+how that switch works and what can go wrong.
+
+### Scaling reads: a cache, then read replicas
+
+Reads and writes take different paths once the database has help. The figure shows both.
+
+<Figure caption="Reads try the cache first and go to a read replica only on a miss. Every write goes to the primary database, which sends each change on to the replicas a moment later, so a replica can be slightly behind.">
+  <ReadWritePaths />
+</Figure>
+
+Follow a read from the left: the app asks the cache, and only if the cache does not have the answer
+does it ask a replica. Follow a write: it goes only to the primary, and the dashed arrows carry the
+change to each replica afterwards.
+
+**The cache.** A cache keeps answers that were expensive to get in fast memory, so that the next
+request for the same thing skips the database. It exists because most apps read the same small set
+of data over and over: today's popular recipes, not every recipe ever saved. At stop 4 there are 1,890
+reads a second. What reaches the database depends on the **miss ratio**, the share of reads the
+cache cannot answer:
+
+| Cache answers | Misses | Reads reaching the database |
+|---|---|---|
+| 80% | 20% | 1,890 × 0.20 = 378 |
+| 90% | 10% | 1,890 × 0.10 = 189 |
+| 95% | 5% | 1,890 × 0.05 ≈ 95 |
+
+The table's point: going from 90% to 95% looks like a small gain, but it halves the database's read
+load, because the misses fall from 10% to 5%. That is why the miss ratio, not the hit ratio, is the
+number to watch. A cache can take this load because it does far less per request: in Redis's own
+benchmark, one Redis server handles about 180,000 simple writes a second, and half of them finish
+within about 0.14 ms, against the 1,000 requests a second of our database. The
+[caching strategies](/caching/caching-strategies/) page covers how reads and writes reach the cache
+and how to keep it from serving old values.
+
+**Read replicas.** A read replica is a copy of the database that receives every change from the
+primary and answers read queries. It exists because some reads cannot come from a cache (a search,
+a page of results that changes every minute) and the primary has better things to do. With two
+replicas, the 378 cache misses split into about 189 each, and the primary keeps only the 210 writes.
+
+The copying happens a moment after each write: the primary saves the change, replies to the app,
+and then sends the change on. Amazon's docs call this asynchronous copying. The gap between a write
+on the primary and its appearance on a replica is the **replication lag**, usually well under a
+second and much longer when a replica is overloaded. The [replication](/databases/replication/)
+page explains lag in depth. Here is the bug it causes:
+
+1. Asha saves a new recipe. The write goes to the primary.
+2. The app shows "My recipes", a read, sent to a replica.
+3. The replica has not received the write yet. Asha's new recipe is missing.
+
+The usual fix is **read-your-writes**: for a few seconds after a user writes, send that user's reads
+to the primary. Everyone else keeps reading from replicas.
+
+Now the important limit. **A replica does not reduce writes; it repeats them.** Every replica must
+apply every write the primary makes, or it falls behind. At stop 5 the primary takes 2,800 writes a
+second, and so does every replica. Adding replicas adds read capacity and copies for safety, and
+nothing for writes. Amazon's MySQL service allows up to 15 replicas per primary, and that number is
+never the reason teams move on: writes are.
+
+One more cost grows with every app server and replica: connections. 16 app servers, each with a
+pool of 10, open 160 connections to the database, above PostgreSQL's default limit of 100. The fix
+is a **connection pooler**, a small program between the apps and the database that shares a few
+real connections among many app servers. Figma added one, PgBouncer, when its connections reached
+the thousands. The [connection pooling](/databases/connection-pooling/) page works out the budget
+across a fleet.
+
+### Taking work off the request path: a CDN and a queue
+
+Two kinds of work do not belong in the request at all: sending big files, and slow jobs the user
+does not need to wait for.
+
+**A CDN for files.** A **content delivery network** (CDN) is a set of servers in many cities that
+keep copies of your files and hand them to users from the nearest city. It exists because files
+such as photos are big, the same for every user, and slow to send across the world. Work out what
+photos cost the recipe app at stop 4. Say 1 request in 3 opens a recipe page, and the photos on a
+page add up to 1 MB:
+
+- Pages opened: 2,100 ÷ 3 = 700 a second.
+- Photo data: 700 × 1 MB = 700 MB a second.
+- In bits, which is how network speed is sold: 700 × 8 = 5,600 megabits a second, about 5.6
+  gigabits a second.
+
+That is more network than a small fleet of app servers should spend on files that never change.
+With a CDN that answers 95% of photo requests from its own copies, the app's storage sends only 5%:
+700 MB × 0.05 = 35 MB a second. The app marks each photo with a header such as
+`Cache-Control: public, max-age=31536000`, which tells shared caches like a CDN they may keep it for
+a year (31,536,000 seconds), and gives each new version of a photo a new file name, so no old copy
+is ever wrong. The photos themselves live in **object storage**, a service that stores files by name
+for any server to read, not on any one app server's disk. The CDN page listed at the end goes
+deeper.
+
+**A queue for slow jobs.** A **queue** is a list of jobs waiting to be done: one program adds jobs
+at the back, and background programs called **workers** take them from the front. It exists so that
+a request can hand off slow work and reply at once. Say every uploaded photo is resized into three
+sizes, which takes 2 seconds of processor time:
+
+- Done inside the request, the user waits 2 seconds, and one app server core is busy for those
+  2 seconds: 2,000 ms ÷ 20 ms = the time of 100 normal requests.
+- Done through a queue, the request saves the upload, adds a job "resize photo 9137" (a few
+  milliseconds) and replies. A worker picks the job up a moment later.
+
+The queue also absorbs bursts. Say 1,000 photos arrive in one minute, and 10 workers each finish one
+photo every 2 seconds, which is 10 × 0.5 = 5 photos a second together. The queue fills up, then
+drains in 1,000 ÷ 5 = 200 seconds, a little over 3 minutes, while the app servers never notice.
+The cost: the result is not ready when the request ends (the page shows "processing"), and a worker
+that crashes halfway can leave a job to be done twice. The [message queues](/messaging/message-queues/)
+page explains both, and how to make a job safe to run twice.
+
+### Scaling writes: splitting the database
+
+At stop 5 the primary takes 2,800 writes a second and the cache and replicas cannot help. There are
+four moves, cheapest first.
+
+**1. Write less.** Many writes are not needed one by one. Say the recipe app counts views by
+running `UPDATE recipes SET views = views + 1` on every page view. At stop 5 that is a write for
+every one of the 25,200 reads a second (28,000 × 0.9), nine times the 2,800 real writes. Counting
+views in memory or in the cache and writing each recipe's total once a minute turns 25,200 writes
+a second into one write per viewed recipe per minute. Removing unused indexes helps too: an
+**index** is a sorted copy of a column that makes searches fast, and every index on a table is one
+more structure each write must update.
+
+**2. A bigger primary.** Scale the database up, as Figma did in 2020. For many apps this lasts
+years.
+
+**3. Split by table (vertical partitioning).** Move groups of tables that are rarely used together
+to their own databases: recipes on one, comments and likes on another, user accounts on a third.
+Each database now takes only its own tables' writes. Figma did this through 2022, picking the
+busiest groups of tables first; each move caused about 30 seconds of partial impact, with about 2%
+of requests failing, and the last move took 50 tables at once. The cost: a query can no longer join
+tables that live in different databases, and one **transaction** (a group of writes the database
+applies all together or not at all) can no longer cover them. Its limit:
+the smallest thing it can move is one table, and some tables keep growing.
+
+**4. Split by rows (sharding).** **Sharding** splits one table's rows across several databases,
+called **shards**, by a rule on one column. The figure shows the recipe app split by user.
+
+<Figure caption="Sharding by user: a small router turns each user's id into a logical shard number and looks up which database holds that shard. All of one user's recipes live together, so most requests touch one database. A search across all users must ask every shard.">
+  <Shards />
+</Figure>
+
+Start from the column. The **shard key** is the column whose value decides where a row lives. For
+the recipe app it is the user's id: every recipe, like and comment a user makes lives on that user's
+shard. Notion chose the workspace id for the same reason: everything in one workspace is used
+together, so one request touches one database.
+
+Then the rule. The naive rule is "user id modulo the number of machines". Modulo is the remainder
+after dividing: 1,234,567 ÷ 4 is 308,641 with 3 left over, so 1,234,567 modulo 4 is 3, and user
+1,234,567 lives on machine 3. The trouble comes when you add a fifth machine: 1,234,567 modulo 5 is
+2, so this user must move. Running the rule over a million users (the `shard_moves` example below)
+shows that 80% of all users change machine when you go from 4 machines to 5. Moving 80% of the
+data while the app is running is a project of its own.
+
+The fix is two steps. First map the id to one of many **logical shards**, a fixed number that never
+changes, such as 480: 1,234,567 modulo 480 is 7, so this user is in logical shard 7, forever. Then a
+small table says which machine holds which logical shard: with 4 machines, shards 0–119 on machine
+0, 120–239 on machine 1, and so on. To add a fifth machine, each old machine hands 24 of its 120
+shards to the new one, so each ends with 96. Only those 4 × 24 = 96 shards move, which is 96 ÷ 480 =
+20% of the data, and the move is whole shards copied as a unit. This is what Notion built in 2021:
+480 logical shards on 32 machines, 15 per machine. In 2023 they grew to 96 machines, 5 shards each,
+moving whole shards, with at worst about a second of "saving" spinner for users.
+
+Real systems often run the id through a **hash function** first, a formula that turns any value into
+a number that looks random, so that users with neighbouring ids (often signed up the same day, and
+equally active) spread over different shards. The consistent hashing page listed at the end shows
+another way to keep moves small.
+
+Sharding is the last move because of what it costs:
+
+- **Queries across shards.** "Search all recipes for paneer" must ask every shard and merge the
+  answers. Apps usually copy such data into a separate search system instead.
+- **No transactions across shards.** Moving a recipe from one user to another touches two shards,
+  and no single database transaction covers both.
+- **Hot shards.** A famous chef's shard gets far more traffic than the rest, and the shard key
+  decides whether you can split it.
+- **The move itself.** Notion copied the data with double writes (every write goes to the old and
+  new place), a backfill of old rows that took about three days, and checks that compared the two
+  before switching, with five minutes of planned downtime. Figma took about nine months to shard its
+  first table.
+
+The partitioning and sharding page listed at the end covers shard keys, routing and re-sharding in
+depth.
+
+### Watch the bottleneck move
+
+The sim below puts the recipe app's whole path in one picture: traffic arrives, the app servers
+take it, the cache answers some reads, and the rest go to the database. Each part shows how busy it
+is, with the same capacities as the running example: 200 requests a second per app server, 1,000
+per database machine, 9 in 10 requests reading and 1 in 10 writing.
+
+<BottleneckSim />
+
+Start with the defaults and add app servers until they turn green. Then raise the traffic and watch
+which part goes red first. The lesson to take away: each fix moves the red to a different part, and
+at high traffic the writes on the primary are the one red that only shards can fix.
+
+### Many machines across data centres, and adding servers automatically
+
+Two more moves come late, and both have their own pages listed at the end.
+
+**Autoscaling** means adding and removing servers automatically, based on a metric such as processor
+use. It exists because traffic at 3 AM is a fraction of traffic at 9 PM, and paying for the peak all
+day is waste. Its catch is time. A new server must start, load the app and pass the health checks:
+at the load balancer defaults above, 5 good checks × 30 seconds = 150 seconds after it starts. If
+traffic doubles in one minute, autoscaling arrives minutes late, so you still keep spare capacity
+for the first burst. Slack's outage below shows autoscaling making things worse when its metric
+lied.
+
+**Several data centres or regions** come for two reasons: users far away (a round trip from India
+to a data centre in the US takes far longer than one inside India), and surviving the loss of a
+whole data centre. The app servers copy easily. The data does not: a write in one region takes time
+to reach the other, so the two regions can disagree for a moment, and two users can change the same
+row in two places at once. That trade-off, between being always available and always agreeing, is
+the subject of the CAP and consistency pages in the distributed systems track.
+
+## Choosing between them
+
+Here is the whole path as one table: the symptom that tells you a move is due, the move, and what it
+costs.
+
+| Symptom | Move | What it costs |
+|---|---|---|
+| One server, app and database fight for memory and processor | Database on its own machine | Every query crosses the network (0.25 ms each) |
+| App server near 100% busy | Bigger app server | Price; still one machine, still a restart to resize |
+| Need to survive a server failure or deploy without downtime | Several app servers behind a load balancer | Code must be stateless; a load balancer to run |
+| Database busy with repeated reads | A cache | Old values; a cold cache after a restart |
+| Reads the cache cannot serve; need a copy for safety | Read replicas, a standby | Replication lag, read-your-writes logic, failover time |
+| Many connections from many app servers | A connection pooler | One more part between app and database |
+| Large files, users far away | A CDN and object storage | File versioning, cache rules |
+| Slow jobs inside requests, upload bursts | A queue and workers | Results arrive later, jobs may run twice |
+| Writes near the primary's limit | Write less, bigger primary, split tables, then shards | Joins, transactions and the move itself |
+
+The way to read the table: go down it only as far as your measurements push you. Each row adds
+something to run and something that can go wrong, so a row you do not need is a cost with no
+benefit. In practice the first five rows carry most apps for a long time.
+
+## Build it yourself
+
+The code that matters most when you first scale out is the session code, because it decides whether
+any server can serve any request. Here are the three fixes from the sessions table in "Scaling out
+the app", run behind a load balancer that takes turns across three servers. The "servers" are objects in one process, each
+with its own private memory, so the demo needs no network.
+
+First the naive version: each server keeps sessions in its own memory.
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="sessions.py (naive)"
+# runnable version: examples/scale-from-zero/python/sessions.py
+class MemoryServer:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.sessions: dict[str, str] = {}  # visible to THIS server only
+
+    def login(self, user: str) -> str:
+        session_id = f"s{len(self.sessions) + 1}-{user}"
+        self.sessions[session_id] = user
+        return session_id  # the browser keeps this in a cookie
+
+    def whoami(self, cookie: str) -> str | None:
+        return self.sessions.get(cookie)  # None on every other server
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="sessions.mjs (naive)"
+// runnable version: examples/scale-from-zero/js/sessions.mjs
+class MemoryServer {
+  constructor(name) {
+    this.name = name;
+    this.sessions = new Map(); // visible to THIS server only
+  }
+  login(user) {
+    const sessionId = `s${this.sessions.size + 1}-${user}`;
+    this.sessions.set(sessionId, user);
+    return sessionId; // the browser keeps this in a cookie
+  }
+  whoami(cookie) {
+    return this.sessions.get(cookie) ?? null; // null on every other server
+  }
+}
+```
+  </TabItem>
+</Tabs>
+
+Asha logs in on server 1 and clicks five more times:
+
+```text
+sessions in each server's memory: 4 of 6 clicks bounced to the login page
+    click 1 -> server-1: logged in
+    click 2 -> server-2: LOGIN PAGE
+    click 3 -> server-3: LOGIN PAGE
+    click 4 -> server-1: hello asha
+    click 5 -> server-2: LOGIN PAGE
+    click 6 -> server-3: LOGIN PAGE
+```
+
+The fix that works everywhere is a shared store. The only change is where the dictionary lives:
+every server gets the same one. In production that store is Redis or a database table.
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="sessions.py (shared store)"
+class SharedStoreServer:
+    def __init__(self, name: str, store: dict[str, str]) -> None:
+        self.name = name
+        self.store = store  # the SAME object for all servers
+
+    def login(self, user: str) -> str:
+        session_id = f"s{len(self.store) + 1}-{user}"
+        self.store[session_id] = user
+        return session_id
+
+    def whoami(self, cookie: str) -> str | None:
+        return self.store.get(cookie)
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="sessions.mjs (shared store)"
+class SharedStoreServer {
+  constructor(name, store) {
+    this.name = name;
+    this.store = store; // the SAME Map for all servers
+  }
+  login(user) {
+    const sessionId = `s${this.store.size + 1}-${user}`;
+    this.store.set(sessionId, user);
+    return sessionId;
+  }
+  whoami(cookie) {
+    return this.store.get(cookie) ?? null;
+  }
+}
+```
+  </TabItem>
+</Tabs>
+
+All six clicks now find Asha: `0 of 6 clicks bounced to the login page`.
+
+The third version needs no store at all. It uses an **HMAC**, a short code computed from a message
+and a secret key, which only someone holding the key can produce. The server puts the user and an
+expiry time in the cookie and adds the HMAC of both. Any server with the key can recompute the code
+and compare: if someone changes "asha" to "admin", the code no longer matches. With key K, the code
+for `asha|1003600` is 64 letters and digits that look random; change one letter of the message
+and the whole code changes. (The [Google Authenticator](/case-studies/google-authenticator/) page
+explains HMAC step by step.)
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+```python title="sessions.py (signed cookie)"
+import hashlib, hmac, time
+
+SECRET = b"demo-only-load-a-real-secret-from-your-secret-store"
+
+def _signature(payload: str) -> str:
+    return hmac.new(SECRET, payload.encode(), hashlib.sha256).hexdigest()
+
+class SignedCookieServer:
+    def __init__(self, name: str, ttl_s: int = 3600) -> None:
+        self.name, self.ttl_s = name, ttl_s
+
+    def login(self, user: str, now: float | None = None) -> str:
+        expires = int((now or time.time()) + self.ttl_s)
+        payload = f"{user}|{expires}"
+        return f"{payload}|{_signature(payload)}"
+
+    def whoami(self, cookie: str, now: float | None = None) -> str | None:
+        try:
+            user, expires, sig = cookie.rsplit("|", 2)
+        except ValueError:
+            return None
+        if not hmac.compare_digest(sig, _signature(f"{user}|{expires}")):
+            return None  # changed by someone without the secret
+        if int(expires) < (now or time.time()):
+            return None  # expired
+        return user
+```
+  </TabItem>
+  <TabItem label="JavaScript">
+```js title="sessions.mjs (signed cookie)"
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+const SECRET = 'demo-only-load-a-real-secret-from-your-secret-store';
+const signature = (payload) => createHmac('sha256', SECRET).update(payload).digest('hex');
+
+class SignedCookieServer {
+  constructor(name, ttlS = 3600) { this.name = name; this.ttlS = ttlS; }
+
+  login(user, now = Date.now() / 1000) {
+    const payload = `${user}|${Math.floor(now + this.ttlS)}`;
+    return `${payload}|${signature(payload)}`;
+  }
+
+  whoami(cookie, now = Date.now() / 1000) {
+    const parts = cookie.split('|');
+    if (parts.length < 3) return null;
+    const sig = parts.pop();
+    const expires = parts.pop();
+    const user = parts.join('|');
+    const expected = Buffer.from(signature(`${user}|${expires}`));
+    const given = Buffer.from(sig);
+    if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null; // changed
+    if (Number(expires) < now) return null; // expired
+    return user;
+  }
+}
+```
+  </TabItem>
+</Tabs>
+
+The same six clicks all find Asha, and the checks behave as they should:
+
+```text
+signed cookie checks:
+    genuine, in time  -> asha
+    user changed      -> None
+    after expiry      -> None
+```
+
+Two lines in this code matter more than they look. The comparison uses `hmac.compare_digest` (or
+`timingSafeEqual`), which takes the same time however many characters match, so an attacker cannot
+guess the code one character at a time by measuring how long each wrong guess takes. And the secret
+comes from a secret store in real code, never from the source file: anyone who has it can log in as
+anyone.
+
+The examples folder also has `capacity.py` / `capacity.mjs`, which works out every number on this
+page for the recipe app, and `shard_moves.py` / `shard-moves.mjs`, which counts the users who move
+when four shards become five. The full code is in
+[`examples/scale-from-zero/`](https://github.com/udaysingh236/senior-dev-notes/tree/main/examples/scale-from-zero).
+
+## How real systems do it
+
+**Figma: one database, then a dozen, then shards (2020–2024).** In 2020 Figma ran one Postgres
+database on Amazon's managed database service, at over 65% processor use at peak, with
+database traffic growing about three times a year. Its moves followed this page's order almost
+exactly: a machine twice as big, several read replicas, new databases for new features, and a
+connection pooler (PgBouncer) when connections reached the thousands. Replicas could not take all
+the load, because writes were a large share and some reads could not accept replication lag. So
+through 2022 it moved groups of tables to their own databases, a dozen by the end of the year,
+after which its busiest database ran at around 10% processor use. Then some single tables, several
+terabytes and billions of rows each, threatened to pass the most disk operations a second the
+provider supports, which no table-level split can fix. Figma built row-level sharding on top of
+Postgres; sharding the first table took about nine months.
+
+**Notion: shard early enough, with room to grow (2021 and 2023).** Notion ran one Postgres database
+until 2021. The warning signs were processor spikes that woke the on-call engineers, and Postgres's
+background cleanup, called vacuum, falling behind. The team sharded by workspace id into 480
+logical shards on 32 machines, and planned the numbers ahead: at most 500 GB per table and 10 TB per
+machine. Two years later some shards passed 90% processor use at peak and the poolers hit their
+connection limits: about 100 PgBouncer instances, each opening up to 6 connections to every shard,
+which is 100 × 6 = 600 connections per shard. Because the shards were logical, growing to 96
+machines meant moving whole shards (15 per machine became 5), and peak processor and disk use fell
+to about 20%. The poolers were split into 4 groups so the connection count did not triple with
+the machines.
+
+**The defaults you will meet first** (as of December 2026):
+
+| Default | Value | Where it bites |
+|---|---|---|
+| PostgreSQL `max_connections` | typically 100 | Somewhere between 5 and 20 app servers, depending on pool size |
+| Load balancer health check (Amazon ALB) | every 30 s, 2 failures to remove, 5 successes to add | A dead server takes traffic for up to a minute; a new one waits 150 s |
+| Read replicas per primary (Amazon RDS for MySQL) | up to 15 | Rarely the limit: writes are |
+| Sticky session cookie (Amazon ALB) | 7 days, reset on every request | Users stay on one server long after you add new ones |
+
+The table's point: these defaults are tuned for a small app. Each of them needs a deliberate choice
+before the stop where it starts to matter.
+
+## Gotchas and war stories
+
+:::danger[Autoscaling can scale the wrong way (Slack, January 2021)]
+On the first working day of 2021, Slack's traffic went from holiday-quiet to very busy overnight.
+A network component inside its cloud provider was overloaded and dropped packets. Slack's web
+servers spent their time waiting on the network, so their processor use fell, and the automatic
+scaling, which watched processor use, removed servers. Minutes later, as waiting threads piled up,
+it tried to add 1,200 servers in about 14 minutes, and the service that sets up new servers broke
+under that load (it hit an open-files limit and a cloud quota). Slack was down or degraded from
+about 7:00 to 10:40 Pacific time. The lesson: a metric that drops when the system is stuck will
+scale you down at the worst moment, and the machinery that adds servers needs its own capacity.
+:::
+
+**Replicas fail together.** In November 2021 a schema change (a change to a table's structure,
+such as renaming it) on a large table caused a large share
+of GitHub's MySQL read replicas to crash. The crashed replicas' reads moved to the healthy ones,
+which then crashed under the extra load, until there were not enough replicas left to serve
+production reads. Reads were degraded for 2 hours 50 minutes while writes stayed healthy. Spare
+capacity is part of the design: if losing one replica pushes the rest past 100%, you do not have
+redundancy, you have a chain reaction.
+
+**The connection count grows with the fleet.** Every app server and every pooler opens connections,
+and the database has a fixed limit. It is the single most common surprise of the first scale-out:
+16 servers × 10 connections = 160, past the default of 100. Notion hit the same wall at 96 machines.
+Put a pooler in front of the database before adding the tenth app server, not after.
+
+**A cold cache is a full database.** With a 95% cache, the database sees 5% of reads. Restart the
+cache, and for a while it sees 100%: twenty times the load (100 ÷ 5 = 20). Teams fill a new cache
+gradually, keep cache servers in several copies, and size the database to survive at least a
+partial cache loss.
+
+:::caution[Read-your-writes is not optional]
+The first time read replicas go live, users report "I saved it and it disappeared". Decide before
+launch which reads must see the user's own latest writes (their profile, their own posts, anything
+paid for a moment ago), and send those to the primary for a few seconds after a write.
+:::
+
+**One unbounded query can sink a primary.** In April 2024 GitHub reported a query with no limit that
+overloaded a primary database; the fix was a bigger machine and moving the query to replicas. Every
+query that reads "all rows for X" needs a limit, an index, and a place: primary or replica.
+
+## Trade-offs and when not to use it
+
+Every move on this path buys capacity or uptime with complexity. A load balancer is a new thing to
+run; stateless code is a constraint on every feature; a cache can serve old data; replicas lag; a
+queue makes results arrive later; shards remove joins and transactions. None of these is free, and
+each must be watched, tested and understood by everyone on call.
+
+So the main trade-off is timing. Too early, and you pay complexity for capacity you do not use, and
+you may cut the data along the wrong line before you know how the app is used. Too late, and you do
+the hardest moves during an outage. The safe rhythm: measure all the time, keep each part under
+about 70% busy at the peak, and start the next move when a part's trend says it will cross that line
+within the time the move takes (weeks for a cache, months for sharding).
+
+When not to scale out at all: internal tools with a few hundred users, apps whose peak fits on one
+machine with room to spare, and batch jobs that can run slower. One well-tuned server with a backup
+and a tested restore is a perfectly good design, and often the most reliable one, because it has the
+fewest parts.
+
+Scaling is also not the same as splitting into microservices. A single program, copied onto many
+servers, scales out the same way; the [monolith vs microservices](/foundations/monolith-vs-microservices/)
+page explains why splitting into services is mostly about teams, not traffic.
+
+## Interview corner
+
+"Design a system that scales to millions of users" is often the first question in a system design
+interview, or the second half of any "design X" question. Interviewers look for three things:
+numbers first, one bottleneck at a time, and the cost of each move.
+
+Typical questions:
+
+1. **"Your app is slow. What do you do?"** A strong answer asks what is measured before proposing
+   anything: which part is near full, where requests wait, p99 latency. It names the "add servers"
+   trap: if the database is full, more app servers make it worse.
+2. **"How would you go from one server to a million users?"** Work the numbers (users to requests a
+   second to servers) and walk the order: separate database, scale up, scale out with stateless
+   servers, cache and replicas, CDN and queue, and sharding only for writes. Say what each costs.
+3. **"Why do servers need to be stateless?"** Because the load balancer can send any request to any
+   server; show the logged-out user, then the three fixes and their trade-offs.
+4. **"Read replicas or sharding?"** Replicas scale reads and add copies, but every replica repeats
+   every write. Sharding is the move for writes, with its costs: cross-shard queries, no cross-shard
+   transactions, hot shards, re-sharding. Mention logical shards.
+
+A strong answer also says when to stop: most apps should not reach the sharding step, and saying so,
+with numbers, shows judgment.
+
+## Check yourself
+
+<details>
+<summary>1. The app servers run at 30% and the database at 97%, with queries waiting. Your colleague adds 10 app servers. What happens?</summary>
+
+Nothing gets faster, because the app servers were not the bottleneck. The new servers open more
+database connections and send more queries at once to a database that is already full, so it gets
+slower, and it may start refusing connections if the total passes `max_connections`. The fix is on
+the database side: a cache, read replicas, fewer or cheaper queries, or a bigger database machine.
+
+</details>
+
+<details>
+<summary>2. Why plan each part for about 70% of its capacity instead of 100%?</summary>
+
+Requests arrive unevenly, so the busier a part is, the more often a new request waits behind
+others. With random arrivals the average time is the work divided by the idle share: 20 ms at 70%
+busy is 20 ÷ 0.3 ≈ 67 ms, at 90% it is 200 ms. Spare capacity also covers a burst and the loss of
+one server.
+
+</details>
+
+<details>
+<summary>3. A cache answers 90% of 2,000 reads a second. How many reach the database, and what happens if the cache restarts?</summary>
+
+The cache misses 10%: 2,000 × 0.1 = 200 reads a second reach the database. Right after a restart the
+cache is empty and misses everything, so the database gets all 2,000, ten times its normal read load
+(2,000 ÷ 200 = 10), until the cache fills up again.
+
+</details>
+
+<details>
+<summary>4. Writes are at 90% of the primary's capacity. Will three more read replicas help?</summary>
+
+No. Every write still goes to the primary, and each replica must also apply every write. Replicas
+add read capacity and copies for safety, not write capacity. The moves for writes are writing less,
+a bigger primary, moving groups of tables to their own databases, and sharding.
+
+</details>
+
+<details>
+<summary>5. Your sharded database uses "user id modulo 4" and you add a fifth machine. What goes wrong, and what would you do instead?</summary>
+
+Most users change machine: in a run over a million users, 80% move, so most of the data must be
+copied while the app is live. Instead, map each id to one of a fixed number of logical shards (say
+480) and keep a table of which machine holds which shard. Adding a machine then moves whole shards,
+only 20% of the data when going from 4 machines to 5.
+
+</details>
+
+## Recap
+
+- Scaling is a loop: measure, find the part that is full (the bottleneck), fix only that part,
+  measure again. Fixing anything else does not raise what the system can do.
+- Turn users into requests a second with the working shown (users × requests a day ÷ 86,400 × the
+  peak factor), and plan each part for about 70% busy at the peak.
+- Cheapest first: a separate database machine, then bigger machines. Then scale out the app behind a
+  load balancer, which needs stateless servers (shared session store or signed cookies).
+- Copies remove single points of failure only if they fail independently; a chain is about as
+  available as its weakest single part.
+- Reads leave the database through a cache (watch the miss ratio) and read replicas (handle
+  replication lag); files go to a CDN and slow jobs to a queue.
+- Writes are the hard wall: write less, scale the primary up, split tables, and only then shard,
+  with logical shards so growth moves whole shards.
+
+## Where to go next
+
+<NextTopics items={[
+  { slug: 'stateless-vs-stateful', why: 'What state is, where it can live, and why stateless servers are the key to scaling out.' },
+  { slug: 'load-balancing', why: 'How the load balancer picks a server for each request, and why taking turns is not enough.' },
+  { slug: 'caching-strategies', why: 'The first move for a busy database: how reads and writes reach a cache, and how to keep it fresh.' },
+  { slug: 'replication', why: 'How read replicas get their copy of the data, and what replication lag costs you.' },
+  { slug: 'message-queues', why: 'Handing slow work to background workers, and making a job safe to run twice.' },
+  { slug: 'cdn-and-edge-caching', why: 'Serving files and pages from servers close to your users.' },
+  { slug: 'partitioning-and-sharding', why: 'The move for writes in depth: shard keys, routing, hot shards and re-sharding.' },
+  { slug: 'autoscaling', why: 'Adding and removing servers automatically, and choosing a metric that does not lie.' },
+  { slug: 'failover', why: 'What happens when the primary database dies, and how a standby takes over.' },
+  { slug: 'system-design-framework', why: 'A step-by-step way to use all of this in a system design interview.' },
+]} />
+
+## Further reading
+
+**Specs and official docs**
+
+- [PostgreSQL: Connections and authentication](https://www.postgresql.org/docs/current/runtime-config-connection.html) (PostgreSQL 19 docs, 2026). The `max_connections` default and why it sizes shared memory.
+- [Amazon RDS: Working with read replicas](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReadRepl.html) (current docs, checked December 2026). Asynchronous copying to replicas, and how a Multi-AZ standby differs.
+- [Amazon RDS for MySQL read replicas](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_MySQL.Replication.ReadReplicas.html) (current docs, checked December 2026). The limit of 15 replicas per primary.
+- [Application Load Balancer: health checks for target groups](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/target-group-health-checks.html) (current docs, checked December 2026). The default interval, timeout and thresholds decoded on this page.
+- [Application Load Balancer: sticky sessions](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/sticky-sessions.html) (current docs, checked December 2026). How stickiness works and its warning about uneven load.
+- [Amazon EC2 U7i instances](https://aws.amazon.com/ec2/instance-types/u7i/) (current page, checked December 2026). How big one machine can get.
+- [Redis benchmarks](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/benchmarks/) (current docs, checked December 2026). `redis-benchmark` and the example throughput figures.
+- [RFC 9111: HTTP Caching](https://www.rfc-editor.org/rfc/rfc9111) (2022). The `Cache-Control` rules a CDN follows.
+
+**Engineering blogs and incident reports**
+
+- [Figma: The growing pains of database architecture](https://www.figma.com/blog/how-figma-scaled-to-multiple-databases/) (2023). Scaling up, replicas, a pooler, then moving groups of tables to their own databases.
+- [Figma: How Figma's databases team lived to tell the scale](https://www.figma.com/blog/how-figmas-databases-team-lived-to-tell-the-scale/) (2024). Why table-level splits ran out and how they built row-level sharding on Postgres.
+- [Notion: Herding elephants, lessons learned from sharding Postgres at Notion](https://www.notion.com/blog/sharding-postgres-at-notion) (2021). Shard key choice, 480 logical shards, and the migration.
+- [Notion: The Great Re-shard](https://www.notion.com/blog/the-great-re-shard) (2023). Growing from 32 to 96 machines by moving whole logical shards, and the pooler connection problem.
+- [Slack: Slack's outage on January 4th 2021](https://slack.engineering/slacks-outage-on-january-4th-2021/) (2021). Autoscaling driven by a misleading metric, and the limits of the machinery that adds servers.
+- [GitHub availability report: November 2021](https://github.blog/news-insights/company-news/github-availability-report-november-2021/) (2021). Read replicas crashing one after another as load moved between them.
+- [GitHub availability report: April 2024](https://github.blog/2024/04/18/github-availability-report-april-2024/) (2024). An unbounded query overloading a primary database.
